@@ -203,16 +203,6 @@ class LwdUcxConfig:
     # acquire_staging/release_staging) and no
     # wildcard is posted -- one-way "send only"
     # channels.
-    hold_recv: bool = False  # True: receive frames are delivered as views of
-    # the receive block itself (zero copy-out) and
-    # the block is re-posted only after the consumer
-    # calls op.release_data(); early-parked frames
-    # hold their block too (bounded by the pool
-    # depth minus two, with a deadline demotion
-    # back to bytes). Embedded mode only: the
-    # consumer must release, or the pool drains and
-    # the sender stalls (a stuck-hold diagnostic
-    # logs from the IO loop).
 
 
 # tag bit layout: the low 61 bits belong to the application, the top 2 bits
@@ -245,10 +235,6 @@ _DEFAULT_HS_TIMEOUT_S = 5.0
 # dangle before it is reported as stuck (frames normally arrive in ms).
 _STATE_SNAPSHOT_S = 10.0
 _EXPECTS_STUCK_S = 5.0
-# Hold-recv early parking: a frame parked holding its block demotes back to
-# the bytes form once its pre-post is this late (lost hint / aborted peer
-# must never pin pool blocks). Generous: healthy hints arrive in ms.
-_EARLY_HOLD_DEADLINE_S = 2.0
 
 
 def _log_ucx_env_once() -> None:
@@ -408,8 +394,6 @@ class LwdUcxOp:
         "_ref",
         "_into_addr",
         "_into_cap",
-        "_blk",
-        "_chan",
     )
 
     def __init__(
@@ -422,42 +406,13 @@ class LwdUcxOp:
     ):
         self.tag = tag
         self.size = 0
-        self.data: bytes | memoryview | None = None
+        self.data: bytes | None = None
         self.error: BaseException | None = None
         self._ev = threading.Event()
         self._cb = cb
         self._ref = ref  # keeps the send source alive (e.g. bytes/bytearray)
         self._into_addr = into_addr
         self._into_cap = into_cap
-        # hold-recv delivery: the receive block backing op.data, and the
-        # owning channel for the deferred re-post.
-        self._blk: LwdUcxBlock | None = None
-        self._chan: LwdUcxChannel | None = None
-
-    def _hold(self, blk: LwdUcxBlock, chan: "LwdUcxChannel") -> None:
-        """Attach a held receive block (library internal; the IO thread
-        calls this right before delivering the view)."""
-        self._blk = blk
-        self._chan = chan
-
-    def release_data(self) -> None:
-        """Return a held receive block to the library (hold-recv channels):
-        the IO thread re-posts it as a wildcard. No-op for standalone-bytes
-        deliveries (non-hold channels). Call once, after the last read of
-        op.data; idempotent.
-
-        The library-side view is dropped here, so the block's memory is
-        reusable once the re-post lands; the caller's own references are the
-        caller's responsibility (hold the view in the future's keepalive).
-        """
-        blk = self._blk
-        chan = self._chan
-        if blk is None or chan is None:
-            return
-        self._blk = None
-        self._chan = None
-        self.data = None
-        chan._recycle_block(blk)
 
     def _finish(
         self,
@@ -581,16 +536,8 @@ class LwdUcxChannel:
         # Phase-0 probe (IO occupancy per received frame; series pre-created
         # here so the hot path never constructs anything)
         self._probe = LwdProbeSet(self._name)
-        for _probe_series in ("recv_copyout", "recv_repost", "recv_total", "recv_hold"):
+        for _probe_series in ("recv_copyout", "recv_repost", "recv_total"):
             self._probe.series(_probe_series)
-        # hold-recv (block-held delivery): consumers release blocks via
-        # op.release_data(); the IO thread re-posts them from _recycle_q.
-        # Staging channels never receive -- force the mode off there.
-        self._hold_recv = bool(c.hold_recv) and not self._pool_staging
-        self._recycle_q: "queue.Queue[LwdUcxBlock]" = queue.Queue()
-        # held blocks: index -> (block, time.monotonic() of the hold); the
-        # IO loop's snapshot tick reports any stuck past 5s
-        self._held: dict[int, tuple[LwdUcxBlock, float]] = {}
         # Owner attributes _UcxLink relies on (_pool/_block_bytes/_put_thresh)
         self._pool = LwdUcxBlockPool(self._n_blocks, self._block_bytes)
         if self._pool_staging:
@@ -1192,16 +1139,7 @@ class LwdUcxChannel:
                 # staging channels do not reset: in-flight staging blocks come back
                 # through the send completion callback, and a reset would push borrowed
                 # blocks back into the free queue (a double lend means data corruption)
-                # hold-recv channels: blocks still held by consumers are excluded
-                # here -- a wholesale re-lend would hand the same block to a fresh
-                # wildcard while a copy is still reading it; each held block
-                # returns through _repost_block when its consumer releases.
-                # Held early-park entries die with the old link's stream: free
-                # them BEFORE the reset so it re-lends their blocks.
-                for _dq in self._early.values():
-                    for _entry in _dq:
-                        self._reclaim_early_entry(_entry, repost=False)
-                self._pool.reset(exclude={b for b, _ in self._held.values()})
+                self._pool.reset()
             # the early store dies with the old link: the new link brings a fresh
             # message stream, bytes stuck on the old one are stale (the peer never
             # replays) and would misalign the new tag sequence
@@ -1299,12 +1237,6 @@ class LwdUcxChannel:
                 link = self._linkq.get_nowait()
                 if link is not None:
                     self._adopt_link(link)
-            # released hold blocks second: every re-post widens the wildcard
-            # depth back, so drain before dispatching new work
-            if self._hold_recv:
-                with contextlib.suppress(queue.Empty):
-                    while True:
-                        self._repost_block(self._recycle_q.get_nowait())
             task = None
             # tasks stay off the queue until the first link arrives (FIFO, order
             # kept); only once ready does a break fail fast
@@ -1352,35 +1284,6 @@ class LwdUcxChannel:
                 if _PROBE_ON:
                     for _probe_line in self._probe.take_lines():
                         logger.error("[lwd-probe] %s", _probe_line)
-                if self._hold_recv and self._early:
-                    _demoted = self._demote_stale_early_holds(now)
-                    if _demoted:
-                        if _PROBE_ON:
-                            self._probe.count("early_demote", _demoted)
-                        logger.error(
-                            "[ucx-chan] %s demoted %d held early frame(s) "
-                            "past %.1fs to bytes (pre-post never came)",
-                            self._name,
-                            _demoted,
-                            _EARLY_HOLD_DEADLINE_S,
-                        )
-                if self._hold_recv and self._held:
-                    _stuck = [
-                        idx
-                        for idx, (_b, held_t) in self._held.items()
-                        if now - held_t > _EXPECTS_STUCK_S
-                    ]
-                    if _stuck:
-                        logger.error(
-                            "[ucx-chan] %s held recv blocks stuck >%.0fs: indexes=%s "
-                            "of %d -- the consumer must call op.release_data(); "
-                            "the wildcard pool drains and the sender stalls "
-                            "otherwise",
-                            self._name,
-                            _EXPECTS_STUCK_S,
-                            sorted(_stuck),
-                            len(self._held),
-                        )
                 self._log_state(now)
 
     def _log_state(self, now: float) -> None:
@@ -1654,16 +1557,6 @@ class LwdUcxChannel:
             self._on_doorbell(tag, size)
             return
         # data (inline): the bytes sit in this receive block
-        if self._hold_recv:
-            if _PROBE_ON:
-                _t0 = time.perf_counter()
-            self._deliver_hold(sender_tag & _TAG_USER_MAX, blk, length)
-            if _PROBE_ON:
-                self._probe.series("recv_hold").add(time.perf_counter() - _t0)
-                self._probe.count("recv_bytes", length)
-                self._probe.min_gauge("pool_free", self._pool.qsize())
-            return
-        # non-hold: copy out, then re-post
         if _PROBE_ON:
             _t0 = time.perf_counter()
         data = bytes(memoryview(blk.buf)[:length])
@@ -1706,109 +1599,18 @@ class LwdUcxChannel:
             if not self._broken:
                 self._send_ack(tag)
 
-    def _deliver_hold(self, tag: int, blk: LwdUcxBlock, length: int) -> None:
-        """hold-recv data path (IO thread): pair the frame as a zero-copy
-        view of the receive block, and hand the block to the consumer until
-        ``op.release_data()``; without a waiting pre-post park it through
-        ``_park_early_held`` (block-held when the pool has spare depth,
-        bytes fallback otherwise).
-
-        recv_into ops fall back to the copy-out path: their consumer owns a
-        caller buffer, and this delivery model is not used by the LWD
-        assembly layer.
-        """
-        q = self._expects.get(tag)
-        if not q:
-            self._park_early_held(tag, blk, length)
-            return
-        op = q.popleft()
-        if not q:
-            del self._expects[tag]
-        if not self._expects:
-            self._expects_t0 = 0.0
-        if op._into_addr:
-            # recv_into: settle needs standalone bytes; copy out and re-post
-            data = bytes(memoryview(blk.buf)[:length])
-            self._post_data(blk)
-            self._settle(op, data)
-            return
-        self._settle_held(op, blk, length)
-
-    def _park_early_held(self, tag: int, blk: LwdUcxBlock, length: int) -> None:
-        """hold-recv early path: park the frame holding its receive block
-        (zero copy) while the pool has spare depth, else fall back to the
-        copy-out form. The cap keeps at least two blocks in the wildcard
-        rotation so parking can never starve the wire; the IO loop's
-        deadline reaper demotes stragglers back to bytes (a hint that never
-        comes must not pin pool blocks forever)."""
-        if len(self._held) < self._n_blocks - 2:
-            if _PROBE_ON:
-                self._probe.count("early_hold")
-            self._held[blk.index] = (blk, time.monotonic())
-            self._park_early(tag, (blk, length, time.monotonic()))
-            return
-        if _PROBE_ON:
-            self._probe.count("early_copyout")
-        data = bytes(memoryview(blk.buf)[:length])
-        self._post_data(blk)
-        self._park_early(tag, data)
-
-    def _settle_held(self, op: LwdUcxOp, blk: LwdUcxBlock, length: int) -> None:
-        """Deliver a held block to a paired op as a zero-copy view (IO
-        thread); the held bookkeeping is (re)stamped to delivery time so the
-        stuck diagnostic measures delivery age, not park age."""
-        op._hold(blk, self)
-        self._held[blk.index] = (blk, time.monotonic())
-        # the view (and the block memory behind it) stays valid until the
-        # consumer releases.
-        self._settle(op, memoryview(blk.buf)[:length])
-
-    def _recycle_block(self, blk: LwdUcxBlock) -> None:
-        """Consumer-side entry (any thread) for releasing a held block: the
-        queue hands it back to the IO thread, the only worker owner."""
-        self._recycle_q.put(blk)
-
-    def _repost_block(self, blk: LwdUcxBlock) -> None:
-        """IO-thread half of the release: re-post a held block as a data
-        wildcard. A block whose pool died with the old link (put-mode ctl
-        pool) is dropped; main-pool blocks survive every link of this
-        channel."""
-        self._held.pop(blk.index, None)
-        if self._stopped or self._pool_staging or self._link is None:
-            return  # no live link: the next adopt's reset() re-lends it
-        pool_blocks = self._ctl_pool if self._recv_ctl else self._pool.blocks
-        if blk not in pool_blocks:
-            return  # stale pool (link swap): drop, its pool was discarded
-        self._post_data(blk)
-
     def _do_recv(self, tag: int, op: LwdUcxOp) -> None:
         q = self._early.get(tag)
         if q:
-            entry = q.popleft()
+            data = q.popleft()
             self._early_count -= 1
             if not q:
                 del self._early[tag]
-            self._settle_early_entry(op, entry)
+            self._settle(op, data)
             return
         if not self._expects:
             self._expects_t0 = time.monotonic()
         self._expects.setdefault(tag, deque()).append(op)
-
-    def _settle_early_entry(self, op: LwdUcxOp, entry: Any) -> None:
-        """Pair a pre-post with a parked early entry. Held entries deliver
-        the zero-copy view (the consumer releases the block); bytes entries
-        settle unchanged. recv_into consumers need standalone bytes: a held
-        entry copies out and re-posts for them."""
-        if not isinstance(entry, tuple):
-            self._settle(op, entry)
-            return
-        blk, length, _parked_at = entry
-        if op._into_addr:
-            data = bytes(memoryview(blk.buf)[:length])
-            self._repost_block(blk)
-            self._settle(op, data)
-            return
-        self._settle_held(op, blk, length)
 
     def _deliver(self, tag: int, data: bytes) -> None:
         q = self._expects.get(tag)
@@ -1820,19 +1622,10 @@ class LwdUcxChannel:
             if not self._expects:
                 self._expects_t0 = 0.0
             return
-        # no pre-post to pair with: park per tag (early store)
-        self._park_early(tag, data)
-
-    def _park_early(self, tag: int, entry: Any) -> None:
-        """Park an early frame (no pre-post waited for its tag): per-tag FIFO
-        (symmetric with the pre-post queue; one tag sent repeatedly loses
-        nothing), bounded by early_max; on overflow the globally oldest
-        entry is dropped with a warning.
-
-        ``entry`` is bytes, or -- hold-recv only, admitted by
-        ``_park_early_held`` -- a ``(blk, length, parked_at)`` tuple that
-        parks the frame holding its receive block (zero copy).
-        """
+        # arrived early: no pre-post to pair with, so park it per tag in FIFO
+        # order (symmetric with the pre-post queue; one tag sent repeatedly loses
+        # nothing); bounded by early_max, and on overflow the globally oldest
+        # entry is dropped with a warning
         if self._early_count >= self._early_max:
             old_tag = next(t for t, dq in self._early.items() if dq)
             logger.warning(
@@ -1843,51 +1636,12 @@ class LwdUcxChannel:
                 old_tag,
             )
             dq = self._early[old_tag]
-            old = dq.popleft()
-            self._reclaim_early_entry(old, repost=True)
+            dq.popleft()
             self._early_count -= 1
             if not dq:
                 del self._early[old_tag]
-        self._early.setdefault(tag, deque()).append(entry)
+        self._early.setdefault(tag, deque()).append(data)
         self._early_count += 1
-
-    def _reclaim_early_entry(self, entry: Any, *, repost: bool) -> None:
-        """Free a held early-park entry back to the pool (bytes entries are
-        GC-owned and pass through). ``repost=False`` keeps the block out of
-        the wildcard rotation -- link teardown: the next adopt's pool reset
-        re-lends it; posting on a dying link would be lost work."""
-        if not isinstance(entry, tuple):
-            return
-        blk = entry[0]
-        self._held.pop(blk.index, None)
-        if repost:
-            self._repost_block(blk)
-
-    def _demote_stale_early_holds(self, now: float) -> int:
-        """Deadline reaper (IO thread, snapshot tick): held early-park entries
-        whose pre-post never came (lost hint, aborted peer) are demoted to
-        the bytes form and their blocks re-posted, so parking can never pin
-        the pool forever. The copy-out cost only ever hits a frame whose
-        hint is already seconds late."""
-        demoted = 0
-        for tag in list(self._early):
-            dq = self._early.get(tag)
-            if dq is None or not any(isinstance(e, tuple) for e in dq):
-                continue
-            kept: deque = deque()
-            while dq:
-                entry = dq.popleft()
-                if (
-                    isinstance(entry, tuple)
-                    and now - entry[2] > _EARLY_HOLD_DEADLINE_S
-                ):
-                    kept.append(bytes(memoryview(entry[0].buf)[: entry[1]]))
-                    self._reclaim_early_entry(entry, repost=True)
-                    demoted += 1
-                else:
-                    kept.append(entry)
-            self._early[tag] = kept
-        return demoted
 
     def _settle(self, op: LwdUcxOp, data: bytes) -> None:
         if op._into_addr:
@@ -1920,12 +1674,6 @@ class LwdUcxChannel:
                     op._finish(error=error)
         self._expects.clear()
         self._expects_t0 = 0.0
-        # held early-park entries die with the link: free their blocks
-        # (repost=False -- the broken link must not take new posts; the next
-        # adopt's pool reset re-lends them)
-        for dq in self._early.values():
-            for entry in dq:
-                self._reclaim_early_entry(entry, repost=False)
         self._early.clear()
         self._early_count = 0
         self._reset_put_state()
