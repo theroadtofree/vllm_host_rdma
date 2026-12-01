@@ -308,6 +308,7 @@ steps:
     - vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
     - tests/v1/lwd_control/conftest.py
     - tests/v1/lwd_control/test_lwd_ctrl_plane_qos.py
+    - tests/v1/lwd_control/test_lwd_edge_seat_billing.py
     - tests/v1/lwd_control/test_lwd_handshake.py
     - tests/v1/lwd_control/test_lwd_cloud_arrival.py
     - tests/v1/worker/gpu/conftest.py
@@ -319,6 +320,7 @@ steps:
     - >-
       pytest -v -s
       v1/lwd_control/test_lwd_ctrl_plane_qos.py
+      v1/lwd_control/test_lwd_edge_seat_billing.py
       v1/lwd_control/test_lwd_handshake.py
       v1/lwd_control/test_lwd_cloud_arrival.py
       v1/worker/gpu/lwd
