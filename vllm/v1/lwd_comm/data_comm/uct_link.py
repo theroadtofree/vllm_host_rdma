@@ -416,11 +416,12 @@ class UctLink:
         # keep the closure alive across the call
         self._pack_closures = getattr(self, "_pack_closures", [])
         self._pack_closures.append(pack_closure)
-        n = u.uct_ep_am_bcopy(
-            self._ep,
+        # uct_ep_am_bcopy is inline: call through the ops struct
+        n = _u._ep_am_bcopy(
+            self._ep.value,
             _AM_ID,
-            ctypes.cast(pack_closure, ctypes.c_void_p),
-            None,
+            ctypes.cast(pack_closure, ctypes.c_void_p).value or 0,
+            0,
             0,
         )
         self._pack_closures.pop()
@@ -442,15 +443,16 @@ class UctLink:
         iov.stride = 0
         iov.count = 1
         hdr = ctypes.create_string_buffer(hdr_buf, len(hdr_buf))
-        rc = u.uct_ep_am_zcopy(
-            self._ep,
+        # uct_ep_am_zcopy is inline: call through the ops struct
+        rc = _u._ep_am_zcopy(
+            self._ep.value,
             _AM_ID,
             tag,  # header (the tag IS the AM header)
             ctypes.addressof(hdr),
-            ctypes.byref(iov),
+            ctypes.addressof(iov),
             1,
             0,
-            ctypes.byref(comp),
+            ctypes.addressof(comp) if comp else 0,
         )
         if rc < 0 and rc != -1:  # -1 = IN_PROGRESS (ok)
             raise RuntimeError(
@@ -469,13 +471,14 @@ class UctLink:
         iov.memh = self.block_memh.get(blk_index)
         iov.stride = 0
         iov.count = 1
-        rc = u.uct_ep_put_zcopy(
-            self._ep,
-            ctypes.byref(iov),
+        # uct_ep_put_zcopy is inline: call through the ops struct
+        rc = _u._ep_put_zcopy(
+            self._ep.value,
+            ctypes.addressof(iov),
             1,
             remote_addr,
             rkey,
-            ctypes.byref(comp),
+            ctypes.addressof(comp) if comp else 0,
         )
         if rc < 0 and rc != -1:  # -1 = IN_PROGRESS (ok)
             raise RuntimeError(

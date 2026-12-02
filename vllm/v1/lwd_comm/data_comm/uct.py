@@ -453,35 +453,10 @@ def _bind_uct() -> None:
         ctypes.c_void_p,
     ]
     u.uct_md_mkey_pack.restype = ctypes.c_int
-    # data path
-    u.uct_ep_am_bcopy.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_uint8,
-        ctypes.c_void_p,  # pack callback
-        ctypes.c_void_p,  # arg
-        ctypes.c_uint,
-    ]
-    u.uct_ep_am_bcopy.restype = ctypes.c_ssize_t
-    u.uct_ep_am_zcopy.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_uint8,
-        ctypes.c_uint64,  # header
-        ctypes.c_void_p,  # header ptr
-        ctypes.POINTER(_Iov),
-        ctypes.c_size_t,  # iovcnt
-        ctypes.c_uint,
-        ctypes.POINTER(_Completion),
-    ]
-    u.uct_ep_am_zcopy.restype = ctypes.c_int
-    u.uct_ep_put_zcopy.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(_Iov),
-        ctypes.c_size_t,
-        ctypes.c_uint64,  # remote_addr
-        ctypes.c_uint32,  # rkey
-        ctypes.POINTER(_Completion),
-    ]
-    u.uct_ep_put_zcopy.restype = ctypes.c_int
+    # data path: uct_ep_am_bcopy / am_zcopy / put_zcopy are ALL
+    # UCT_INLINE_API (not exported from libuct.so) -- they call function
+    # pointers in the iface's ops struct. We call them via direct struct
+    # access (see _ep_am_bcopy / _ep_am_zcopy / _ep_put_zcopy below).
     # rkey unpack (for the receiving side to use peer rkeys in put)
     u.uct_rkey_unpack.argtypes = [
         ctypes.c_void_p,  # rkey buffer
@@ -549,6 +524,102 @@ def _iface_progress(iface: int) -> int:
     ptr = ctypes.c_void_p.from_address(iface + _IFACE_PROGRESS_OFF).value
     fn = _ProgressFn(ptr)
     return fn(ctypes.c_void_p(iface))
+
+
+# --------------------------------------------------------------------- #
+# data-path inline replacements (ep-level, also UCT_INLINE_API)          #
+# --------------------------------------------------------------------- #
+# uct_ep_am_bcopy / uct_ep_am_zcopy / uct_ep_put_zcopy are also
+# UCT_INLINE_API (not exported). They call function pointers in the
+# iface's ops struct -- the ep carries an iface pointer as its only
+# member (tl.h:398-400):
+#   struct uct_ep { uct_iface_h iface; }   // offset 0
+#
+# So the call path is: ep[0] = iface*, then ops offsets as before.
+#
+# Verified offsets in uct_iface_ops_t (tl.h:295-375):
+#   ep_put_zcopy:   ops+16  (field 2)
+#   ep_am_bcopy:   ops+64  (field 8)
+#   ep_am_zcopy:   ops+72  (field 9)
+
+# put_zcopy: ucs_status_t (*)(uct_ep_h, const uct_iov_t*, size_t, uint64_t,
+#                             uct_rkey_t, uct_completion_t*)
+_PutZcopyFn = ctypes.CFUNCTYPE(
+    ctypes.c_int,  # ucs_status_t
+    ctypes.c_void_p,  # ep
+    ctypes.c_void_p,  # iov (pointer to uct_iov_t array)
+    ctypes.c_size_t,  # iovcnt
+    ctypes.c_uint64,  # remote_addr
+    ctypes.c_uint32,  # rkey
+    ctypes.c_void_p,  # completion (uct_completion_t*)
+)
+
+# am_bcopy: ssize_t (*)(uct_ep_h, uint8_t, uct_pack_callback_t, void*, unsigned)
+_AmBcopyFn = ctypes.CFUNCTYPE(
+    ctypes.c_ssize_t,  # ssize_t (bytes sent, or negative error)
+    ctypes.c_void_p,  # ep
+    ctypes.c_uint8,  # id
+    ctypes.c_void_p,  # pack_cb (callback)
+    ctypes.c_void_p,  # arg
+    ctypes.c_uint,  # flags
+)
+
+# am_zcopy: ucs_status_t (*)(uct_ep_h, uint8_t, uint64_t, const void*,
+#                            const uct_iov_t*, size_t, unsigned, uct_completion_t*)
+_AmZcopyFn = ctypes.CFUNCTYPE(
+    ctypes.c_int,  # ucs_status_t
+    ctypes.c_void_p,  # ep
+    ctypes.c_uint8,  # id
+    ctypes.c_uint64,  # header
+    ctypes.c_void_p,  # header_ptr
+    ctypes.c_void_p,  # iov
+    ctypes.c_size_t,  # iovcnt
+    ctypes.c_uint,  # flags
+    ctypes.c_void_p,  # completion
+)
+
+# verified ops offsets for the data-path functions
+_OPS_PUT_ZCOPY_OFF = 16
+_OPS_AM_BCOPY_OFF = 64
+_OPS_AM_ZCOPY_OFF = 72
+
+
+def _ep_put_zcopy(ep: int, iov: int, iovcnt: int, remote_addr: int,
+                  rkey: int, comp: int) -> int:
+    """Direct call of ep->iface->ops.ep_put_zcopy.
+    ep[0] is the iface pointer; ops offset 16."""
+    iface = ctypes.c_void_p.from_address(ep).value
+    ptr = ctypes.c_void_p.from_address(iface + _OPS_PUT_ZCOPY_OFF).value
+    fn = _PutZcopyFn(ptr)
+    return fn(
+        ctypes.c_void_p(ep),
+        ctypes.c_void_p(iov),
+        iovcnt,
+        remote_addr,
+        rkey,
+        ctypes.c_void_p(comp),
+    )
+
+
+def _ep_am_bcopy(ep: int, am_id: int, pack_cb: int, arg: int, flags: int) -> int:
+    """Direct call of ep->iface->ops.ep_am_bcopy.
+    ep[0] is the iface pointer; ops offset 64."""
+    iface = ctypes.c_void_p.from_address(ep).value
+    ptr = ctypes.c_void_p.from_address(iface + _OPS_AM_BCOPY_OFF).value
+    fn = _AmBcopyFn(ptr)
+    return fn(ctypes.c_void_p(ep), am_id, ctypes.c_void_p(pack_cb),
+              ctypes.c_void_p(arg), flags)
+
+
+def _ep_am_zcopy(ep: int, am_id: int, header: int, header_ptr: int,
+                 iov: int, iovcnt: int, flags: int, comp: int) -> int:
+    """Direct call of ep->iface->ops.ep_am_zcopy.
+    ep[0] is the iface pointer; ops offset 72."""
+    iface = ctypes.c_void_p.from_address(ep).value
+    ptr = ctypes.c_void_p.from_address(iface + _OPS_AM_ZCOPY_OFF).value
+    fn = _AmZcopyFn(ptr)
+    return fn(ctypes.c_void_p(ep), am_id, header, ctypes.c_void_p(header_ptr),
+              ctypes.c_void_p(iov), iovcnt, flags, ctypes.c_void_p(comp))
 
 
 # --------------------------------------------------------------------- #
