@@ -51,10 +51,10 @@ _uct = _load("libuct.so")
 _ucs = _load("libucs.so")
 
 # revision marker: logged once at first use so the deployment log proves
-# WHICH uct.py revision is actually running on the machine (the two-phase
-# component-query fix is rev 2 -- a log without this line means the old
-# file is still in place)
-_REV = "2026-12-02 rev2 (two-phase component query)"
+# WHICH uct.py revision is actually running on the machine (rev 3 adds
+# UCX_NET_DEVICES-aware device selection and serialized one-shot
+# discovery; a log without this line means an older file is in place)
+_REV = "2026-12-02 rev3 (net-dev hint + serialized discovery)"
 
 _rev_logged = False
 
@@ -63,7 +63,14 @@ def _log_rev_once() -> None:
     global _rev_logged
     if not _rev_logged:
         _rev_logged = True
-        logger.info("[uct] libuct bindings loaded: %s", _REV)
+        # error level on purpose: the deployment log must prove which
+        # revision is running without any log-level tuning
+        logger.error("[uct] libuct bindings loaded: %s", _REV)
+        logger.error(
+            "[uct] UCX_NET_DEVICES=%r -> device hint %r",
+            os.environ.get("UCX_NET_DEVICES", ""),
+            _net_devices_hint(),
+        )
 
 
 def _require_uct() -> ctypes.CDLL:
@@ -805,9 +812,14 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
     hint = _net_devices_hint()
     want = dev_name or hint
     if auto:
-        logger.info(
-            "[uct] auto device selection: UCX_NET_DEVICES hint %r",
+        logger.error(
+            "[uct][discover] dev_name not configured: auto-selecting "
+            "from UCX_NET_DEVICES hint %r",
             hint or "(none)",
+        )
+    else:
+        logger.error(
+            "[uct][discover] dev_name configured: %r", dev_name,
         )
     u = _require_uct()
     _log_rev_once()
@@ -818,8 +830,9 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
     )
     if rc != _UCS_OK or not components or n_components.value <= 0:
         raise RuntimeError("uct_query_components returned no components")
-    logger.info(
-        "[uct] uct_query_components: %d component(s)", n_components.value
+    logger.error(
+        "[uct][discover] uct_query_components: %d component(s)",
+        n_components.value,
     )
     available: list[str] = []
     # every tl-matching resource, each carrying its OPEN md; the winner is
@@ -840,11 +853,11 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
             count = attr.md_resource_count
             if count == 0:
                 continue
-            comp_name = attr.name.decode(errors="replace")
-            logger.info(
-                "[uct] component[%d] %s: %d md resource(s)",
-                ci, comp_name, count,
-            )
+                comp_name = attr.name.decode(errors="replace")
+                logger.error(
+                    "[uct][discover] component[%d] %s: %d md resource(s)",
+                    ci, comp_name, count,
+                )
             # phase 2: allocate the array (+8 slack entries against a
             # resource-count change between the two calls), then query
             # with MD_RESOURCES
@@ -856,8 +869,8 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
             )
             rc = u.uct_component_query(comp, ctypes.byref(attr))
             if rc != _UCS_OK:
-                logger.info(
-                    "[uct] component[%d] %s phase2 query failed: %s",
+                logger.error(
+                    "[uct][discover] component[%d] %s phase2 query failed: %s",
                     ci, comp_name, status_name(rc),
                 )
                 continue
@@ -871,6 +884,10 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                 md_name = md_array[mi].md_name
                 # uct_md_config_read takes env_prefix/filename -- NOT the
                 # md name (uct_hello_world.c:343-345)
+                logger.error(
+                    "[uct][discover] component[%d] %s: opening md %r",
+                    ci, comp_name, md_name.decode(errors="replace"),
+                )
                 md_config = ctypes.c_void_p()
                 if (
                     u.uct_md_config_read(
@@ -878,6 +895,10 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                     )
                     != _UCS_OK
                 ):
+                    logger.error(
+                        "[uct][discover] md %r: uct_md_config_read failed",
+                        md_name.decode(errors="replace"),
+                    )
                     continue
                 md = ctypes.c_void_p()
                 rc = u.uct_md_open(
@@ -887,6 +908,10 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                 # (uct_hello_world.c:353)
                 u.uct_config_release(md_config)
                 if rc != _UCS_OK or not md.value:
+                    logger.error(
+                        "[uct][discover] md %r: uct_md_open failed: %s",
+                        md_name.decode(errors="replace"), status_name(rc),
+                    )
                     continue
                 md_kept = False
                 try:
@@ -905,6 +930,10 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                             r = tls[ti]
                             r_tl = r.tl_name.decode()
                             r_dev = r.dev_name.decode()
+                            logger.error(
+                                "[uct][discover] md %r: tl resource %r/%r",
+                                md_name.decode(errors="replace"), r_dev, r_tl,
+                            )
                             available.append(f"{r_dev}/{r_tl}")
                             if r_tl != tl_name:
                                 continue
@@ -944,14 +973,15 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
     if winner is None:
         winner = candidates[0]
         if want:
-            logger.warning(
-                "[uct] no %s resource matches device %r "
-                "(UCX_NET_DEVICES hint / named dev); "
-                "falling back to %s",
+            logger.error(
+                "[uct][discover] NO %s resource matches device %r "
+                "(configured/UCX_NET_DEVICES hint); falling back to %r -- "
+                "this is the 'failed to find port' risk device",
                 tl_name, want, winner["dev_name"],
             )
-    logger.info(
-        "[uct] selected %s/%s (from %d candidate(s))",
+    logger.error(
+        "[uct][discover] selected %r/%r from %d candidate(s); this "
+        "dev_name is what uct_iface_open receives",
         winner["dev_name"], winner["tl_name"], len(candidates),
     )
     for cand in candidates:

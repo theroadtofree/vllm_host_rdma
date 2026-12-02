@@ -201,6 +201,16 @@ class UctLink:
             params.open_mode = UCT_IFACE_OPEN_MODE_DEVICE
             params.tl_name = tl_name.encode()
             params.dev_name = self.dev_name.encode()
+            # error level on purpose: this is the exact device string that
+            # reaches uct_ib_device_find_port (ib_iface.c:1717) -- the
+            # "failed to find port" error prints this very name
+            logger.error(
+                "[uct][iface-open] md=%s tl=%r dev=%r (from resource "
+                "discovery; ':port' suffix included is expected)",
+                "shared" if self._md_shared else "own",
+                tl_name,
+                self.dev_name,
+            )
             self._err_cb_closure = _u._ErrHandler(err_cb) if err_cb else None
             params.err_handler = (
                 ctypes.cast(self._err_cb_closure, ctypes.c_void_p)
@@ -219,10 +229,20 @@ class UctLink:
             )
             if rc != _u._UCS_OK:
                 self.close()
+                logger.error(
+                    "[uct][iface-open] dev=%r tl=%r FAILED: %s "
+                    "(a preceding UCX 'failed to find port' line means the "
+                    "dev_name's port is not usable on this NIC)",
+                    self.dev_name, tl_name, u.status_name(rc),
+                )
                 raise RuntimeError(
                     f"uct_iface_open({self.dev_name}/{self.tl_name}) failed "
                     f"{u.status_name(rc)}"
                 )
+            logger.error(
+                "[uct][iface-open] dev=%r tl=%r OK",
+                self.dev_name, tl_name,
+            )
         finally:
             # UCP releases the config right after uct_iface_open
             # (ucp_worker.c:1489); leaking it leaks the parsed config tree
@@ -264,6 +284,12 @@ class UctLink:
         self.ep_addr_len = self._attr.ep_addr_len
         self.am_max_bcopy = self._attr.cap.am_max_bcopy
         self.put_max_zcopy = self._attr.cap.put_max_zcopy
+        logger.error(
+            "[uct][iface-attr] dev=%r flags=%#x cap.am_max_bcopy=%d "
+            "cap.put_max_zcopy=%d addr_len(dev/iface/ep)=%d/%d/%d",
+            self.dev_name, flags, self.am_max_bcopy, self.put_max_zcopy,
+            self.device_addr_len, self.iface_addr_len, self.ep_addr_len,
+        )
 
         # register the AM receive handler (fires inside progress)
         self._am_cb_closure = _u._AmCallback(am_cb) if am_cb else None
