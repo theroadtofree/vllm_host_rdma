@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""End-to-end walk test for uct_find_resource against a fake libuct.
+
+Everything the discovery walk does through ctypes (query components,
+two-phase component query, md open, md attr, tl resources) is simulated
+with real ctypes memory, so Python-level regressions -- dead-code
+indentation swallowing a variable assignment, undefined names, wrong
+argument counts -- fail HERE instead of on the edge machine inside the
+channel supervisor's silent retry loop.
+
+Run standalone (no torch / no libuct needed):
+  python tests/v1/lwd_comm/test_uct_discovery_walk.py
+"""
+
+from __future__ import annotations
+
+import ctypes
+import importlib.util
+import logging
+import os
+from pathlib import Path
+from typing import Any
+
+UCT_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "vllm" / "v1" / "lwd_comm" / "data_comm" / "uct.py"
+)
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+
+
+def _load_uct():
+    spec = importlib.util.spec_from_file_location("uctmod_under_test", UCT_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _FakeLib:
+    """Simulates the libuct entry points the walk uses, with REAL ctypes
+    memory for every out-parameter (arrays, strings, pointer slots)."""
+
+    def __init__(self, uct_mod) -> None:
+        self.m = uct_mod
+        # component handles -> (component name, [md names])
+        self.components: list[tuple[str, list[str]]] = [
+            ("ib", ["rocep31s0f0", "rocep131s0f1"]),
+            ("posix", ["posix"]),
+        ]
+        self._comp_bufs = [
+            ctypes.create_string_buffer(64) for _ in self.components
+        ]
+        self._handles = {
+            ctypes.addressof(buf): entry
+            for buf, entry in zip(self._comp_bufs, self.components)
+        }
+        # md handle -> md name; per-md transport resources
+        self._md_bufs: dict[int, bytes] = {}
+        self._md_counter = 0
+        # per md name: list of (dev_name, tl_name)
+        self.tl_map: dict[str, list[tuple[str, str]]] = {
+            "rocep31s0f0": [("31s0f0:1", "rc_verbs")],
+            "rocep131s0f1": [
+                ("rocep131s0f1:2", "ud_verbs"),   # wrong tl: filtered
+                ("rocep131s0f1:1", "rc_verbs"),   # the wanted resource
+            ],
+            "posix": [("posix", "mm")],           # wrong tl: filtered
+        }
+        self.closed_mds: list[int] = []
+        self.released_lists = 0
+        self.released_component_list = 0
+        self._keep: list[Any] = []  # keep ctypes buffers alive
+
+    # -- component discovery -------------------------------------------
+    def uct_query_components(self, comps_ref, n_ref) -> int:
+        arr = (ctypes.c_void_p * len(self._comp_bufs))(
+            *[ctypes.addressof(b) for b in self._comp_bufs]
+        )
+        self._keep.append(arr)
+        ctypes.cast(comps_ref, ctypes.POINTER(ctypes.c_void_p))[
+            0
+        ] = ctypes.addressof(arr)
+        ctypes.cast(n_ref, ctypes.POINTER(ctypes.c_uint32))[0] = len(arr)
+        return 0
+
+    def uct_component_query(self, comp, attr_ref) -> int:
+        name, mds = self._handles[comp]
+        attr = ctypes.cast(attr_ref, ctypes.POINTER(self.m._ComponentAttr)).contents
+        if attr.field_mask & 0x1:  # NAME
+            attr.name = name.encode()
+        if attr.field_mask & 0x2:  # MD_RESOURCE_COUNT
+            attr.md_resource_count = len(mds)
+        if attr.field_mask & 0x4:  # MD_RESOURCES: memcpy into the CALLER's
+            # array exactly like uct_component.c:114 does
+            dest = (self.m._MdResourceDesc * len(mds)).from_address(
+                attr.md_resources
+            )
+            for i, md in enumerate(mds):
+                dest[i].md_name = md.encode()
+        return 0
+
+    def uct_release_component_list(self, _components) -> None:
+        self.released_component_list += 1
+
+    # -- md ---------------------------------------------------------------
+    def uct_md_config_read(self, comp, env_prefix, filename, cfg_ref) -> int:
+        ctypes.cast(cfg_ref, ctypes.POINTER(ctypes.c_void_p))[
+            0
+        ] = ctypes.addressof(ctypes.create_string_buffer(16))
+        return 0
+
+    def uct_config_release(self, _cfg) -> None:
+        pass
+
+    def uct_md_open(self, comp, md_name, md_config, md_ref) -> int:
+        buf = ctypes.create_string_buffer(64)
+        self._md_counter += 1
+        self._md_bufs[ctypes.addressof(buf)] = md_name
+        self._keep.append(buf)
+        ctypes.cast(md_ref, ctypes.POINTER(ctypes.c_void_p))[
+            0
+        ] = ctypes.addressof(buf)
+        return 0
+
+    def uct_md_close(self, md) -> None:
+        self.closed_mds.append(md.value if isinstance(md, ctypes.c_void_p) else md)
+
+    def uct_md_query(self, md, attr_ref) -> int:
+        attr = ctypes.cast(attr_ref, ctypes.POINTER(self.m._MdAttr)).contents
+        attr.rkey_packed_size = 8
+        return 0
+
+    def uct_md_query_tl_resources(self, md, tls_ref, n_ref) -> int:
+        md_name = self._md_bufs[
+            md.value if isinstance(md, ctypes.c_void_p) else md
+        ]
+        entries = self.tl_map[md_name.decode()]
+        arr = (self.m._TlResourceDesc * len(entries))()
+        for i, (dev, tl) in enumerate(entries):
+            arr[i].tl_name = tl.encode()
+            arr[i].dev_name = dev.encode()
+        self._keep.append(arr)
+        ctypes.cast(tls_ref, ctypes.POINTER(ctypes.POINTER(self.m._TlResourceDesc)))[
+            0
+        ] = ctypes.cast(arr, ctypes.POINTER(self.m._TlResourceDesc))
+        ctypes.cast(n_ref, ctypes.POINTER(ctypes.c_uint32))[0] = len(entries)
+        return 0
+
+    def uct_release_tl_resource_list(self, _tls) -> None:
+        self.released_lists += 1
+
+
+def main() -> int:
+    uct = _load_uct()
+    os.environ["UCX_NET_DEVICES"] = "rocep131s0f1:1,enp131s0f1"
+    lib = _FakeLib(uct)
+    uct._require_uct = lambda: lib  # type: ignore[assignment]
+
+    res = uct.uct_find_resource("", "rc_verbs")
+
+    assert res["dev_name"] == "rocep131s0f1:1", res["dev_name"]
+    assert res["tl_name"] == "rc_verbs"
+    assert res["rkey_packed_size"] == 8
+    assert res["md_shared"] is True
+    assert res["component"] is not None and res["md"] is not None
+    winner_md = res["md"].value
+
+    # the loser candidates' mds must be closed, the winner's must NOT
+    all_mds = [b for b in lib._md_bufs]
+    assert winner_md in all_mds
+    assert winner_md not in lib.closed_mds, "winner md was closed!"
+    losers = [m for m in all_mds if m != winner_md]
+    for m in losers:
+        assert m in lib.closed_mds, f"loser md {m} leaked"
+
+    # the walk must release exactly one component list; cached reruns
+    # must not walk again
+    assert lib.released_component_list == 1
+    res2 = uct.uct_find_resource("", "rc_verbs")
+    assert res2 is res
+    assert lib.released_component_list == 1
+
+    # every md that produced tl resources must have released its list
+    assert lib.released_lists >= 2
+
+    print("WALK-TEST: OK")
+    print(f"  selected dev={res['dev_name']!r} tl={res['tl_name']!r}")
+    print(f"  winner md kept, {len(lib.closed_mds)} loser md(s) closed")
+    print(f"  component list released {lib.released_component_list}x (cache hit)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

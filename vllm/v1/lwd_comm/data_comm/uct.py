@@ -54,7 +54,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-02 rev3 (net-dev hint + serialized discovery)"
+_REV = "2026-12-02 rev4 (discovery NameError fixed + full walk logging)"
 
 _rev_logged = False
 
@@ -848,16 +848,29 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
             attr.field_mask = (
                 _COMPONENT_ATTR_FIELD_NAME | _COMPONENT_ATTR_FIELD_MD_COUNT
             )
-            if u.uct_component_query(comp, ctypes.byref(attr)) != _UCS_OK:
+            rc1 = u.uct_component_query(comp, ctypes.byref(attr))
+            if rc1 != _UCS_OK:
+                # name is only filled when query_md_resources succeeds,
+                # so decode whatever is there (may be empty)
+                logger.error(
+                    "[uct][discover] component[%d] phase1 (NAME|COUNT) "
+                    "query failed: %s (partial name %r)",
+                    ci, status_name(rc1),
+                    attr.name.decode(errors="replace"),
+                )
                 continue
             count = attr.md_resource_count
             if count == 0:
-                continue
-                comp_name = attr.name.decode(errors="replace")
                 logger.error(
-                    "[uct][discover] component[%d] %s: %d md resource(s)",
-                    ci, comp_name, count,
+                    "[uct][discover] component[%d] %s: 0 md resources",
+                    ci, attr.name.decode(errors="replace"),
                 )
+                continue
+            comp_name = attr.name.decode(errors="replace")
+            logger.error(
+                "[uct][discover] component[%d] %s: %d md resource(s)",
+                ci, comp_name, count,
+            )
             # phase 2: allocate the array (+8 slack entries against a
             # resource-count change between the two calls), then query
             # with MD_RESOURCES
@@ -954,12 +967,26 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                     # picked below
                     if not md_kept:
                         u.uct_md_close(md)
+    except Exception:
+        # any failure inside the walk (including ctypes argument errors
+        # and undefined names) must be self-describing in the log: the
+        # channel supervisor retries silently otherwise
+        logger.exception(
+            "[uct][discover] discovery walk raised -- full traceback"
+        )
+        raise
     finally:
         # the components themselves are library-global singletons; this
         # only frees the handle array, so the returned component handle
         # stays valid
         u.uct_release_component_list(components)
     if not candidates:
+        logger.error(
+            "[uct][discover] NO %s resource: %d component(s) tried, "
+            "resources seen: %s",
+            tl_name, n_components.value,
+            "; ".join(available[:16]) or "(none)",
+        )
         raise RuntimeError(
             f"no UCT resource matches {dev_name or want or '(auto)'}"
             f"/{tl_name}; available: " + "; ".join(available[:16])
