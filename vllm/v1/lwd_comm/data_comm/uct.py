@@ -54,7 +54,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-02 rev8 (module attrs off CDLL handle fixed)"
+_REV = "2026-12-02 rev9 (_Link.block_addr delegation)"
 
 _rev_logged = False
 

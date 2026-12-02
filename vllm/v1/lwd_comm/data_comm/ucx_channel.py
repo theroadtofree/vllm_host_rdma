@@ -1248,6 +1248,14 @@ class _Link:
         self.caps_n_slots = len(ch._pool.blocks)
         self._pack_closures: list[Any] = []
 
+    @property
+    def block_addr(self) -> dict[int, int]:
+        """Registered staging-block registry {index: base address},
+        delegated to the UctLink (the first send after link-up crashed
+        reading it off the wrapper: AttributeError '_Link' object has no
+        attribute 'block_addr')."""
+        return self._link.block_addr
+
     # AM receive: parse the 8-byte tag header, route by tag bits
     def _am_cb(self, arg, data, length, flags):  # noqa: ANN001
         if length < 8:
