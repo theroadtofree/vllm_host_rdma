@@ -396,13 +396,17 @@ def _bind_uct() -> None:
         ctypes.c_void_p,
         ctypes.c_void_p,
     ]
-    u.uct_iface_progress.argtypes = [ctypes.c_void_p]
-    u.uct_iface_progress.restype = ctypes.c_uint
-    u.uct_iface_progress_enable.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-    ]
-    u.uct_iface_progress_enable.restype = ctypes.c_int
+    u.uct_iface_get_device_address.restype = ctypes.c_int
+    # NOTE: uct_iface_progress and uct_iface_progress_enable are
+    # UCT_INLINE_API (header-only, NOT exported from libuct.so) -- they
+    # call function pointers stored in uct_iface_t's ops struct. We call
+    # them via direct struct access (see _iface_progress / _iface_progress_enable
+    # below) using the verified offsets from the UCX header's
+    # uct_iface_ops_t layout (tl.h:295-375):
+    #   iface_progress_enable  at ops + 320 (field index 40)
+    #   iface_progress         at ops + 336 (field index 42)
+    # and uct_iface_t's first member is uct_iface_ops_t ops (tl.h:390-392)
+    # so the offsets from the iface handle are the same.
     u.uct_iface_set_am_handler.argtypes = [
         ctypes.c_void_p,
         ctypes.c_uint8,
@@ -489,6 +493,62 @@ def _bind_uct() -> None:
 
 
 _bind_uct()
+
+
+# --------------------------------------------------------------------- #
+# inline-function replacements (direct struct access)                    #
+# --------------------------------------------------------------------- #
+# uct_iface_progress and uct_iface_progress_enable are UCT_INLINE_API:
+# header-only macros that call function pointers stored in the
+# uct_iface_t struct. Since they are not exported from libuct.so, we
+# read the pointers at the verified offsets and call them directly.
+#
+# uct_iface_t (tl.h:390-392):
+#   struct uct_iface { uct_iface_ops_t ops; }
+#
+# uct_iface_ops_t (tl.h:295-375), function pointers 8 bytes each:
+#   ... (39 preceding fields) ...
+#   [40] iface_progress_enable  -> offset 320 from iface handle
+#   [41] iface_progress_disable -> offset 328
+#   [42] iface_progress         -> offset 336
+#
+# The ABI is stable: UCX guarantees the ops layout (all transports
+# implement it), and the field count was verified against the UCX 1.22
+# source tree at C:\ucx\ucx.
+
+# progress_enable: ucs_status_t (*)(uct_iface_h, unsigned flags)
+_ProgressEnableFn = ctypes.CFUNCTYPE(
+    ctypes.c_int,  # ucs_status_t
+    ctypes.c_void_p,  # iface
+    ctypes.c_uint,  # flags
+)
+
+# progress: unsigned (*)(uct_iface_h)
+_ProgressFn = ctypes.CFUNCTYPE(
+    ctypes.c_uint,  # number of ops progressed
+    ctypes.c_void_p,  # iface
+)
+
+# verified offsets (from the struct layout count above)
+_IFACE_PROGRESS_ENABLE_OFF = 320
+_IFACE_PROGRESS_OFF = 336
+
+
+def _iface_progress_enable(iface: int, flags: int) -> int:
+    """Direct call of iface->ops.iface_progress_enable(iface, flags).
+    Equivalent to the inline uct_iface_progress_enable() from uct.h."""
+    ptr = ctypes.c_void_p.from_address(iface + _IFACE_PROGRESS_ENABLE_OFF).value
+    fn = _ProgressEnableFn(ptr)
+    return fn(ctypes.c_void_p(iface), flags)
+
+
+def _iface_progress(iface: int) -> int:
+    """Direct call of iface->ops.iface_progress(iface).
+    Equivalent to the inline uct_iface_progress() from uct.h.
+    Returns the number of operations progressed (0 = idle)."""
+    ptr = ctypes.c_void_p.from_address(iface + _IFACE_PROGRESS_OFF).value
+    fn = _ProgressFn(ptr)
+    return fn(ctypes.c_void_p(iface))
 
 
 # --------------------------------------------------------------------- #

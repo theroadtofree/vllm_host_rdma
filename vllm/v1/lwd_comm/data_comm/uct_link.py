@@ -182,9 +182,12 @@ class UctLink:
         u.uct_config_release(iface_config)
 
         # enable progress: without this the iface is inert and
-        # uct_iface_progress returns 0 forever (ucp_worker.c:609)
-        rc = u.uct_iface_progress_enable(
-            self._iface, UCT_PROGRESS_SEND | UCT_PROGRESS_RECV
+        # uct_iface_progress returns 0 forever (ucp_worker.c:609).
+        # uct_iface_progress_enable is a header-inline (not exported from
+        # libuct.so) -- we call it through the struct's ops function
+        # pointer (see uct.py's _iface_progress_enable)
+        rc = _u._iface_progress_enable(
+            self._iface.value, UCT_PROGRESS_SEND | UCT_PROGRESS_RECV
         )
         if rc != _u._UCS_OK:
             self.close()
@@ -482,8 +485,10 @@ class UctLink:
     def progress(self) -> int:
         """Drive completions (AM receive callbacks + zcopy completions
         fire inside this call). Returns the number of operations
-        advanced -- the same contract as UHC1's link.progress()."""
-        return int(self._u.uct_iface_progress(self._iface))
+        advanced -- the same contract as UHC1's link.progress().
+        Calls through the struct's ops function pointer (the inline
+        uct_iface_progress is not exported from libuct.so)."""
+        return int(_u._iface_progress(self._iface.value))
 
     # ------------------------------------------------------------------ #
     # teardown                                                            #
