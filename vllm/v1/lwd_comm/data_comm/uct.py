@@ -54,7 +54,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-02 rev5 (TlResourceDesc phantom pad removed)"
+_REV = "2026-12-02 rev6 (AM id 31 within UCT_AM_ID_MAX)"
 
 _rev_logged = False
 
@@ -122,7 +122,12 @@ UCT_IFACE_FLAG_ERRHANDLE_PEER_FAILURE = 1 << 10
 UCS_THREAD_MODE_SERIALIZED = 1
 UCS_ASYNC_MODE_THREAD_SPINLOCK = 1  # ucs/config/types.h enum order
 
-UCT_AM_ID_PRIV_BASE = 128  # first private AM id (below are protocol-reserved)
+# AM id range (uct_def.h:25-26): UCT_AM_ID_BITS=5 -> UCT_AM_ID_MAX=32.
+# uct_iface_set_am_handler validates id < UCT_AM_ID_MAX (uct_iface.c:115)
+# -- a fabricated "private base 128" fails with "active message id
+# out-of-range". We own this iface exclusively (no UCP worker shares it),
+# so the highest valid id is the clean choice.
+UCT_AM_ID_MAX = 32
 
 # uct.h enum uct_md_mem_flags: remote put + remote get + local read +
 # local write (verbs MRs get full device access by default, ib_md.c:1594;

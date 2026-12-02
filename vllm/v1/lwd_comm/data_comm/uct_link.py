@@ -38,7 +38,7 @@ from typing import Any
 from vllm.v1.lwd_comm.data_comm import uct as _u
 from vllm.v1.lwd_comm.data_comm.uct import (
     UCS_THREAD_MODE_SERIALIZED,
-    UCT_AM_ID_PRIV_BASE,
+    UCT_AM_ID_MAX,
     UCT_EP_PARAM_FIELD_IFACE,
     UCT_IFACE_FLAG_AM_BCOPY,
     UCT_IFACE_FLAG_CONNECT_TO_EP,
@@ -55,8 +55,10 @@ from vllm.v1.lwd_comm.data_comm.uct import (
 
 logger = logging.getLogger(__name__)
 
-# AM id for all UHC3 messages (private range, well below protocol ids)
-_AM_ID = UCT_AM_ID_PRIV_BASE + 1
+# AM id for all UHC3 messages: the highest valid id (UCT_AM_ID_MAX-1=31,
+# a 5-bit field). Safe because this link's iface has no other AM user --
+# no UCP worker, no shared handle; both peers run this same code.
+_AM_ID = UCT_AM_ID_MAX - 1
 
 # AM header: the 8-byte tag (low 61 bits application, top 3 bits reserved
 # for doorbell/ack markers -- same bit layout UHC1 used)
