@@ -126,33 +126,38 @@ def status_name(status: int) -> str:
 # structures (only the ones we actually populate/read)                  #
 # --------------------------------------------------------------------- #
 class _ComponentAttr(ctypes.Structure):
-    """uct_component_attr_t: we read component_name (fixed 64B char array)
-    and md_resource_count. The md_resources pointer is read separately."""
+    """uct_component_attr_t (exact layout from uct.h:245-280 +
+    uct_def.h:18): field_mask(u64) + name(char[16]) +
+    md_resource_count(u32, padded) + md_resources(ptr) + flags(u64).
+    NOTE: UCT_COMPONENT_NAME_MAX is 16, NOT 64 -- using 64 shifted all
+    subsequent fields and caused a segfault in memcpy inside
+    uct_component_query."""
     _fields_ = [
         ("field_mask", ctypes.c_uint64),
-        ("name", ctypes.c_char * 64),
+        ("name", ctypes.c_char * 16),  # UCT_COMPONENT_NAME_MAX = 16
         ("md_resource_count", ctypes.c_uint32),
-        ("_md_resources_ptr", ctypes.c_void_p),  # pointer to uct_md_resource_desc_t[]
-        ("_flags", ctypes.c_uint64),
-        ("_worker_ops_ptr", ctypes.c_void_p),
-        ("_cm_ops_ptr", ctypes.c_void_p),
-        ("_tail", ctypes.c_uint8 * 128),
+        ("_pad", ctypes.c_uint32),  # align the pointer to 8
+        ("md_resources", ctypes.c_void_p),  # ptr to uct_md_resource_desc_t[]
+        ("flags", ctypes.c_uint64),
     ]
 
 
 class _MdResourceDesc(ctypes.Structure):
-    """uct_md_resource_desc_t: { char md_name[UCT_MD_NAME_MAX=64] }"""
+    """uct_md_resource_desc_t: { char md_name[16] } (UCT_MD_NAME_MAX=16)"""
     _fields_ = [
-        ("md_name", ctypes.c_char * 64),
+        ("md_name", ctypes.c_char * 16),
     ]
 
 
 class _TlResourceDesc(ctypes.Structure):
-    """uct_tl_resource_desc_t: { char tl_name[64]; char dev_name[64] }"""
+    """uct_tl_resource_desc_t (uct_def.h:328-334, verified sizes):
+    tl_name[10] + pad[6] + dev_name[32] + dev_type(int) + sys_device(int)"""
     _fields_ = [
-        ("tl_name", ctypes.c_char * 64),
-        ("dev_name", ctypes.c_char * 64),
-        ("_dev_type", ctypes.c_int),
+        ("tl_name", ctypes.c_char * 10),  # UCT_TL_NAME_MAX = 10
+        ("_pad", ctypes.c_uint8 * 6),  # align dev_name
+        ("dev_name", ctypes.c_char * 32),  # UCT_DEVICE_NAME_MAX = 32
+        ("dev_type", ctypes.c_int),
+        ("sys_device", ctypes.c_int),
     ]
 
 
@@ -625,8 +630,8 @@ def _ep_am_zcopy(ep: int, am_id: int, header: int, header_ptr: int,
 # --------------------------------------------------------------------- #
 # resource discovery (mirrors hello_world.c's component/md/tl walk)     #
 # --------------------------------------------------------------------- #
-_COMPONENT_ATTR_MD_COUNT = 1 << 2  # want md_resource_count + name
-_COMPONENT_ATTR_MD_RESOURCES = 1 << 1  # want md_resources array
+_COMPONENT_ATTR_MD_COUNT = 1 << 1  # UCT_COMPONENT_ATTR_FIELD_MD_RESOURCE_COUNT
+_COMPONENT_ATTR_MD_RESOURCES = 1 << 2  # UCT_COMPONENT_ATTR_FIELD_MD_RESOURCES
 
 
 def uct_find_resource(dev_name: str, tl_name: str) -> dict:
@@ -661,7 +666,7 @@ def uct_find_resource(dev_name: str, tl_name: str) -> dict:
             if u.uct_component_query(comp, ctypes.byref(attr)) != _UCS_OK:
                 continue
             md_list = ctypes.cast(
-                attr._md_resources_ptr, ctypes.POINTER(_MdResourceDesc)
+                attr.md_resources, ctypes.POINTER(_MdResourceDesc)
             )
             for mi in range(attr.md_resource_count):
                 md_name = md_list[mi].md_name
