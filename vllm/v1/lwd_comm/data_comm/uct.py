@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
+import threading
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +50,21 @@ def _load(name: str) -> ctypes.CDLL | None:
 _uct = _load("libuct.so")
 _ucs = _load("libucs.so")
 
+# revision marker: logged once at first use so the deployment log proves
+# WHICH uct.py revision is actually running on the machine (the two-phase
+# component-query fix is rev 2 -- a log without this line means the old
+# file is still in place)
+_REV = "2026-12-02 rev2 (two-phase component query)"
+
+_rev_logged = False
+
+
+def _log_rev_once() -> None:
+    global _rev_logged
+    if not _rev_logged:
+        _rev_logged = True
+        logger.info("[uct] libuct bindings loaded: %s", _REV)
+
 
 def _require_uct() -> ctypes.CDLL:
     if _uct is None:
@@ -56,6 +73,7 @@ def _require_uct() -> ctypes.CDLL:
             "UCX runtime (set LD_LIBRARY_PATH to the UCX install lib "
             "directory, same as the previous UCP-based transport)"
         )
+    _log_rev_once()
     return _uct
 
 
@@ -715,6 +733,45 @@ _COMPONENT_ATTR_FIELD_MD_COUNT = 1 << 1
 _COMPONENT_ATTR_FIELD_MD_RESOURCES = 1 << 2
 
 
+# --------------------------------------------------------------------- #
+# discovery serialization + cache                                        #
+# --------------------------------------------------------------------- #
+# uct_component_query -> verbs query_md_resources -> ibv_get_device_list.
+# In normal UCX usage the component query runs ONCE, single-threaded, at
+# context init. The channel warm-up constructs several links at once and
+# every one of them walked the whole component -> md -> tl tree from its
+# own thread, driving concurrent ibv_get_device_list calls inside the
+# vendor libibverbs -- that raced and produced garbage source pointers
+# for the phase-2 memcpy (the uct_component.c:114 segfault that survived
+# the two-phase fix). The lock serializes the walk; the cache makes it
+# run exactly once per process (resources are static, and one shared md
+# is precisely the UCP model: one md per component, many ifaces).
+_DISCOVER_LOCK = threading.Lock()
+_DISCOVER_CACHE: dict[tuple[str, str], dict] = {}
+
+
+def _net_devices_hint() -> str:
+    """First UCX_NET_DEVICES entry's device part ("rocep131s0f1:1" ->
+    "rocep131s0f1"), so auto-discovery lands on the deployment's RoCE NIC
+    instead of whatever device enumerates first (a bus-mate with a dead
+    port yields "failed to find port" at iface_open)."""
+    value = os.environ.get("UCX_NET_DEVICES", "")
+    first = value.split(",")[0].strip() if value else ""
+    return first.split(":")[0].strip()
+
+
+def _dev_matches(resource_dev: str, want: str) -> bool:
+    """Match a resource dev_name ("dev" or "dev:port") against a wanted
+    "dev" or "dev:port" (port only compared when both sides carry one)."""
+    if resource_dev == want:
+        return True
+    r_dev, _, r_port = resource_dev.partition(":")
+    w_dev, _, w_port = want.partition(":")
+    if r_dev != w_dev:
+        return False
+    return not w_port or not r_port or r_port == w_port
+
+
 def uct_find_resource(dev_name: str, tl_name: str) -> dict:
     """Walk components -> MDs -> transport resources to find the
     (component, md, tl_resource) matching dev_name/tl_name.
@@ -723,16 +780,37 @@ def uct_find_resource(dev_name: str, tl_name: str) -> dict:
     it: first MD_RESOURCE_COUNT alone (the array is not yet allocated),
     then allocate md_resource_count entries and query again with
     MD_RESOURCES -- passing MD_RESOURCES with a NULL array makes
-    uct_component_query memcpy to NULL (that was the real-machine
-    segfault at uct_component.c:114).
+    uct_component_query memcpy to NULL.
 
-    When dev_name is empty, picks the first resource whose tl_name
-    matches (one RoCE device per host in this deployment). Returns
-    {component, md, tl_name, dev_name, rkey_packed_size}; the md stays
-    OPEN (owned by the caller).
+    Selection order when dev_name is empty: the UCX_NET_DEVICES hint,
+    then the first resource whose tl_name matches. The result is cached
+    and serialized (see _DISCOVER_LOCK): concurrent callers get the SAME
+    open md ("md_shared": True -- do not close it from the link).
+
+    Returns {component, md, tl_name, dev_name, rkey_packed_size,
+    md_shared}.
     """
+    key = (dev_name, tl_name)
+    with _DISCOVER_LOCK:
+        cached = _DISCOVER_CACHE.get(key)
+        if cached is not None:
+            return cached
+        result = _uct_find_resource_unlocked(dev_name, tl_name)
+        _DISCOVER_CACHE[key] = result
+        return result
+
+
+def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
     auto = not dev_name
+    hint = _net_devices_hint()
+    want = dev_name or hint
+    if auto:
+        logger.info(
+            "[uct] auto device selection: UCX_NET_DEVICES hint %r",
+            hint or "(none)",
+        )
     u = _require_uct()
+    _log_rev_once()
     components = ctypes.POINTER(ctypes.c_void_p)()
     n_components = ctypes.c_uint32(0)
     rc = u.uct_query_components(
@@ -740,11 +818,19 @@ def uct_find_resource(dev_name: str, tl_name: str) -> dict:
     )
     if rc != _UCS_OK or not components or n_components.value <= 0:
         raise RuntimeError("uct_query_components returned no components")
+    logger.info(
+        "[uct] uct_query_components: %d component(s)", n_components.value
+    )
     available: list[str] = []
+    # every tl-matching resource, each carrying its OPEN md; the winner is
+    # picked after the walk (prefer the wanted device, else the first)
+    candidates: list[dict] = []
     try:
         for ci in range(n_components.value):
             comp = components[ci]
-            # phase 1: count only
+            # phase 1: count only (never the MD_RESOURCES bit here -- the
+            # array does not exist yet, and uct_component.c:114 would
+            # memcpy to NULL)
             attr = _ComponentAttr()
             attr.field_mask = (
                 _COMPONENT_ATTR_FIELD_NAME | _COMPONENT_ATTR_FIELD_MD_COUNT
@@ -755,13 +841,32 @@ def uct_find_resource(dev_name: str, tl_name: str) -> dict:
             if count == 0:
                 continue
             comp_name = attr.name.decode(errors="replace")
-            # phase 2: allocate the array, then query with MD_RESOURCES
-            md_array = (_MdResourceDesc * count)()
+            logger.info(
+                "[uct] component[%d] %s: %d md resource(s)",
+                ci, comp_name, count,
+            )
+            # phase 2: allocate the array (+8 slack entries against a
+            # resource-count change between the two calls), then query
+            # with MD_RESOURCES
+            md_array = (_MdResourceDesc * (count + 8))()
             attr.md_resources = ctypes.cast(md_array, ctypes.c_void_p)
-            attr.field_mask = _COMPONENT_ATTR_FIELD_MD_RESOURCES
-            if u.uct_component_query(comp, ctypes.byref(attr)) != _UCS_OK:
+            attr.field_mask = (
+                _COMPONENT_ATTR_FIELD_MD_COUNT
+                | _COMPONENT_ATTR_FIELD_MD_RESOURCES
+            )
+            rc = u.uct_component_query(comp, ctypes.byref(attr))
+            if rc != _UCS_OK:
+                logger.info(
+                    "[uct] component[%d] %s phase2 query failed: %s",
+                    ci, comp_name, status_name(rc),
+                )
                 continue
-            found: dict | None = None
+            if attr.md_resource_count != count:
+                logger.warning(
+                    "[uct] component[%d] %s md count changed %d -> %d",
+                    ci, comp_name, count, attr.md_resource_count,
+                )
+                count = min(count, attr.md_resource_count)
             for mi in range(count):
                 md_name = md_array[mi].md_name
                 # uct_md_config_read takes env_prefix/filename -- NOT the
@@ -775,12 +880,15 @@ def uct_find_resource(dev_name: str, tl_name: str) -> dict:
                 ):
                     continue
                 md = ctypes.c_void_p()
-                rc = u.uct_md_open(comp, md_name, md_config, ctypes.byref(md))
+                rc = u.uct_md_open(
+                    comp, md_name, md_config, ctypes.byref(md)
+                )
                 # the config is consumed by open: release right after
                 # (uct_hello_world.c:353)
                 u.uct_config_release(md_config)
                 if rc != _UCS_OK or not md.value:
                     continue
+                md_kept = False
                 try:
                     md_attr = _MdAttr()
                     rkey_packed_size = 0
@@ -798,36 +906,55 @@ def uct_find_resource(dev_name: str, tl_name: str) -> dict:
                             r_tl = r.tl_name.decode()
                             r_dev = r.dev_name.decode()
                             available.append(f"{r_dev}/{r_tl}")
-                            if (r_tl == tl_name) and (
-                                auto or r_dev == dev_name
-                            ):
-                                logger.info(
-                                    "[uct] found %s/%s via component %s md %s",
-                                    r_dev,
-                                    r_tl,
-                                    comp_name,
-                                    md_name.decode(),
-                                )
-                                found = {
-                                    "component": ctypes.c_void_p(comp),
-                                    "md": md,
-                                    "tl_name": r_tl,
-                                    "dev_name": r_dev,
-                                    "rkey_packed_size": rkey_packed_size,
-                                }
-                                break
+                            if r_tl != tl_name:
+                                continue
+                            candidates.append({
+                                "component": ctypes.c_void_p(comp),
+                                "md": md,
+                                "tl_name": r_tl,
+                                "dev_name": r_dev,
+                                "rkey_packed_size": rkey_packed_size,
+                                "md_shared": True,
+                            })
+                            md_kept = True
                     finally:
                         u.uct_release_tl_resource_list(tls)
                 finally:
-                    # the returned md stays open for the caller; every
-                    # other md (and failure paths) is closed here
-                    if found is None:
+                    # every md that contributed no candidate is closed
+                    # here; candidate mds are closed after the winner is
+                    # picked below
+                    if not md_kept:
                         u.uct_md_close(md)
-                if found is not None:
-                    return found
     finally:
+        # the components themselves are library-global singletons; this
+        # only frees the handle array, so the returned component handle
+        # stays valid
         u.uct_release_component_list(components)
-    raise RuntimeError(
-        f"no UCT resource matches {dev_name or '(auto)'}/{tl_name}; "
-        f"available: " + "; ".join(available[:16])
+    if not candidates:
+        raise RuntimeError(
+            f"no UCT resource matches {dev_name or want or '(auto)'}"
+            f"/{tl_name}; available: " + "; ".join(available[:16])
+        )
+    winner = None
+    if want:
+        for cand in candidates:
+            if _dev_matches(cand["dev_name"], want):
+                winner = cand
+                break
+    if winner is None:
+        winner = candidates[0]
+        if want:
+            logger.warning(
+                "[uct] no %s resource matches device %r "
+                "(UCX_NET_DEVICES hint / named dev); "
+                "falling back to %s",
+                tl_name, want, winner["dev_name"],
+            )
+    logger.info(
+        "[uct] selected %s/%s (from %d candidate(s))",
+        winner["dev_name"], winner["tl_name"], len(candidates),
     )
+    for cand in candidates:
+        if cand is not winner:
+            u.uct_md_close(cand["md"])
+    return winner

@@ -114,6 +114,7 @@ class UctLink:
         self._ep_addr: Any = None
         self._err_cb_closure: Any = None
         self._am_cb_closure: Any = None
+        self._md_shared = False
         self._rkey_packed_size = 0
         self.device_addr_len = 0
         self.iface_addr_len = 0
@@ -133,6 +134,10 @@ class UctLink:
         res = _u.uct_find_resource(dev_name, tl_name)
         self._component = res["component"]
         self._md = res["md"]
+        # the md comes from the process-wide discovery cache: one md per
+        # component shared by every link (the UCP model). UctLink.close
+        # must NOT close it -- only the process teardown abandons it.
+        self._md_shared = bool(res.get("md_shared", False))
         self.dev_name = res["dev_name"]
         self.tl_name = res["tl_name"]
         self._rkey_packed_size = int(res["rkey_packed_size"] or 0)
@@ -594,7 +599,11 @@ class UctLink:
         if getattr(self, "_async", None) and self._async.value:
             _u.async_context_destroy(self._async)
         self._async = None
-        if getattr(self, "_md", None) and self._md.value:
+        if (
+            getattr(self, "_md", None)
+            and self._md.value
+            and not self._md_shared
+        ):
             with contextlib.suppress(Exception):
                 u.uct_md_close(self._md)
         self._md = None
