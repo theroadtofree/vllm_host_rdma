@@ -79,6 +79,36 @@ from vllm.v1.lwd_comm.data_comm.uct_link import UctLink
 logger = init_logger(__name__)
 
 
+class LwdHostDoneEvent:
+    """Completion event for a send future (host side, device-agnostic).
+
+    query() serves LwdCommFuture's done()/wait()/_finalize polling path;
+    wait/wait_event are no-ops, because the IO thread already serialises
+    frame order on the send link.
+    """
+
+    # Marker consulted by LwdTransferFuture.wait_on_current_stream:
+    # a host event has no device ordering semantics, so ordering a
+    # stream after it must be skipped.
+    is_host_event = True
+
+    def __init__(self) -> None:
+        self._flag = threading.Event()
+
+    def set(self) -> None:
+        self._flag.set()
+
+    def query(self) -> bool:
+        return self._flag.is_set()
+
+    def wait_event(self, _event_or_stream: Any) -> None:  # no-op
+        pass
+
+    def wait(self, _stream: Any = None) -> None:  # no-op
+        """Reverse path of torch Stream.wait_event: a host event carries
+        no device ordering semantics."""
+
+
 # --------------------------------------------------------------------- #
 # TCP keepalive (SO_KEEPALIVE, 5s idle / 1s interval / 3 probes)         #
 # --------------------------------------------------------------------- #
