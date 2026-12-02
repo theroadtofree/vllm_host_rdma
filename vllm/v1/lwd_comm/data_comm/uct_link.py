@@ -304,9 +304,14 @@ class UctLink:
         )
         if rc != _u._UCS_OK:
             self.close()
+            logger.error(
+                "[uct][am-handler] dev=%r id=%d FAILED: %s",
+                self.dev_name, _AM_ID, u.status_name(rc),
+            )
             raise RuntimeError(
                 f"uct_iface_set_am_handler failed {u.status_name(rc)}"
             )
+        logger.error("[uct][am-handler] dev=%r id=%d OK", self.dev_name, _AM_ID)
 
         # create the (unconnected) ep and snapshot our addresses
         ep_params = _u._EpParams()
@@ -316,7 +321,12 @@ class UctLink:
         rc = u.uct_ep_create(ctypes.byref(ep_params), ctypes.byref(self._ep))
         if rc != _u._UCS_OK:
             self.close()
+            logger.error(
+                "[uct][ep-create] dev=%r FAILED: %s",
+                self.dev_name, u.status_name(rc),
+            )
             raise RuntimeError(f"uct_ep_create failed {u.status_name(rc)}")
+        logger.error("[uct][ep-create] dev=%r OK", self.dev_name)
 
         self._dev_addr = ctypes.create_string_buffer(self.device_addr_len)
         rc = u.uct_iface_get_device_address(
@@ -347,9 +357,18 @@ class UctLink:
         )
         if rc != _u._UCS_OK:
             self.close()
+            logger.error(
+                "[uct][addr] dev=%r ep_get_address FAILED: %s",
+                self.dev_name, u.status_name(rc),
+            )
             raise RuntimeError(
                 f"uct_ep_get_address failed {u.status_name(rc)}"
             )
+        logger.error(
+            "[uct][addr] dev=%r addresses captured (dev %d B, ep %d B) "
+            "-- UctLink construction complete",
+            self.dev_name, self.device_addr_len, self.ep_addr_len,
+        )
         self._closable = True
 
     # ------------------------------------------------------------------ #
@@ -386,9 +405,18 @@ class UctLink:
             ctypes.addressof(ep_buf),
         )
         if rc != self._u._UCS_OK:
+            logger.error(
+                "[uct][connect] dev=%r connect_to_ep FAILED: %s "
+                "(peer dev_addr %d B, ep_addr %d B)",
+                self.dev_name, self._u.status_name(rc), dlen, elen,
+            )
             raise RuntimeError(
                 f"uct_ep_connect_to_ep failed {self._u.status_name(rc)}"
             )
+        logger.error(
+            "[uct][connect] dev=%r connect_to_ep OK (RC QP transitioned)",
+            self.dev_name,
+        )
 
     # ------------------------------------------------------------------ #
     # rkey handling                                                       #
@@ -399,6 +427,7 @@ class UctLink:
         The memh stays local (self.block_memh) for zcopy sends."""
         u = self._u
         caps = b""
+        n_ok = 0
         for blk in blocks:
             if blk.index in self.block_memh:
                 raise RuntimeError(f"block {blk.index} registered twice")
@@ -413,6 +442,10 @@ class UctLink:
                 ctypes.byref(memh),
             )
             if rc != u._UCS_OK:
+                logger.error(
+                    "[uct][mem-reg] dev=%r block %d (%d bytes) FAILED: %s",
+                    self.dev_name, blk.index, len(blk.buf), u.status_name(rc),
+                )
                 raise RuntimeError(
                     f"uct_md_mem_reg failed for block {blk.index}: "
                     f"{u.status_name(rc)}"
@@ -431,6 +464,13 @@ class UctLink:
             self.block_rkey[blk.index] = rkey
             self.block_addr[blk.index] = blk.addr
             caps += struct.pack("!QI", blk.addr, self._rkey_packed_size) + rkey
+            n_ok += 1
+        logger.error(
+            "[uct][mem-reg] dev=%r registered %d block(s) x %d bytes "
+            "(rkey_packed_size=%d, caps %d bytes)",
+            self.dev_name, n_ok, len(blocks[0].buf) if blocks else 0,
+            self._rkey_packed_size, len(caps),
+        )
         return caps
 
     def unpack_rkey(self, blob: bytes) -> int:

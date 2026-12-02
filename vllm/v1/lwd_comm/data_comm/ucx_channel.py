@@ -710,12 +710,29 @@ class LwdUcxChannel:
         """Connect side: TCP connect to data_port, exchange UHC3, connect
         the UCT ep, return a link ready for the IO thread to adopt.
         The TCP fd stays open for the channel's lifetime (keepalive)."""
-        link = _Link(self)
+        # every stage below logs its own completion, and the except logs
+        # the full traceback: the supervisor retries silently otherwise
+        # and a half-built link leaves no trace of WHY
+        logger.error(
+            "[ucx-chan][hs] %s: building link towards %s:%d",
+            self._name, host, port,
+        )
+        try:
+            link = _Link(self)
+        except Exception:
+            logger.exception(
+                "[ucx-chan][hs] %s: UCT link construction failed", self._name,
+            )
+            raise
         fd = _sock.c_open()
         try:
             if self._cfg_traffic_class is not None:
                 _sock.c_set_tos(fd, self._cfg_traffic_class)
             _sock.c_connect_timeout(fd, host, port, self._hs_timeout_s)
+            logger.error(
+                "[ucx-chan][hs] %s: TCP connected to %s:%d",
+                self._name, host, port,
+            )
             _sock.c_set_sock_timeouts(fd, self._hs_timeout_s)
             _set_keepalive(fd)
             # send our UHC3 hello (UCT addresses + caps)
@@ -724,20 +741,37 @@ class LwdUcxChannel:
                 link.caps_blob, self._put_thresh,
             )
             _sock.c_send_bytes(fd, mine)
+            logger.error(
+                "[ucx-chan][hs] %s: hello sent (%d bytes, %d slots)",
+                self._name, len(mine), link.caps_n_slots,
+            )
             # receive the peer's UHC3 reply
             hdr = _hs_recv_exact(fd, _HS_HEADER.size)
             max_msg, session, token, n_slots, caps_len, pthresh = _hs_parse_header(
                 hdr, self._block_bytes, self._token
             )
             caps = _hs_recv_exact(fd, caps_len) if caps_len else b""
+            logger.error(
+                "[ucx-chan][hs] %s: peer hello parsed (max_msg=%d "
+                "session=%d n_slots=%d caps_len=%d put_thresh=%d)",
+                self._name, max_msg, session, n_slots, caps_len, pthresh,
+            )
             link.peer_session = session
             link.peer_max_msg = max_msg
             link.set_peer_caps(n_slots, pthresh, caps)
             # the body starts after the fixed header: the peer's
             # pack_addresses() blob is the first part of the caps
             link.connect_peer(caps)
+            logger.error(
+                "[ucx-chan][hs] %s: uct_ep_connect_to_ep done -- link up",
+                self._name,
+            )
             link.tcp_fd = fd  # the channel owns the fd (keepalive)
         except Exception:
+            logger.exception(
+                "[ucx-chan][hs] %s: handshake with %s:%d failed",
+                self._name, host, port,
+            )
             with contextlib.suppress(Exception):
                 _sock.c_close(fd)
             link.close()
@@ -747,7 +781,14 @@ class LwdUcxChannel:
     def _build_from_fd(self, fd: int, hdr: bytes | None = None) -> _Link:
         """Serve side: finish the handshake on an accepted fd, connect the
         UCT ep. The fd stays open (keepalive)."""
-        link = _Link(self)
+        try:
+            link = _Link(self)
+        except Exception:
+            logger.exception(
+                "[ucx-chan][hs] %s: UCT link construction failed (serve)",
+                self._name,
+            )
+            raise
         try:
             _sock.c_set_sock_timeouts(fd, self._hs_timeout_s)
             _set_keepalive(fd)
@@ -757,6 +798,11 @@ class LwdUcxChannel:
                 hdr, self._block_bytes, self._token
             )
             caps = _hs_recv_exact(fd, caps_len) if caps_len else b""
+            logger.error(
+                "[ucx-chan][hs] %s: peer hello parsed (serve: max_msg=%d "
+                "session=%d n_slots=%d caps_len=%d)",
+                self._name, max_msg, session, n_slots, caps_len,
+            )
             # reply with our UHC3 (addresses + caps)
             mine = _hs_pack(
                 self._block_bytes, self._token, link.caps_n_slots,
@@ -767,8 +813,16 @@ class LwdUcxChannel:
             link.peer_max_msg = max_msg
             link.set_peer_caps(n_slots, pthresh, caps)
             link.connect_peer(caps)
+            logger.error(
+                "[ucx-chan][hs] %s: uct_ep_connect_to_ep done -- link up "
+                "(serve)", self._name,
+            )
             link.tcp_fd = fd
         except Exception:
+            logger.exception(
+                "[ucx-chan][hs] %s: handshake on accepted fd failed",
+                self._name,
+            )
             with contextlib.suppress(Exception):
                 _sock.c_close(fd)
             link.close()
