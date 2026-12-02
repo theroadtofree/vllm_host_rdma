@@ -1156,12 +1156,10 @@ class _Link:
     wiring. Owned by the channel's IO thread after adopt."""
 
     def __init__(self, ch: LwdUcxChannel) -> None:
+        # dev_name empty -> auto-discover (the first rc_verbs resource
+        # on the host, exactly how the UCP path never needed the caller
+        # to name a device)
         dev = ch._dev_name
-        if not dev:
-            raise RuntimeError(
-                "LwdUcxConfig.dev_name is required (the UCT resource to "
-                "open, e.g. 'rocep131s0f1')"
-            )
         self.adopted = threading.Event()
         self.peer_session = 0
         self.peer_max_msg = 0

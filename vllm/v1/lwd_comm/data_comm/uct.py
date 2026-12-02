@@ -634,19 +634,23 @@ def uct_find_resource(dev_name: str, tl_name: str) -> dict:
     (component, md, tl_resource) matching dev_name/tl_name (e.g.
     'rocep131s0f1' / 'rc_verbs').
 
-    Returns {component, md, tl_name, dev_name}. Raises RuntimeError when
-    not found, logging the available resource list for diagnosis.
+    When dev_name is empty, auto-discovers the FIRST resource whose
+    tl_name matches -- the deployment typically has one RoCE device,
+    and the UCP path never needed the caller to name it. Returns
+    {component, md, tl_name, dev_name}. Raises RuntimeError when not
+    found, logging the available resource list for diagnosis.
     """
     import logging
 
     log = logging.getLogger(__name__)
+    auto = not dev_name  # empty -> pick the first matching tl_name
     u = _require_uct()
     components = ctypes.POINTER(ctypes.c_void_p)()
     n_components = ctypes.c_uint32(0)
     rc = u.uct_query_components(
         ctypes.byref(components), ctypes.byref(n_components)
     )
-    if rc != _UCS_OK or not components or n_components.value == 0:
+    if rc != _UCS_OK or not components or n_components.value <= 0:
         raise RuntimeError("uct_query_components returned no components")
     available: list[str] = []
     try:
@@ -687,7 +691,7 @@ def uct_find_resource(dev_name: str, tl_name: str) -> dict:
                             r_tl = r.tl_name.decode()
                             r_dev = r.dev_name.decode()
                             available.append(f"{r_dev}/{r_tl}")
-                            if r_dev == dev_name and r_tl == tl_name:
+                            if (r_tl == tl_name) and (auto or r_dev == dev_name):
                                 log.info(
                                     "[uct] found %s/%s via component %s md %s",
                                     r_dev,
