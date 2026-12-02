@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import logging
 import struct
 from dataclasses import dataclass
 
@@ -45,7 +46,11 @@ from vllm.v1.lwd_comm.data_comm.uct import (
     UCT_IFACE_PARAM_FIELD_ERR_HANDLER,
     UCT_IFACE_PARAM_FIELD_ERR_HANDLER_ARG,
     UCT_IFACE_PARAM_FIELD_OPEN_MODE,
+    UCT_PROGRESS_RECV,
+    UCT_PROGRESS_SEND,
 )
+
+logger = logging.getLogger(__name__)
 
 # AM id for all UHC3 messages (private range, well below protocol ids)
 _AM_ID = UCT_AM_ID_PRIV_BASE + 1
@@ -91,6 +96,7 @@ class UctLink:
         err_cb=None,
         am_cb=None,
         am_arg=None,
+        qos=None,
     ) -> None:
         u = _u._require_uct()
         self._u = u
@@ -112,17 +118,31 @@ class UctLink:
                 f"uct_worker_create failed {u.status_name(rc)}"
             )
 
-        # read the iface config so open gets the env-provided defaults
-        # (IB_TRAFFIC_CLASS / IB_SL ride the same config the UCP path used)
+        # read the iface config so open gets the env-provided defaults;
+        # then inject QoS (IB_TRAFFIC_CLASS / IB_SL) into the config
+        # exactly as UCP's ucp_apply_uct_config_list does (ucp_context.c:
+        # 989-1002) -- these keys are read by rc_verbs at QP creation
+        # (ib_iface.c:178/1047) and reach the wire via GRH traffic_class.
+        # The function is uct_md_iface_config_read (md is the first arg).
         iface_config = ctypes.c_void_p()
-        rc = u.uct_iface_config_read(
-            tl_name.encode(), None, None, ctypes.byref(iface_config)
+        rc = u.uct_md_iface_config_read(
+            self._md, tl_name.encode(), None, None, ctypes.byref(iface_config)
         )
         if rc != _u._UCS_OK:
             self.close()
             raise RuntimeError(
-                f"uct_iface_config_read failed {u.status_name(rc)}"
+                f"uct_md_iface_config_read failed {u.status_name(rc)}"
             )
+        if qos is not None:
+            for key, value in qos.items():
+                rc = u.uct_config_modify(
+                    iface_config, key.encode(), str(value).encode()
+                )
+                if rc != _u._UCS_OK:
+                    logger.warning(
+                        "uct_config_modify(%s=%s) failed %s",
+                        key, value, u.status_name(rc),
+                    )
 
         params = _u._IfaceParams()
         params.field_mask = (
@@ -155,6 +175,21 @@ class UctLink:
             raise RuntimeError(
                 f"uct_iface_open({dev_name}/{tl_name}) failed "
                 f"{u.status_name(rc)}"
+            )
+        # release the config handle: UCP does this immediately after
+        # uct_iface_open (ucp_worker.c:1489); leaking it leaks the
+        # parsed env/config tree
+        u.uct_config_release(iface_config)
+
+        # enable progress: without this the iface is inert and
+        # uct_iface_progress returns 0 forever (ucp_worker.c:609)
+        rc = u.uct_iface_progress_enable(
+            self._iface, UCT_PROGRESS_SEND | UCT_PROGRESS_RECV
+        )
+        if rc != _u._UCS_OK:
+            self.close()
+            raise RuntimeError(
+                f"uct_iface_progress_enable failed {u.status_name(rc)}"
             )
 
         # query attributes (address lengths, caps) and sanity-check the

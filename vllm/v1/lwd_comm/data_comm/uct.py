@@ -63,6 +63,13 @@ _UCS_OK = 0
 # --------------------------------------------------------------------- #
 # constants (from uct.h / uct_def.h)                                    #
 # --------------------------------------------------------------------- #
+# progress enable flags (uct.h:555-556): UCP calls
+# uct_iface_progress_enable(iface, UCT_PROGRESS_SEND|UCT_PROGRESS_RECV)
+# after iface_open (ucp_worker.c:609) -- without this, the iface is
+# inert and uct_iface_progress returns 0 forever
+UCT_PROGRESS_SEND = 1 << 0
+UCT_PROGRESS_RECV = 1 << 1
+
 UCT_IFACE_OPEN_MODE_DEVICE = 1 << 0
 
 UCT_IFACE_PARAM_FIELD_OPEN_MODE = 1 << 1
@@ -345,14 +352,27 @@ def _bind_uct() -> None:
     ]
     u.uct_worker_create.restype = ctypes.c_int
     u.uct_worker_destroy.argtypes = [ctypes.c_void_p]
-    # iface
-    u.uct_iface_config_read.argtypes = [
+    # iface config: the correct function is uct_md_iface_config_read (NOT
+    # uct_iface_config_read -- that symbol does not exist in libuct; the
+    # official example uct_hello_world.c uses this exact form)
+    u.uct_md_iface_config_read.argtypes = [
+        ctypes.c_void_p,  # md
         ctypes.c_char_p,  # tl_name
         ctypes.c_char_p,  # env_prefix
         ctypes.c_char_p,  # filename
         ctypes.POINTER(ctypes.c_void_p),
     ]
-    u.uct_iface_config_read.restype = ctypes.c_int
+    u.uct_md_iface_config_read.restype = ctypes.c_int
+    u.uct_config_release.argtypes = [ctypes.c_void_p]
+    # uct_config_modify: inject QoS (IB_TRAFFIC_CLASS / IB_SL) into the
+    # iface config before uct_iface_open -- exactly what UCP's
+    # ucp_apply_uct_config_list does (ucp_context.c:989-1002)
+    u.uct_config_modify.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+    ]
+    u.uct_config_modify.restype = ctypes.c_int
     u.uct_iface_open.argtypes = [
         ctypes.c_void_p,  # md
         ctypes.c_void_p,  # worker

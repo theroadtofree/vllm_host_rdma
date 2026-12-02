@@ -1143,9 +1143,18 @@ class _Link:
         # the AM receive callback: fires inside progress, routes to the
         # channel's _on_am
         self._ch = ch
+        # QoS: inject IB_TRAFFIC_CLASS / IB_SL into the iface config,
+        # same keys the UCP path used (UCP did it in
+        # ucp_apply_uct_config_list before every iface_open)
+        qos = {}
+        if ch._cfg_traffic_class is not None:
+            qos["IB_TRAFFIC_CLASS"] = str(int(ch._cfg_traffic_class))
+        if ch._cfg_sl is not None:
+            qos["IB_SL"] = str(int(ch._cfg_sl))
         self._link = UctLink(
             dev, ch._tl_name,
             err_cb=self._err_cb, am_cb=self._am_cb, am_arg=id(self),
+            qos=qos if qos else None,
         )
         # register the channel's blocks on this link's MD; the packed
         # caps go into the UHC3 handshake
