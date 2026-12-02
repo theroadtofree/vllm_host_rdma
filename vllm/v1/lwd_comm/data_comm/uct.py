@@ -54,7 +54,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-02 rev4 (discovery NameError fixed + full walk logging)"
+_REV = "2026-12-02 rev5 (TlResourceDesc phantom pad removed)"
 
 _rev_logged = False
 
@@ -184,15 +184,21 @@ class _MdResourceDesc(ctypes.Structure):
 
 
 class _TlResourceDesc(ctypes.Structure):
-    """uct_tl_resource_desc_t: tl_name[10] + pad[6] + dev_name[32] +
-    dev_type(enum,4) + sys_device(int,4)."""
+    """uct_tl_resource_desc_t (uct.h:328-335): tl_name[10] is IMMEDIATELY
+    followed by dev_name[32] -- char arrays align to 1, there is NO
+    padding between them (dev_name at offset 10, dev_type 4-aligned at
+    44, sizeof 52). The rev2-rev4 binding inserted a phantom 6-byte pad,
+    so dev_name read as the real name minus its first 6 chars
+    ('rocep131s0f1:1' -> '31s0f1:1') and the array stride was 56 instead
+    of 52, garbling every entry after the first. That truncated name is
+    exactly the '31s0f0:1: failed to find port' on the edge: it never
+    matched the md's real device name at uct_iface_open."""
 
     _fields_ = [
         ("tl_name", ctypes.c_char * 10),  # UCT_TL_NAME_MAX
-        ("_pad", ctypes.c_uint8 * 6),
-        ("dev_name", ctypes.c_char * 32),  # UCT_DEVICE_NAME_MAX
-        ("dev_type", ctypes.c_int),
-        ("sys_device", ctypes.c_int),
+        ("dev_name", ctypes.c_char * 32),  # UCT_DEVICE_NAME_MAX, offset 10
+        ("dev_type", ctypes.c_int),  # offset 44 (auto 4-alignment)
+        ("sys_device", ctypes.c_int),  # offset 48
     ]
 
 
