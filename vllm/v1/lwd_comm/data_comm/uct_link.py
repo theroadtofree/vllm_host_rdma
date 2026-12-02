@@ -167,7 +167,7 @@ class UctLink:
         )
         if rc != _u._UCS_OK:
             self.close()
-            raise RuntimeError(f"uct_worker_create failed {u.status_name(rc)}")
+            raise RuntimeError(f"uct_worker_create failed {_u.status_name(rc)}")
 
         # read the iface config so open gets the env-provided defaults,
         # then inject QoS (IB_TRAFFIC_CLASS / IB_SL) -- the function is
@@ -179,7 +179,7 @@ class UctLink:
         if rc != _u._UCS_OK:
             self.close()
             raise RuntimeError(
-                f"uct_md_iface_config_read failed {u.status_name(rc)}"
+                f"uct_md_iface_config_read failed {_u.status_name(rc)}"
             )
         try:
             if qos is not None:
@@ -190,7 +190,7 @@ class UctLink:
                     if rc != _u._UCS_OK:
                         logger.warning(
                             "uct_config_modify(%s=%s) failed %s",
-                            key, value, u.status_name(rc),
+                            key, value, _u.status_name(rc),
                         )
 
             params = _u._IfaceParams()
@@ -235,11 +235,11 @@ class UctLink:
                     "[uct][iface-open] dev=%r tl=%r FAILED: %s "
                     "(a preceding UCX 'failed to find port' line means the "
                     "dev_name's port is not usable on this NIC)",
-                    self.dev_name, tl_name, u.status_name(rc),
+                    self.dev_name, tl_name, _u.status_name(rc),
                 )
                 raise RuntimeError(
                     f"uct_iface_open({self.dev_name}/{self.tl_name}) failed "
-                    f"{u.status_name(rc)}"
+                    f"{_u.status_name(rc)}"
                 )
             logger.error(
                 "[uct][iface-open] dev=%r tl=%r OK",
@@ -258,7 +258,7 @@ class UctLink:
         if rc != _u._UCS_OK:
             self.close()
             raise RuntimeError(
-                f"uct_iface_progress_enable failed {u.status_name(rc)}"
+                f"uct_iface_progress_enable failed {_u.status_name(rc)}"
             )
 
         # query attributes (address lengths, caps) and sanity-check the
@@ -267,7 +267,7 @@ class UctLink:
         rc = u.uct_iface_query(self._iface, ctypes.byref(self._attr))
         if rc != _u._UCS_OK:
             self.close()
-            raise RuntimeError(f"uct_iface_query failed {u.status_name(rc)}")
+            raise RuntimeError(f"uct_iface_query failed {_u.status_name(rc)}")
         flags = self._attr.cap.flags
         required = (
             UCT_IFACE_FLAG_CONNECT_TO_EP
@@ -306,10 +306,10 @@ class UctLink:
             self.close()
             logger.error(
                 "[uct][am-handler] dev=%r id=%d FAILED: %s",
-                self.dev_name, _AM_ID, u.status_name(rc),
+                self.dev_name, _AM_ID, _u.status_name(rc),
             )
             raise RuntimeError(
-                f"uct_iface_set_am_handler failed {u.status_name(rc)}"
+                f"uct_iface_set_am_handler failed {_u.status_name(rc)}"
             )
         logger.error("[uct][am-handler] dev=%r id=%d OK", self.dev_name, _AM_ID)
 
@@ -323,9 +323,9 @@ class UctLink:
             self.close()
             logger.error(
                 "[uct][ep-create] dev=%r FAILED: %s",
-                self.dev_name, u.status_name(rc),
+                self.dev_name, _u.status_name(rc),
             )
-            raise RuntimeError(f"uct_ep_create failed {u.status_name(rc)}")
+            raise RuntimeError(f"uct_ep_create failed {_u.status_name(rc)}")
         logger.error("[uct][ep-create] dev=%r OK", self.dev_name)
 
         self._dev_addr = ctypes.create_string_buffer(self.device_addr_len)
@@ -335,7 +335,7 @@ class UctLink:
         if rc != _u._UCS_OK:
             self.close()
             raise RuntimeError(
-                f"uct_iface_get_device_address failed {u.status_name(rc)}"
+                f"uct_iface_get_device_address failed {_u.status_name(rc)}"
             )
         self._iface_addr = (
             ctypes.create_string_buffer(self.iface_addr_len)
@@ -349,7 +349,7 @@ class UctLink:
             if rc != _u._UCS_OK:
                 self.close()
                 raise RuntimeError(
-                    f"uct_iface_get_address failed {u.status_name(rc)}"
+                    f"uct_iface_get_address failed {_u.status_name(rc)}"
                 )
         self._ep_addr = ctypes.create_string_buffer(self.ep_addr_len)
         rc = u.uct_ep_get_address(
@@ -359,10 +359,10 @@ class UctLink:
             self.close()
             logger.error(
                 "[uct][addr] dev=%r ep_get_address FAILED: %s",
-                self.dev_name, u.status_name(rc),
+                self.dev_name, _u.status_name(rc),
             )
             raise RuntimeError(
-                f"uct_ep_get_address failed {u.status_name(rc)}"
+                f"uct_ep_get_address failed {_u.status_name(rc)}"
             )
         logger.error(
             "[uct][addr] dev=%r addresses captured (dev %d B, ep %d B) "
@@ -404,14 +404,14 @@ class UctLink:
             ctypes.addressof(dev_buf),
             ctypes.addressof(ep_buf),
         )
-        if rc != self._u._UCS_OK:
+        if rc != _u._UCS_OK:
             logger.error(
                 "[uct][connect] dev=%r connect_to_ep FAILED: %s "
                 "(peer dev_addr %d B, ep_addr %d B)",
-                self.dev_name, self._u.status_name(rc), dlen, elen,
+                self.dev_name, _u.status_name(rc), dlen, elen,
             )
             raise RuntimeError(
-                f"uct_ep_connect_to_ep failed {self._u.status_name(rc)}"
+                f"uct_ep_connect_to_ep failed {_u.status_name(rc)}"
             )
         logger.error(
             "[uct][connect] dev=%r connect_to_ep OK (RC QP transitioned)",
@@ -441,23 +441,23 @@ class UctLink:
                 # (peer's put target) role
                 ctypes.byref(memh),
             )
-            if rc != u._UCS_OK:
+            if rc != _u._UCS_OK:
                 logger.error(
                     "[uct][mem-reg] dev=%r block %d (%d bytes) FAILED: %s",
-                    self.dev_name, blk.index, len(blk.buf), u.status_name(rc),
+                    self.dev_name, blk.index, len(blk.buf), _u.status_name(rc),
                 )
                 raise RuntimeError(
                     f"uct_md_mem_reg failed for block {blk.index}: "
-                    f"{u.status_name(rc)}"
+                    f"{_u.status_name(rc)}"
                 )
             rkey_buf = ctypes.create_string_buffer(self._rkey_packed_size)
             rc = u.uct_md_mkey_pack(
                 self._md, memh, ctypes.addressof(rkey_buf)
             )
-            if rc != u._UCS_OK:
+            if rc != _u._UCS_OK:
                 raise RuntimeError(
                     f"uct_md_mkey_pack failed for block {blk.index}: "
-                    f"{u.status_name(rc)}"
+                    f"{_u.status_name(rc)}"
                 )
             rkey = bytes(rkey_buf.raw)
             self.block_memh[blk.index] = memh
@@ -484,8 +484,8 @@ class UctLink:
         rc = u.uct_rkey_unpack(
             self._component, ctypes.addressof(buf), ctypes.byref(bundle)
         )
-        if rc != u._UCS_OK:
-            raise RuntimeError(f"uct_rkey_unpack failed {u.status_name(rc)}")
+        if rc != _u._UCS_OK:
+            raise RuntimeError(f"uct_rkey_unpack failed {_u.status_name(rc)}")
         self._peer_bundles.append(bundle)
         return int(bundle.rkey)
 
@@ -523,7 +523,7 @@ class UctLink:
             self._pack_closures.pop()
         if n < 0:
             raise RuntimeError(
-                f"uct_ep_am_bcopy failed {self._u.status_name(int(n))}"
+                f"uct_ep_am_bcopy failed {_u.status_name(int(n))}"
             )
 
     def am_zcopy(self, tag: int, addr: int, size: int, blk_index: int,
@@ -557,7 +557,7 @@ class UctLink:
         if rc != _u._UCS_OK and rc != -1:  # -1 = UCS_IN_PROGRESS
             self._drop_comp(holder)
             raise RuntimeError(
-                f"uct_ep_am_zcopy failed {self._u.status_name(rc)}"
+                f"uct_ep_am_zcopy failed {_u.status_name(rc)}"
             )
 
     def put_zcopy(
@@ -587,7 +587,7 @@ class UctLink:
         if rc != _u._UCS_OK and rc != -1:  # -1 = UCS_IN_PROGRESS
             self._drop_comp(holder)
             raise RuntimeError(
-                f"uct_ep_put_zcopy failed {self._u.status_name(rc)}"
+                f"uct_ep_put_zcopy failed {_u.status_name(rc)}"
             )
 
     # ------------------------------------------------------------------ #

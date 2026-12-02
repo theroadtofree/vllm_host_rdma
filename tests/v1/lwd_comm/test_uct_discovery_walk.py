@@ -151,6 +151,41 @@ class _FakeLib:
         self.released_lists += 1
 
 
+def _guard_symbol_contract() -> list[str]:
+    """uct_link.py / uct.py may read only REAL shared-library symbols off
+    the CDLL handles; module helpers (_UCS_OK, status_name) live on the
+    uct MODULE (_u). Reading them off the handle compiles fine and fails
+    only on the machine with 'undefined symbol' -- that was the
+    register_blocks crash of rev2..rev7, so it is pinned here."""
+    import ast
+
+    bad: list[str] = []
+    data_comm = UCT_PATH.parent
+    for fname, handles, prefixes in (
+        ("uct_link.py", {"u", "self._u"}, ("uct_",)),
+        ("uct.py", {"u", "_uct", "_ucs"}, ("uct_", "ucs_")),
+    ):
+        tree = ast.parse(
+            (data_comm / fname).read_text(encoding="utf-8"), filename=fname
+        )
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Attribute):
+                continue
+            value = node.value
+            obj = None
+            if isinstance(value, ast.Name):
+                obj = value.id
+            elif (
+                isinstance(value, ast.Attribute)
+                and isinstance(value.value, ast.Name)
+                and value.value.id == "self"
+            ):
+                obj = "self." + value.attr
+            if obj in handles and not node.attr.startswith(prefixes):
+                bad.append(f"{fname}:{node.lineno} {obj}.{node.attr}")
+    return bad
+
+
 def main() -> int:
     uct = _load_uct()
     os.environ["UCX_NET_DEVICES"] = "rocep131s0f1:1,enp131s0f1"
@@ -183,6 +218,10 @@ def main() -> int:
 
     # every md that produced tl resources must have released its list
     assert lib.released_lists >= 2
+
+    # static guard: module attributes must never be read off the CDLL
+    offenders = _guard_symbol_contract()
+    assert not offenders, f"CDLL non-symbol reads: {offenders}"
 
     print("WALK-TEST: OK")
     print(f"  selected dev={res['dev_name']!r} tl={res['tl_name']!r}")
