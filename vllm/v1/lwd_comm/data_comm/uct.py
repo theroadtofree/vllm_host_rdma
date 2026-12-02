@@ -1,57 +1,58 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""libuct (UCX transport layer) ctypes bindings for the LWD host data plane.
+"""libuct/libucs ctypes bindings for the LWD host data plane.
 
 UHC3 replaces the UCP wireup kernel with UCT-level connection management:
 UCP's random-port wireup is bypassed by opening a ``rc_verbs`` iface and
 calling ``uct_ep_connect_to_ep`` with addresses exchanged over our own
 data_port TCP handshake -- the same "app owns the exchange channel" model
 as CANN hcomm and libfabric. libuct handles the container-specific
-libibverbs ABI underneath (UCX is compiled and linked against whatever
-libibverbs ships in the deployment), so this file binds only UCX's stable
-public C API.
+libibverbs ABI underneath, so this file binds only UCX's public C API.
 
-Entry points used (signatures from src/uct/api/uct.h, UCX 1.22):
-  resource discovery : uct_query_components / uct_component_query /
-                       uct_md_open / uct_md_query / uct_md_query_tl_resources
-  iface / worker     : uct_worker_create / uct_iface_open / uct_iface_query /
-                       uct_iface_get_address / uct_iface_get_device_address
-  ep                 : uct_ep_create / uct_ep_get_address /
-                       uct_ep_connect_to_ep / uct_ep_destroy
-  memory             : uct_md_mem_reg / uct_md_mem_dereg / uct_md_mkey_pack /
-                       uct_rkey_unpack / uct_rkey_release
-  data               : uct_ep_am_bcopy / uct_ep_am_zcopy / uct_ep_put_zcopy
-  receive            : uct_iface_set_am_handler
-  progress           : uct_iface_progress
+Every struct layout, field-mask bit, and function signature below was
+verified line-by-line against the UCX source tree (C:\\ucx\\ucx):
+  structs      : uct.h / uct_def.h / api/tl.h / ucs/type/cpu_set.h
+  call pattern : examples/uct_hello_world.c (two-phase component query,
+                 md_config_read -> md_open -> config_release, async ctx)
 
-This file is the binding layer only: library loading, status values,
-param/result structures (opaque handles everywhere -- UCT hides
-PD/QP/CQ/MR entirely), function bindings with argtypes, and a resource
-discovery helper that mirrors hello_world.c's component/md/tl walk. No
-protocol, no link, no pool.
+Inline functions (UCT_INLINE_API -- compiled into the caller, NOT exported
+from libuct.so) are replaced by direct calls through the function pointers
+they dereference:
+  uct_iface_progress* / uct_ep_am_* / uct_ep_put_zcopy -> ops struct
+  (offsets computed from uct_iface_ops_t's field order in api/tl.h).
 """
 
 from __future__ import annotations
 
 import ctypes
+import logging
+
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------- #
-# library loading (same names the UCP binding layer uses)               #
+# library loading (libuct + libucs, same names UCP loads)                #
 # --------------------------------------------------------------------- #
 _uct: ctypes.CDLL | None
-try:
-    _uct = ctypes.CDLL("libuct.so.0")
-except OSError:
-    try:
-        _uct = ctypes.CDLL("libuct.so")
-    except OSError:
-        _uct = None
+_ucs: ctypes.CDLL | None
+
+
+def _load(name: str) -> ctypes.CDLL | None:
+    for candidate in (name, name + ".0"):
+        try:
+            return ctypes.CDLL(candidate)
+        except OSError:
+            continue
+    return None
+
+
+_uct = _load("libuct.so")
+_ucs = _load("libucs.so")
 
 
 def _require_uct() -> ctypes.CDLL:
     if _uct is None:
         raise RuntimeError(
-            "libuct.so.0 not found: the UHC3 host data plane requires the "
+            "libuct.so not found: the UHC3 host data plane requires the "
             "UCX runtime (set LD_LIBRARY_PATH to the UCX install lib "
             "directory, same as the previous UCP-based transport)"
         )
@@ -61,39 +62,49 @@ def _require_uct() -> ctypes.CDLL:
 _UCS_OK = 0
 
 # --------------------------------------------------------------------- #
-# constants (from uct.h / uct_def.h)                                    #
+# constants (verified against uct.h / uct_def.h)                         #
 # --------------------------------------------------------------------- #
-# progress enable flags (uct.h:555-556): UCP calls
+# progress enable flags (uct.h): UCP calls
 # uct_iface_progress_enable(iface, UCT_PROGRESS_SEND|UCT_PROGRESS_RECV)
-# after iface_open (ucp_worker.c:609) -- without this, the iface is
-# inert and uct_iface_progress returns 0 forever
+# after iface_open -- without this the iface is inert
 UCT_PROGRESS_SEND = 1 << 0
 UCT_PROGRESS_RECV = 1 << 1
 
 UCT_IFACE_OPEN_MODE_DEVICE = 1 << 0
 
+# uct.h enum uct_iface_params_field
+UCT_IFACE_PARAM_FIELD_CPU_MASK = 1 << 0
 UCT_IFACE_PARAM_FIELD_OPEN_MODE = 1 << 1
 UCT_IFACE_PARAM_FIELD_DEVICE = 1 << 2
-UCT_IFACE_PARAM_FIELD_ERR_HANDLER = 1 << 7
+UCT_IFACE_PARAM_FIELD_RX_HEADROOM = 1 << 5
 UCT_IFACE_PARAM_FIELD_ERR_HANDLER_ARG = 1 << 6
+UCT_IFACE_PARAM_FIELD_ERR_HANDLER = 1 << 7
 
+# uct.h enum uct_ep_params_field
 UCT_EP_PARAM_FIELD_IFACE = 1 << 0
 UCT_EP_PARAM_FIELD_DEV_ADDR = 1 << 2
 UCT_EP_PARAM_FIELD_IFACE_ADDR = 1 << 3
 
-UCT_IFACE_FLAG_CONNECT_TO_EP = 1 << 1
+# uct.h iface capability flags (UCT_RESOURCE_IFACE_CAP)
 UCT_IFACE_FLAG_CONNECT_TO_IFACE = 1 << 0
+UCT_IFACE_FLAG_CONNECT_TO_EP = 1 << 1
+UCT_IFACE_FLAG_PUT_ZCOPY = 1 << 3
 UCT_IFACE_FLAG_AM_BCOPY = 1 << 5
 UCT_IFACE_FLAG_AM_ZCOPY = 1 << 7
-UCT_IFACE_FLAG_PUT_ZCOPY = 1 << 3
 UCT_IFACE_FLAG_ERRHANDLE_PEER_FAILURE = 1 << 10
 
+# thread/async modes
 UCS_THREAD_MODE_SERIALIZED = 1
-UCT_CB_FLAG_ASYNC = 1 << 1
+UCS_ASYNC_MODE_THREAD_SPINLOCK = 1  # ucs/config/types.h enum order
 
 UCT_AM_ID_PRIV_BASE = 128  # first private AM id (below are protocol-reserved)
 
-# ucs_status_t decode (subset, from ucs/type/status.h)
+# uct.h enum uct_md_mem_flags: remote put + remote get + local read +
+# local write (verbs MRs get full device access by default, ib_md.c:1594;
+# this marks the RMA intent explicitly)
+UCT_MD_MEM_ACCESS_RMA = 0x360
+
+# ucs_status_t decode (subset)
 _STATUS_NAMES = {
     0: "OK",
     -1: "IN_PROGRESS",
@@ -119,106 +130,117 @@ _STATUS_NAMES = {
 
 
 def status_name(status: int) -> str:
-    return _STATUS_NAMES.get(status, f"status-{status}")
+    return _STATUS_NAMES.get(int(status), f"status-{status}")
 
 
 # --------------------------------------------------------------------- #
-# structures (only the ones we actually populate/read)                  #
+# structures (layouts verified against the UCX headers)                  #
 # --------------------------------------------------------------------- #
 class _ComponentAttr(ctypes.Structure):
-    """uct_component_attr_t (exact layout from uct.h:245-280 +
-    uct_def.h:18): field_mask(u64) + name(char[16]) +
-    md_resource_count(u32, padded) + md_resources(ptr) + flags(u64).
-    NOTE: UCT_COMPONENT_NAME_MAX is 16, NOT 64 -- using 64 shifted all
-    subsequent fields and caused a segfault in memcpy inside
-    uct_component_query."""
+    """uct_component_attr_t (uct.h:245-280): field_mask(u64) + name[16] +
+    md_resource_count(u32) + pad + md_resources(ptr) + flags(u64)."""
+
     _fields_ = [
         ("field_mask", ctypes.c_uint64),
-        ("name", ctypes.c_char * 16),  # UCT_COMPONENT_NAME_MAX = 16
+        ("name", ctypes.c_char * 16),  # UCT_COMPONENT_NAME_MAX
         ("md_resource_count", ctypes.c_uint32),
-        ("_pad", ctypes.c_uint32),  # align the pointer to 8
-        ("md_resources", ctypes.c_void_p),  # ptr to uct_md_resource_desc_t[]
+        ("_pad", ctypes.c_uint32),
+        ("md_resources", ctypes.c_void_p),  # uct_md_resource_desc_t[]
         ("flags", ctypes.c_uint64),
     ]
 
 
 class _MdResourceDesc(ctypes.Structure):
-    """uct_md_resource_desc_t: { char md_name[16] } (UCT_MD_NAME_MAX=16)"""
+    """uct_md_resource_desc_t: { char md_name[16] }."""
+
     _fields_ = [
-        ("md_name", ctypes.c_char * 16),
+        ("md_name", ctypes.c_char * 16),  # UCT_MD_NAME_MAX
     ]
 
 
 class _TlResourceDesc(ctypes.Structure):
-    """uct_tl_resource_desc_t (uct_def.h:328-334, verified sizes):
-    tl_name[10] + pad[6] + dev_name[32] + dev_type(int) + sys_device(int)"""
+    """uct_tl_resource_desc_t: tl_name[10] + pad[6] + dev_name[32] +
+    dev_type(enum,4) + sys_device(int,4)."""
+
     _fields_ = [
-        ("tl_name", ctypes.c_char * 10),  # UCT_TL_NAME_MAX = 10
-        ("_pad", ctypes.c_uint8 * 6),  # align dev_name
-        ("dev_name", ctypes.c_char * 32),  # UCT_DEVICE_NAME_MAX = 32
+        ("tl_name", ctypes.c_char * 10),  # UCT_TL_NAME_MAX
+        ("_pad", ctypes.c_uint8 * 6),
+        ("dev_name", ctypes.c_char * 32),  # UCT_DEVICE_NAME_MAX
         ("dev_type", ctypes.c_int),
         ("sys_device", ctypes.c_int),
     ]
 
 
 class _CpuSet(ctypes.Structure):
-    """ucs_cpu_set_t: cpu_set_t on Linux (128 bytes = 1024 CPUs)"""
+    """ucs_cpu_set_t (ucs/type/cpu_set.h): unsigned long[16] = 128 bytes
+    (1024 CPUs)."""
+
     _fields_ = [("_bits", ctypes.c_uint64 * 16)]
 
 
 class _IfaceParams(ctypes.Structure):
-    """uct_iface_params_t: only the fields our open path sets (mask +
-    cpu_mask + open_mode + device{tl_name,dev_name} + err handler). The
-    mode union is modeled as the device branch (the only one we use)."""
+    """uct_iface_params_t (uct.h:1208+). The mode union is the size of its
+    sockaddr branch (ucs_sock_addr_t 16 + conn_request_arg 8 +
+    conn_request_cb 8 + cb_flags 4 padded to 8 = 40 bytes), so stats_root
+    lands at 184 -- NOT sequentially after the 16-byte device branch."""
+
     _fields_ = [
-        ("field_mask", ctypes.c_uint64),
-        ("cpu_mask", _CpuSet),
-        ("open_mode", ctypes.c_uint64),
-        ("tl_name", ctypes.c_char_p),
-        ("dev_name", ctypes.c_char_p),
-        ("_sockaddr_addr", ctypes.c_void_p),
-        ("_sockaddr_len", ctypes.c_uint32),
-        ("_pad0", ctypes.c_uint32),
-        ("_conn_request_arg", ctypes.c_void_p),
-        ("_conn_request_cb", ctypes.c_void_p),
-        ("_cb_flags", ctypes.c_uint32),
-        ("_pad1", ctypes.c_uint32),
-        ("_stub_status", ctypes.c_int),
-        ("_pad2", ctypes.c_uint32),
-        ("_stats_root", ctypes.c_void_p),
-        ("rx_headroom", ctypes.c_size_t),
-        ("_err_handler_arg", ctypes.c_void_p),
-        ("_err_handler_cb", ctypes.c_void_p),
-        ("_err_handler_flags", ctypes.c_uint32),
-        ("_pad3", ctypes.c_uint32),
-        ("_tail", ctypes.c_uint8 * 256),
+        ("field_mask", ctypes.c_uint64),        # 0
+        ("cpu_mask", _CpuSet),                  # 8 (128 bytes)
+        ("open_mode", ctypes.c_uint64),         # 136
+        ("tl_name", ctypes.c_char_p),           # 144 mode.device.tl_name
+        ("dev_name", ctypes.c_char_p),          # 152 mode.device.dev_name
+        ("_mode_tail", ctypes.c_uint8 * 24),    # 160..184 rest of union
+        ("stats_root", ctypes.c_void_p),        # 184
+        ("rx_headroom", ctypes.c_size_t),       # 192
+        ("err_handler_arg", ctypes.c_void_p),   # 200
+        ("err_handler", ctypes.c_void_p),       # 208
+        ("err_handler_flags", ctypes.c_uint32),  # 216
+        ("_pad0", ctypes.c_uint32),             # 220
+        ("eager_arg", ctypes.c_void_p),         # 224
+        ("eager_cb", ctypes.c_void_p),          # 232
+        ("rndv_arg", ctypes.c_void_p),          # 240
+        ("rndv_cb", ctypes.c_void_p),           # 248
+        ("async_event_arg", ctypes.c_void_p),   # 256
+        ("async_event_cb", ctypes.c_void_p),    # 264
+        ("keepalive_interval", ctypes.c_int64),  # 272
+        ("am_alignment", ctypes.c_size_t),      # 280
+        ("am_align_offset", ctypes.c_size_t),   # 288
+        ("features", ctypes.c_uint64),          # 296
     ]
 
 
 class _EpParams(ctypes.Structure):
-    """uct_ep_params_t: mask + iface (the fields our create path sets)."""
+    """uct_ep_params_t (uct.h, flat -- no union): the fields we set are
+    field_mask/iface/dev_addr/iface_addr (offsets 0/8/24/32)."""
+
     _fields_ = [
-        ("field_mask", ctypes.c_uint64),
-        ("iface", ctypes.c_void_p),
-        ("user_data", ctypes.c_void_p),
-        ("dev_addr", ctypes.c_void_p),
-        ("iface_addr", ctypes.c_void_p),
-        ("_sockaddr_ptr", ctypes.c_void_p),
-        ("_sockaddr_len", ctypes.c_uint32),
-        ("_pad", ctypes.c_uint32),
-        ("_sockaddr_cb_flags", ctypes.c_uint32),
-        ("_pad2", ctypes.c_uint32),
-        ("_sockaddr_pack_cb", ctypes.c_void_p),
-        ("_cm", ctypes.c_void_p),
-        ("_tail", ctypes.c_uint8 * 128),
+        ("field_mask", ctypes.c_uint64),        # 0
+        ("iface", ctypes.c_void_p),             # 8
+        ("user_data", ctypes.c_void_p),         # 16
+        ("dev_addr", ctypes.c_void_p),          # 24
+        ("iface_addr", ctypes.c_void_p),        # 32
+        ("sockaddr", ctypes.c_void_p),          # 40
+        ("sockaddr_cb_flags", ctypes.c_uint32),  # 48
+        ("_pad", ctypes.c_uint32),              # 52
+        ("sockaddr_pack_cb", ctypes.c_void_p),  # 56
+        ("cm", ctypes.c_void_p),                # 64
+        ("conn_request", ctypes.c_void_p),      # 72
+        ("sockaddr_cb_client", ctypes.c_void_p),  # 80
+        ("sockaddr_cb_server", ctypes.c_void_p),  # 88
+        ("disconnect_cb", ctypes.c_void_p),     # 96
+        ("path_index", ctypes.c_uint32),        # 104
+        ("_pad2", ctypes.c_uint32),             # 108
     ]
 
 
 class _IfaceAttrCap(ctypes.Structure):
-    """The 'cap' member of uct_iface_attr_t: nested size_t triplets. We
-    only READ am.max_bcopy / am.max_zcopy / put.max_zcopy / flags /
-    iface_addr_len / ep_addr_len / device_addr_len."""
+    """uct_iface_attr_t.cap (uct.h:1069+): put(7) + get(7) + am(8) +
+    tag.recv(4) + tag.eager(4) + tag.rndv(3) + atomic32(2) + atomic64(2) +
+    flags + event_flags = 312 bytes."""
+
     _fields_ = [
+        # put: 0..56
         ("put_max_short", ctypes.c_size_t),
         ("put_max_bcopy", ctypes.c_size_t),
         ("put_min_zcopy", ctypes.c_size_t),
@@ -226,6 +248,7 @@ class _IfaceAttrCap(ctypes.Structure):
         ("put_opt_zcopy_align", ctypes.c_size_t),
         ("put_align_mtu", ctypes.c_size_t),
         ("put_max_iov", ctypes.c_size_t),
+        # get: 56..112
         ("get_max_short", ctypes.c_size_t),
         ("get_max_bcopy", ctypes.c_size_t),
         ("get_min_zcopy", ctypes.c_size_t),
@@ -233,6 +256,7 @@ class _IfaceAttrCap(ctypes.Structure):
         ("get_opt_zcopy_align", ctypes.c_size_t),
         ("get_align_mtu", ctypes.c_size_t),
         ("get_max_iov", ctypes.c_size_t),
+        # am: 112..176
         ("am_max_short", ctypes.c_size_t),
         ("am_max_bcopy", ctypes.c_size_t),
         ("am_min_zcopy", ctypes.c_size_t),
@@ -241,31 +265,87 @@ class _IfaceAttrCap(ctypes.Structure):
         ("am_align_mtu", ctypes.c_size_t),
         ("am_max_hdr", ctypes.c_size_t),
         ("am_max_iov", ctypes.c_size_t),
-        ("tag_max", ctypes.c_size_t),
-        ("tag_iov", ctypes.c_size_t),
-        ("tag_outstanding", ctypes.c_size_t),
-        ("_pad0", ctypes.c_size_t * 4),
-        ("flags", ctypes.c_uint64),
-        ("event_flags", ctypes.c_uint64),
-        ("_tail", ctypes.c_uint8 * 256),
+        # tag.recv: 176..208
+        ("tag_recv_min_recv", ctypes.c_size_t),
+        ("tag_recv_max_zcopy", ctypes.c_size_t),
+        ("tag_recv_max_iov", ctypes.c_size_t),
+        ("tag_recv_max_outstanding", ctypes.c_size_t),
+        # tag.eager: 208..240
+        ("tag_eager_max_short", ctypes.c_size_t),
+        ("tag_eager_max_bcopy", ctypes.c_size_t),
+        ("tag_eager_max_zcopy", ctypes.c_size_t),
+        ("tag_eager_max_iov", ctypes.c_size_t),
+        # tag.rndv: 240..264
+        ("tag_rndv_max_zcopy", ctypes.c_size_t),
+        ("tag_rndv_max_hdr", ctypes.c_size_t),
+        ("tag_rndv_max_iov", ctypes.c_size_t),
+        # atomics: 264..296
+        ("atomic32_op_flags", ctypes.c_uint64),
+        ("atomic32_fop_flags", ctypes.c_uint64),
+        ("atomic64_op_flags", ctypes.c_uint64),
+        ("atomic64_fop_flags", ctypes.c_uint64),
+        ("flags", ctypes.c_uint64),           # 296
+        ("event_flags", ctypes.c_uint64),     # 304
     ]
 
 
 class _IfaceAttr(ctypes.Structure):
-    """uct_iface_attr_t: leading cap struct, then address lengths and
-    latency/bandwidth. We read cap.* plus the three addr_len fields."""
+    """uct_iface_attr_t: cap(312) + the three address lengths we read
+    (312/320/328) + the remaining members laid out in order."""
+
     _fields_ = [
         ("cap", _IfaceAttrCap),
-        ("max_num_eps", ctypes.c_size_t),
-        ("device_addr_len", ctypes.c_size_t),
-        ("iface_addr_len", ctypes.c_size_t),
-        ("ep_addr_len", ctypes.c_size_t),
-        ("_tail", ctypes.c_uint8 * 256),
+        ("device_addr_len", ctypes.c_size_t),    # 312
+        ("iface_addr_len", ctypes.c_size_t),     # 320
+        ("ep_addr_len", ctypes.c_size_t),        # 328
+        ("max_conn_priv", ctypes.c_size_t),      # 336
+        ("listen_sockaddr", ctypes.c_uint8 * 128),  # 344 sockaddr_storage
+        ("overhead", ctypes.c_double),           # 472
+        ("bandwidth", ctypes.c_double * 2),      # 480
+        ("latency", ctypes.c_double * 2),        # 496
+        ("priority", ctypes.c_uint8),            # 512
+        ("_pad", ctypes.c_uint8 * 7),
+        ("max_num_eps", ctypes.c_size_t),        # 520
+        ("dev_num_paths", ctypes.c_uint32),      # 528
+        ("ctl_device", ctypes.c_int32),          # 532
+    ]
+
+
+class _MdAttr(ctypes.Structure):
+    """uct_md_attr_t (uct.h:1579+): cap(56) + reg_cost(16) +
+    component_name[16] + rkey_packed_size + local_cpus(128)."""
+
+    _fields_ = [
+        ("max_alloc", ctypes.c_uint64),
+        ("max_reg", ctypes.c_size_t),
+        ("flags", ctypes.c_uint64),
+        ("reg_mem_types", ctypes.c_uint64),
+        ("detect_mem_types", ctypes.c_uint64),
+        ("alloc_mem_types", ctypes.c_uint64),
+        ("access_mem_types", ctypes.c_uint64),
+        ("reg_cost", ctypes.c_double * 2),   # ucs_linear_func_t
+        ("component_name", ctypes.c_char * 16),
+        ("rkey_packed_size", ctypes.c_size_t),
+        ("local_cpus", _CpuSet),
+    ]
+
+
+class _RkeyBundle(ctypes.Structure):
+    """uct_rkey_bundle_t: { uct_rkey_t rkey (uintptr_t, 8 bytes);
+    void *handle; void *type; }. The rkey value is what put_zcopy takes;
+    the bundle must stay alive (and be released) for the rkey to stay
+    valid."""
+
+    _fields_ = [
+        ("rkey", ctypes.c_uint64),
+        ("handle", ctypes.c_void_p),
+        ("type", ctypes.c_void_p),
     ]
 
 
 class _Iov(ctypes.Structure):
-    """uct_iov_t: buffer/length/memh/stride/count"""
+    """uct_iov_t (uct_def.h): buffer/length/memh/stride/count."""
+
     _fields_ = [
         ("buffer", ctypes.c_void_p),
         ("length", ctypes.c_size_t),
@@ -276,25 +356,25 @@ class _Iov(ctypes.Structure):
 
 
 class _Completion(ctypes.Structure):
-    """uct_completion_t: count/status/callback. The callback fires inside
-    progress when the operation completes."""
+    """uct_completion_t (uct.h:1773): { func FIRST, then count, status }.
+    Set count=1 and status=0 before posting; UCT decrements count inside
+    progress and invokes func(self) when it reaches 0. The struct must
+    stay alive until the callback fires."""
+
     _fields_ = [
+        ("func", ctypes.c_void_p),  # uct_completion_callback_t
         ("count", ctypes.c_int),
-        ("_res", ctypes.c_int),
         ("status", ctypes.c_int),
-        ("_pad", ctypes.c_int),
-        ("cb", ctypes.c_void_p),
-        ("arg", ctypes.c_void_p),
     ]
 
 
-# callback prototypes (must be held at module level to prevent GC)
+# callback prototypes (held at module level to prevent GC)
 _AmCallback = ctypes.CFUNCTYPE(
     ctypes.c_int,  # ucs_status_t
     ctypes.c_void_p,  # arg
     ctypes.c_void_p,  # data
     ctypes.c_size_t,  # length
-    ctypes.c_uint32,  # flags
+    ctypes.c_uint,  # flags
 )  # uct_am_callback_t
 _CompletionCb = ctypes.CFUNCTYPE(
     None, ctypes.c_void_p  # uct_completion_t*
@@ -305,10 +385,15 @@ _ErrHandler = ctypes.CFUNCTYPE(
     ctypes.c_void_p,  # ep
     ctypes.c_int,  # ucs_status_t error
 )  # uct_error_handler_t
+_PackCb = ctypes.CFUNCTYPE(
+    ctypes.c_size_t,  # size_t -- NOT ssize_t (uct_def.h:603)
+    ctypes.c_void_p,  # dest
+    ctypes.c_void_p,  # arg
+)  # uct_pack_callback_t
 
 
 # --------------------------------------------------------------------- #
-# function bindings                                                     #
+# function bindings                                                       #
 # --------------------------------------------------------------------- #
 def _bind_uct() -> None:
     u = _uct
@@ -320,7 +405,9 @@ def _bind_uct() -> None:
         ctypes.POINTER(ctypes.c_uint32),
     ]
     u.uct_query_components.restype = ctypes.c_int
-    u.uct_release_component_list.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    u.uct_release_component_list.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p)
+    ]
     u.uct_component_query.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(_ComponentAttr),
@@ -328,9 +415,9 @@ def _bind_uct() -> None:
     u.uct_component_query.restype = ctypes.c_int
     # md
     u.uct_md_config_read.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_char_p,
-        ctypes.c_char_p,
+        ctypes.c_void_p,  # component
+        ctypes.c_char_p,  # env_prefix
+        ctypes.c_char_p,  # filename
         ctypes.POINTER(ctypes.c_void_p),
     ]
     u.uct_md_config_read.restype = ctypes.c_int
@@ -342,24 +429,33 @@ def _bind_uct() -> None:
     ]
     u.uct_md_open.restype = ctypes.c_int
     u.uct_md_close.argtypes = [ctypes.c_void_p]
+    u.uct_md_close.restype = None
+    u.uct_md_query.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_MdAttr),
+    ]
+    u.uct_md_query.restype = ctypes.c_int
     u.uct_md_query_tl_resources.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.POINTER(_TlResourceDesc)),
         ctypes.POINTER(ctypes.c_uint32),
     ]
     u.uct_md_query_tl_resources.restype = ctypes.c_int
-    u.uct_release_tl_resource_list.argtypes = [ctypes.c_void_p]
+    u.uct_release_tl_resource_list.argtypes = [
+        ctypes.POINTER(_TlResourceDesc)
+    ]
+    u.uct_release_tl_resource_list.restype = None
     # worker
     u.uct_worker_create.argtypes = [
-        ctypes.c_void_p,  # ucs_async_context_t* (NULL for default)
+        ctypes.c_void_p,  # ucs_async_context_t* -- MUST be non-NULL
         ctypes.c_int,  # thread mode
         ctypes.POINTER(ctypes.c_void_p),
     ]
     u.uct_worker_create.restype = ctypes.c_int
     u.uct_worker_destroy.argtypes = [ctypes.c_void_p]
-    # iface config: the correct function is uct_md_iface_config_read (NOT
-    # uct_iface_config_read -- that symbol does not exist in libuct; the
-    # official example uct_hello_world.c uses this exact form)
+    u.uct_worker_destroy.restype = None
+    # iface config (uct_md_iface_config_read is the real symbol; see
+    # uct_hello_world.c -- there is no uct_iface_config_read export)
     u.uct_md_iface_config_read.argtypes = [
         ctypes.c_void_p,  # md
         ctypes.c_char_p,  # tl_name
@@ -369,9 +465,7 @@ def _bind_uct() -> None:
     ]
     u.uct_md_iface_config_read.restype = ctypes.c_int
     u.uct_config_release.argtypes = [ctypes.c_void_p]
-    # uct_config_modify: inject QoS (IB_TRAFFIC_CLASS / IB_SL) into the
-    # iface config before uct_iface_open -- exactly what UCP's
-    # ucp_apply_uct_config_list does (ucp_context.c:989-1002)
+    u.uct_config_release.restype = None
     u.uct_config_modify.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -387,6 +481,7 @@ def _bind_uct() -> None:
     ]
     u.uct_iface_open.restype = ctypes.c_int
     u.uct_iface_close.argtypes = [ctypes.c_void_p]
+    u.uct_iface_close.restype = None
     u.uct_iface_query.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(_IfaceAttr),
@@ -402,16 +497,8 @@ def _bind_uct() -> None:
         ctypes.c_void_p,
     ]
     u.uct_iface_get_device_address.restype = ctypes.c_int
-    # NOTE: uct_iface_progress and uct_iface_progress_enable are
-    # UCT_INLINE_API (header-only, NOT exported from libuct.so) -- they
-    # call function pointers stored in uct_iface_t's ops struct. We call
-    # them via direct struct access (see _iface_progress / _iface_progress_enable
-    # below) using the verified offsets from the UCX header's
-    # uct_iface_ops_t layout (tl.h:295-375):
-    #   iface_progress_enable  at ops + 320 (field index 40)
-    #   iface_progress         at ops + 336 (field index 42)
-    # and uct_iface_t's first member is uct_iface_ops_t ops (tl.h:390-392)
-    # so the offsets from the iface handle are the same.
+    # NOTE: uct_iface_progress / progress_enable are UCT_INLINE_API (not
+    # exported) -- called through the ops struct (see below)
     u.uct_iface_set_am_handler.argtypes = [
         ctypes.c_void_p,
         ctypes.c_uint8,
@@ -427,6 +514,7 @@ def _bind_uct() -> None:
     ]
     u.uct_ep_create.restype = ctypes.c_int
     u.uct_ep_destroy.argtypes = [ctypes.c_void_p]
+    u.uct_ep_destroy.restype = None
     u.uct_ep_get_address.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -453,146 +541,142 @@ def _bind_uct() -> None:
     ]
     u.uct_md_mem_dereg.restype = ctypes.c_int
     u.uct_md_mkey_pack.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
+        ctypes.c_void_p,  # md
+        ctypes.c_void_p,  # memh
+        ctypes.c_void_p,  # rkey_buffer (size from md_attr.rkey_packed_size)
     ]
     u.uct_md_mkey_pack.restype = ctypes.c_int
-    # data path: uct_ep_am_bcopy / am_zcopy / put_zcopy are ALL
-    # UCT_INLINE_API (not exported from libuct.so) -- they call function
-    # pointers in the iface's ops struct. We call them via direct struct
-    # access (see _ep_am_bcopy / _ep_am_zcopy / _ep_put_zcopy below).
-    # rkey unpack (for the receiving side to use peer rkeys in put)
+    # rkey: both take the COMPONENT handle (uct.h:2784/2825)
     u.uct_rkey_unpack.argtypes = [
-        ctypes.c_void_p,  # rkey buffer
-        ctypes.c_uint32,  # remote component index... actually packed buffer
-        ctypes.POINTER(ctypes.c_uint32),  # rkey handle out
+        ctypes.c_void_p,  # component
+        ctypes.c_void_p,  # packed rkey buffer
+        ctypes.POINTER(_RkeyBundle),
     ]
     u.uct_rkey_unpack.restype = ctypes.c_int
-    u.uct_rkey_release.argtypes = [ctypes.c_uint32]
+    u.uct_rkey_release.argtypes = [
+        ctypes.c_void_p,  # component
+        ctypes.POINTER(_RkeyBundle),
+    ]
+    u.uct_rkey_release.restype = ctypes.c_int
+
+
+def _bind_ucs() -> None:
+    if _ucs is None:
+        return
+    _ucs.ucs_async_context_create.argtypes = [
+        ctypes.c_int,  # ucs_async_mode_t
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _ucs.ucs_async_context_create.restype = ctypes.c_int
+    _ucs.ucs_async_context_destroy.argtypes = [ctypes.c_void_p]
+    _ucs.ucs_async_context_destroy.restype = None
 
 
 _bind_uct()
+_bind_ucs()
 
 
 # --------------------------------------------------------------------- #
-# inline-function replacements (direct struct access)                    #
+# async context (required by uct_worker_create: "Must not be NULL")      #
 # --------------------------------------------------------------------- #
-# uct_iface_progress and uct_iface_progress_enable are UCT_INLINE_API:
-# header-only macros that call function pointers stored in the
-# uct_iface_t struct. Since they are not exported from libuct.so, we
-# read the pointers at the verified offsets and call them directly.
-#
-# uct_iface_t (tl.h:390-392):
-#   struct uct_iface { uct_iface_ops_t ops; }
-#
-# uct_iface_ops_t (tl.h:295-375), function pointers 8 bytes each:
-#   ... (39 preceding fields) ...
-#   [40] iface_progress_enable  -> offset 320 from iface handle
-#   [41] iface_progress_disable -> offset 328
-#   [42] iface_progress         -> offset 336
-#
-# The ABI is stable: UCX guarantees the ops layout (all transports
-# implement it), and the field count was verified against the UCX 1.22
-# source tree at C:\ucx\ucx.
+def async_context_create() -> ctypes.c_void_p:
+    """Create the async context every UCT worker needs (uct.h:1982 says
+    the worker's async arg must not be NULL; uct_worker.c:56 returns
+    UCS_ERR_INVALID_PARAM otherwise). UCS_ASYNC_MODE_THREAD_SPINLOCK is
+    what uct_hello_world.c uses."""
+    if _ucs is None:
+        raise RuntimeError("libucs.so not found (needed for the UCT worker)")
+    ctx = ctypes.c_void_p()
+    rc = _ucs.ucs_async_context_create(
+        UCS_ASYNC_MODE_THREAD_SPINLOCK, ctypes.byref(ctx)
+    )
+    if rc != _UCS_OK or not ctx.value:
+        raise RuntimeError(f"ucs_async_context_create failed {status_name(rc)}")
+    return ctx
 
-# progress_enable: ucs_status_t (*)(uct_iface_h, unsigned flags)
+
+def async_context_destroy(ctx: ctypes.c_void_p) -> None:
+    if _ucs is not None and ctx is not None and ctx.value:
+        _ucs.ucs_async_context_destroy(ctx)
+
+
+# --------------------------------------------------------------------- #
+# inline-function replacements (direct ops-struct access)                #
+# --------------------------------------------------------------------- #
+# uct_iface_t (api/tl.h): { uct_iface_ops_t ops; } -- the ops table is
+# inline at offset 0. uct_ep_t (api/tl.h): { uct_iface_h iface; } -- the
+# iface pointer is the ep's only member, at offset 0.
+#
+# uct_iface_ops_t field order (api/tl.h:296-375), 8 bytes per pointer:
+#   [2]  ep_put_zcopy          -> ops + 16
+#   [8]  ep_am_bcopy           -> ops + 64
+#   [9]  ep_am_zcopy           -> ops + 72
+#   [40] iface_progress_enable -> ops + 320
+#   [42] iface_progress        -> ops + 336
 _ProgressEnableFn = ctypes.CFUNCTYPE(
     ctypes.c_int,  # ucs_status_t
     ctypes.c_void_p,  # iface
     ctypes.c_uint,  # flags
 )
-
-# progress: unsigned (*)(uct_iface_h)
 _ProgressFn = ctypes.CFUNCTYPE(
     ctypes.c_uint,  # number of ops progressed
     ctypes.c_void_p,  # iface
 )
+# ep_put_zcopy: (ep, iov*, iovcnt, remote_addr u64, rkey u64, comp*)
+_PutZcopyFn = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_uint64,
+    ctypes.c_uint64,  # uct_rkey_t = uintptr_t
+    ctypes.c_void_p,
+)
+# ep_am_bcopy: (ep, id u8, pack_cb, arg, flags) -> ssize_t
+_AmBcopyFn = ctypes.CFUNCTYPE(
+    ctypes.c_ssize_t,
+    ctypes.c_void_p,
+    ctypes.c_uint8,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint,
+)
+# ep_am_zcopy: (ep, id u8, header ptr, header_len u32, iov*, iovcnt,
+#               flags, comp*) -> ucs_status_t   (api/tl.h:88-95 -- there
+# is NO u64 immediate header; the header is a buffer + length)
+_AmZcopyFn = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.c_uint8,
+    ctypes.c_void_p,
+    ctypes.c_uint,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_uint,
+    ctypes.c_void_p,
+)
 
-# verified offsets (from the struct layout count above)
 _IFACE_PROGRESS_ENABLE_OFF = 320
 _IFACE_PROGRESS_OFF = 336
+_OPS_PUT_ZCOPY_OFF = 16
+_OPS_AM_BCOPY_OFF = 64
+_OPS_AM_ZCOPY_OFF = 72
 
 
 def _iface_progress_enable(iface: int, flags: int) -> int:
-    """Direct call of iface->ops.iface_progress_enable(iface, flags).
-    Equivalent to the inline uct_iface_progress_enable() from uct.h."""
     ptr = ctypes.c_void_p.from_address(iface + _IFACE_PROGRESS_ENABLE_OFF).value
     fn = _ProgressEnableFn(ptr)
     return fn(ctypes.c_void_p(iface), flags)
 
 
 def _iface_progress(iface: int) -> int:
-    """Direct call of iface->ops.iface_progress(iface).
-    Equivalent to the inline uct_iface_progress() from uct.h.
-    Returns the number of operations progressed (0 = idle)."""
     ptr = ctypes.c_void_p.from_address(iface + _IFACE_PROGRESS_OFF).value
     fn = _ProgressFn(ptr)
     return fn(ctypes.c_void_p(iface))
 
 
-# --------------------------------------------------------------------- #
-# data-path inline replacements (ep-level, also UCT_INLINE_API)          #
-# --------------------------------------------------------------------- #
-# uct_ep_am_bcopy / uct_ep_am_zcopy / uct_ep_put_zcopy are also
-# UCT_INLINE_API (not exported). They call function pointers in the
-# iface's ops struct -- the ep carries an iface pointer as its only
-# member (tl.h:398-400):
-#   struct uct_ep { uct_iface_h iface; }   // offset 0
-#
-# So the call path is: ep[0] = iface*, then ops offsets as before.
-#
-# Verified offsets in uct_iface_ops_t (tl.h:295-375):
-#   ep_put_zcopy:   ops+16  (field 2)
-#   ep_am_bcopy:   ops+64  (field 8)
-#   ep_am_zcopy:   ops+72  (field 9)
-
-# put_zcopy: ucs_status_t (*)(uct_ep_h, const uct_iov_t*, size_t, uint64_t,
-#                             uct_rkey_t, uct_completion_t*)
-_PutZcopyFn = ctypes.CFUNCTYPE(
-    ctypes.c_int,  # ucs_status_t
-    ctypes.c_void_p,  # ep
-    ctypes.c_void_p,  # iov (pointer to uct_iov_t array)
-    ctypes.c_size_t,  # iovcnt
-    ctypes.c_uint64,  # remote_addr
-    ctypes.c_uint32,  # rkey
-    ctypes.c_void_p,  # completion (uct_completion_t*)
-)
-
-# am_bcopy: ssize_t (*)(uct_ep_h, uint8_t, uct_pack_callback_t, void*, unsigned)
-_AmBcopyFn = ctypes.CFUNCTYPE(
-    ctypes.c_ssize_t,  # ssize_t (bytes sent, or negative error)
-    ctypes.c_void_p,  # ep
-    ctypes.c_uint8,  # id
-    ctypes.c_void_p,  # pack_cb (callback)
-    ctypes.c_void_p,  # arg
-    ctypes.c_uint,  # flags
-)
-
-# am_zcopy: ucs_status_t (*)(uct_ep_h, uint8_t, uint64_t, const void*,
-#                            const uct_iov_t*, size_t, unsigned, uct_completion_t*)
-_AmZcopyFn = ctypes.CFUNCTYPE(
-    ctypes.c_int,  # ucs_status_t
-    ctypes.c_void_p,  # ep
-    ctypes.c_uint8,  # id
-    ctypes.c_uint64,  # header
-    ctypes.c_void_p,  # header_ptr
-    ctypes.c_void_p,  # iov
-    ctypes.c_size_t,  # iovcnt
-    ctypes.c_uint,  # flags
-    ctypes.c_void_p,  # completion
-)
-
-# verified ops offsets for the data-path functions
-_OPS_PUT_ZCOPY_OFF = 16
-_OPS_AM_BCOPY_OFF = 64
-_OPS_AM_ZCOPY_OFF = 72
-
-
 def _ep_put_zcopy(ep: int, iov: int, iovcnt: int, remote_addr: int,
                   rkey: int, comp: int) -> int:
-    """Direct call of ep->iface->ops.ep_put_zcopy.
-    ep[0] is the iface pointer; ops offset 16."""
     iface = ctypes.c_void_p.from_address(ep).value
     ptr = ctypes.c_void_p.from_address(iface + _OPS_PUT_ZCOPY_OFF).value
     fn = _PutZcopyFn(ptr)
@@ -607,8 +691,6 @@ def _ep_put_zcopy(ep: int, iov: int, iovcnt: int, remote_addr: int,
 
 
 def _ep_am_bcopy(ep: int, am_id: int, pack_cb: int, arg: int, flags: int) -> int:
-    """Direct call of ep->iface->ops.ep_am_bcopy.
-    ep[0] is the iface pointer; ops offset 64."""
     iface = ctypes.c_void_p.from_address(ep).value
     ptr = ctypes.c_void_p.from_address(iface + _OPS_AM_BCOPY_OFF).value
     fn = _AmBcopyFn(ptr)
@@ -616,39 +698,40 @@ def _ep_am_bcopy(ep: int, am_id: int, pack_cb: int, arg: int, flags: int) -> int
               ctypes.c_void_p(arg), flags)
 
 
-def _ep_am_zcopy(ep: int, am_id: int, header: int, header_ptr: int,
+def _ep_am_zcopy(ep: int, am_id: int, header: int, header_len: int,
                  iov: int, iovcnt: int, flags: int, comp: int) -> int:
-    """Direct call of ep->iface->ops.ep_am_zcopy.
-    ep[0] is the iface pointer; ops offset 72."""
     iface = ctypes.c_void_p.from_address(ep).value
     ptr = ctypes.c_void_p.from_address(iface + _OPS_AM_ZCOPY_OFF).value
     fn = _AmZcopyFn(ptr)
-    return fn(ctypes.c_void_p(ep), am_id, header, ctypes.c_void_p(header_ptr),
+    return fn(ctypes.c_void_p(ep), am_id, ctypes.c_void_p(header), header_len,
               ctypes.c_void_p(iov), iovcnt, flags, ctypes.c_void_p(comp))
 
 
 # --------------------------------------------------------------------- #
-# resource discovery (mirrors hello_world.c's component/md/tl walk)     #
+# resource discovery (mirrors uct_hello_world.c's walk)                  #
 # --------------------------------------------------------------------- #
-_COMPONENT_ATTR_MD_COUNT = 1 << 1  # UCT_COMPONENT_ATTR_FIELD_MD_RESOURCE_COUNT
-_COMPONENT_ATTR_MD_RESOURCES = 1 << 2  # UCT_COMPONENT_ATTR_FIELD_MD_RESOURCES
+_COMPONENT_ATTR_FIELD_NAME = 1 << 0
+_COMPONENT_ATTR_FIELD_MD_COUNT = 1 << 1
+_COMPONENT_ATTR_FIELD_MD_RESOURCES = 1 << 2
 
 
 def uct_find_resource(dev_name: str, tl_name: str) -> dict:
     """Walk components -> MDs -> transport resources to find the
-    (component, md, tl_resource) matching dev_name/tl_name (e.g.
-    'rocep131s0f1' / 'rc_verbs').
+    (component, md, tl_resource) matching dev_name/tl_name.
 
-    When dev_name is empty, auto-discovers the FIRST resource whose
-    tl_name matches -- the deployment typically has one RoCE device,
-    and the UCP path never needed the caller to name it. Returns
-    {component, md, tl_name, dev_name}. Raises RuntimeError when not
-    found, logging the available resource list for diagnosis.
+    Two-phase component query exactly as uct_hello_world.c:329-337 does
+    it: first MD_RESOURCE_COUNT alone (the array is not yet allocated),
+    then allocate md_resource_count entries and query again with
+    MD_RESOURCES -- passing MD_RESOURCES with a NULL array makes
+    uct_component_query memcpy to NULL (that was the real-machine
+    segfault at uct_component.c:114).
+
+    When dev_name is empty, picks the first resource whose tl_name
+    matches (one RoCE device per host in this deployment). Returns
+    {component, md, tl_name, dev_name, rkey_packed_size}; the md stays
+    OPEN (owned by the caller).
     """
-    import logging
-
-    log = logging.getLogger(__name__)
-    auto = not dev_name  # empty -> pick the first matching tl_name
+    auto = not dev_name
     u = _require_uct()
     components = ctypes.POINTER(ctypes.c_void_p)()
     n_components = ctypes.c_uint32(0)
@@ -661,29 +744,48 @@ def uct_find_resource(dev_name: str, tl_name: str) -> dict:
     try:
         for ci in range(n_components.value):
             comp = components[ci]
+            # phase 1: count only
             attr = _ComponentAttr()
-            attr.field_mask = _COMPONENT_ATTR_MD_COUNT | _COMPONENT_ATTR_MD_RESOURCES
+            attr.field_mask = (
+                _COMPONENT_ATTR_FIELD_NAME | _COMPONENT_ATTR_FIELD_MD_COUNT
+            )
             if u.uct_component_query(comp, ctypes.byref(attr)) != _UCS_OK:
                 continue
-            md_list = ctypes.cast(
-                attr.md_resources, ctypes.POINTER(_MdResourceDesc)
-            )
-            for mi in range(attr.md_resource_count):
-                md_name = md_list[mi].md_name
-                # open the MD to enumerate its transport resources
+            count = attr.md_resource_count
+            if count == 0:
+                continue
+            comp_name = attr.name.decode(errors="replace")
+            # phase 2: allocate the array, then query with MD_RESOURCES
+            md_array = (_MdResourceDesc * count)()
+            attr.md_resources = ctypes.cast(md_array, ctypes.c_void_p)
+            attr.field_mask = _COMPONENT_ATTR_FIELD_MD_RESOURCES
+            if u.uct_component_query(comp, ctypes.byref(attr)) != _UCS_OK:
+                continue
+            found: dict | None = None
+            for mi in range(count):
+                md_name = md_array[mi].md_name
+                # uct_md_config_read takes env_prefix/filename -- NOT the
+                # md name (uct_hello_world.c:343-345)
                 md_config = ctypes.c_void_p()
                 if (
                     u.uct_md_config_read(
-                        comp, md_name, None, ctypes.byref(md_config)
+                        comp, None, None, ctypes.byref(md_config)
                     )
                     != _UCS_OK
                 ):
                     continue
                 md = ctypes.c_void_p()
                 rc = u.uct_md_open(comp, md_name, md_config, ctypes.byref(md))
+                # the config is consumed by open: release right after
+                # (uct_hello_world.c:353)
+                u.uct_config_release(md_config)
                 if rc != _UCS_OK or not md.value:
                     continue
                 try:
+                    md_attr = _MdAttr()
+                    rkey_packed_size = 0
+                    if u.uct_md_query(md, ctypes.byref(md_attr)) == _UCS_OK:
+                        rkey_packed_size = md_attr.rkey_packed_size
                     tls = ctypes.POINTER(_TlResourceDesc)()
                     n_tls = ctypes.c_uint32(0)
                     if u.uct_md_query_tl_resources(
@@ -696,27 +798,36 @@ def uct_find_resource(dev_name: str, tl_name: str) -> dict:
                             r_tl = r.tl_name.decode()
                             r_dev = r.dev_name.decode()
                             available.append(f"{r_dev}/{r_tl}")
-                            if (r_tl == tl_name) and (auto or r_dev == dev_name):
-                                log.info(
+                            if (r_tl == tl_name) and (
+                                auto or r_dev == dev_name
+                            ):
+                                logger.info(
                                     "[uct] found %s/%s via component %s md %s",
                                     r_dev,
                                     r_tl,
-                                    attr.name.decode(),
+                                    comp_name,
                                     md_name.decode(),
                                 )
-                                return {
-                                    "component": comp,
+                                found = {
+                                    "component": ctypes.c_void_p(comp),
                                     "md": md,
                                     "tl_name": r_tl,
                                     "dev_name": r_dev,
+                                    "rkey_packed_size": rkey_packed_size,
                                 }
+                                break
                     finally:
                         u.uct_release_tl_resource_list(tls)
                 finally:
-                    u.uct_md_close(md)
+                    # the returned md stays open for the caller; every
+                    # other md (and failure paths) is closed here
+                    if found is None:
+                        u.uct_md_close(md)
+                if found is not None:
+                    return found
     finally:
         u.uct_release_component_list(components)
     raise RuntimeError(
-        f"no UCT resource matches {dev_name}/{tl_name}; available: "
-        + "; ".join(available[:16])
+        f"no UCT resource matches {dev_name or '(auto)'}/{tl_name}; "
+        f"available: " + "; ".join(available[:16])
     )

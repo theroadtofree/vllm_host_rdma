@@ -72,9 +72,9 @@ from typing import Any
 from vllm.logger import init_logger
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import sock as _sock
-from vllm.v1.lwd_comm.data_comm.ucx_pool import LwdUcxBlock, LwdUcxBlockPool
 from vllm.v1.lwd_comm.data_comm.uct import _UCS_OK
 from vllm.v1.lwd_comm.data_comm.uct_link import UctLink
+from vllm.v1.lwd_comm.data_comm.ucx_pool import LwdUcxBlock, LwdUcxBlockPool
 
 logger = init_logger(__name__)
 
@@ -282,7 +282,7 @@ class LwdUcxOp:
     def __init__(
         self,
         tag: int,
-        cb: Callable[["LwdUcxOp"], None] | None = None,
+        cb: Callable[[LwdUcxOp], None] | None = None,
         ref: Any = None,
         into_addr: int = 0,
         into_cap: int = 0,
@@ -321,7 +321,7 @@ class LwdUcxOp:
     def done(self) -> bool:
         return self._ev.is_set()
 
-    def wait(self, timeout: float | None = None) -> "LwdUcxOp":
+    def wait(self, timeout: float | None = None) -> LwdUcxOp:
         if not self._ev.wait(timeout):
             raise TimeoutError(
                 f"ucx channel op tag={self.tag} wait timed out ({timeout}s)"
@@ -405,7 +405,7 @@ class LwdUcxChannel:
         self._sup_thread: threading.Thread | None = None
         self._acc_thread: threading.Thread | None = None
         self._srv_fd: int | None = None
-        self._listener: "LwdUcxListener | None" = None
+        self._listener: LwdUcxListener | None = None
         self._thread = threading.Thread(
             target=self._run, name=f"ucx-chan-io-{self._name}", daemon=True
         )
@@ -422,7 +422,7 @@ class LwdUcxChannel:
         *,
         cfg: LwdUcxConfig | None = None,
         auto_reconnect: bool = True,
-    ) -> "LwdUcxChannel":
+    ) -> LwdUcxChannel:
         """Client side: connect in the background (retry with backoff);
         rebuild the link automatically after a break."""
         ch = cls(cfg, name=f"cli:{host}:{port}")
@@ -441,7 +441,7 @@ class LwdUcxChannel:
     @classmethod
     def serve(
         cls, host: str, port: int, *, cfg: LwdUcxConfig | None = None
-    ) -> "LwdUcxChannel":
+    ) -> LwdUcxChannel:
         """Server side on a dedicated port: accept, handshake, adopt."""
         ch = cls(cfg, name=f"srv:{port}")
         ch._role = "serve"
@@ -466,8 +466,8 @@ class LwdUcxChannel:
 
     @classmethod
     def serve_via(
-        cls, listener: "LwdUcxListener", *, cfg: LwdUcxConfig | None = None
-    ) -> "LwdUcxChannel":
+        cls, listener: LwdUcxListener, *, cfg: LwdUcxConfig | None = None
+    ) -> LwdUcxChannel:
         """Shared-listener form: the channel does not bind, the listener
         hands it connections by token."""
         c = cfg or LwdUcxConfig()
@@ -621,7 +621,7 @@ class LwdUcxChannel:
         self._early.clear()
         self._early_count = 0
 
-    def __enter__(self) -> "LwdUcxChannel":
+    def __enter__(self) -> LwdUcxChannel:
         return self
 
     def __exit__(self, *exc) -> None:
@@ -706,7 +706,7 @@ class LwdUcxChannel:
                     self._name, peer, exc,
                 )
 
-    def _build_link(self, host: str, port: int) -> "_Link":
+    def _build_link(self, host: str, port: int) -> _Link:
         """Connect side: TCP connect to data_port, exchange UHC3, connect
         the UCT ep, return a link ready for the IO thread to adopt.
         The TCP fd stays open for the channel's lifetime (keepalive)."""
@@ -744,7 +744,7 @@ class LwdUcxChannel:
             raise
         return link
 
-    def _build_from_fd(self, fd: int, hdr: bytes | None = None) -> "_Link":
+    def _build_from_fd(self, fd: int, hdr: bytes | None = None) -> _Link:
         """Serve side: finish the handshake on an accepted fd, connect the
         UCT ep. The fd stays open (keepalive)."""
         link = _Link(self)
@@ -882,7 +882,7 @@ class LwdUcxChannel:
             _, tag, op = task
             self._do_recv(tag, op)
 
-    def _adopt_link(self, link: "_Link") -> None:
+    def _adopt_link(self, link: _Link) -> None:
         """Swap links inside the IO thread: tear down the old one, reset
         state, become available again."""
         self._broken_event.clear()
@@ -978,7 +978,7 @@ class LwdUcxChannel:
                 return self._pool.blocks[idx]
         return None
 
-    def _put_send(self, link: "_Link", tag: int, addr: int, size: int,
+    def _put_send(self, link: _Link, tag: int, addr: int, size: int,
                   op: LwdUcxOp) -> None:
         """Large frame: one-sided RDMA WRITE into the peer's slot, then a
         doorbell AM. Slot reuse is gated by the receiver's ACK."""
@@ -1166,7 +1166,7 @@ class _Link:
         self.peer_n_slots = 0
         self.peer_put_thresh = 0
         self.peer_slot_addrs: list[int] = []
-        self.peer_slot_rkeys: list[bytes] = []
+        self.peer_slot_rkeys: list[int] = []
         self.tcp_fd: int | None = None
         # the AM receive callback: fires inside progress, routes to the
         # channel's _on_am
@@ -1184,9 +1184,13 @@ class _Link:
             err_cb=self._err_cb, am_cb=self._am_cb, am_arg=id(self),
             qos=qos if qos else None,
         )
-        # register the channel's blocks on this link's MD; the packed
-        # caps go into the UHC3 handshake
-        self.caps_blob = self._link.register_blocks(ch._pool.blocks)
+        # the UHC3 handshake body: our UCT addresses first (the peer
+        # parses the 12-byte length prefix to split it off and call
+        # connect_to_ep), then the per-slot caps table
+        self.caps_blob = (
+            self._link.pack_addresses()
+            + self._link.register_blocks(ch._pool.blocks)
+        )
         self.caps_n_slots = len(ch._pool.blocks)
         self._pack_closures: list[Any] = []
 
@@ -1232,7 +1236,9 @@ class _Link:
 
     def set_peer_caps(self, n_slots: int, put_thresh: int, caps: bytes) -> None:
         """Parse the peer's per-slot caps: (addr u64, rkey_len u32,
-        rkey blob) per slot, appended AFTER the addresses blob."""
+        rkey blob) per slot, appended AFTER the addresses blob. Each rkey
+        blob is unpacked with our component into the u64 value put_zcopy
+        takes (the bundle stays alive on the UctLink)."""
         self.peer_n_slots = n_slots
         self.peer_put_thresh = put_thresh
         # find where the caps table starts (after the addresses blob)
@@ -1243,16 +1249,16 @@ class _Link:
         dlen, ilen, elen = struct.unpack_from("!III", caps, 0)
         off = 12 + dlen + ilen + elen
         addrs: list[int] = []
-        rkeys: list[bytes] = []
+        rkeys: list[int] = []
         for _ in range(n_slots):
             if off + 12 > len(caps):
                 break
             addr, rkey_len = struct.unpack_from("!QI", caps, off)
             off += 12
-            rkey = caps[off : off + rkey_len]
+            rkey_blob = caps[off : off + rkey_len]
             off += rkey_len
             addrs.append(addr)
-            rkeys.append(rkey)
+            rkeys.append(self._link.unpack_rkey(rkey_blob))
         self.peer_slot_addrs = addrs
         self.peer_slot_rkeys = rkeys
 
@@ -1272,16 +1278,20 @@ class _Link:
                       op: LwdUcxOp) -> None:
         """Eager frame from a registered block: zero-copy AM. The op
         completes on the zcopy completion (fires inside progress)."""
-        self._link.am_zcopy(tag, addr, size, blk_index, _ZcComp(op, "am"))
+        def _done() -> None:
+            op._finish(size=size)
+        self._link.am_zcopy(tag, addr, size, blk_index, _done)
 
     def put_zcopy_send(self, tag: int, addr: int, size: int, blk_index: int,
-                       remote_addr: int, rkey: bytes, op: LwdUcxOp) -> None:
-        """Large frame: RDMA WRITE into the peer's slot; the op completes
+                       remote_addr: int, rkey: int, op: LwdUcxOp) -> None:
+        """Large frame: RDMA WRITE into the peer's slot. The op completes
         on the zcopy completion, and the doorbell is sent then."""
-        self._link.put_zcopy(
-            addr, size, blk_index, remote_addr, rkey,
-            _ZcComp(op, "put", doorbell=(tag, size)),
-        )
+        ch = self._ch
+
+        def _done() -> None:
+            ch._send_doorbell(tag, size)
+            op._finish(size=size)
+        self._link.put_zcopy(addr, size, blk_index, remote_addr, rkey, _done)
 
     def progress(self) -> int:
         return self._link.progress()
@@ -1292,25 +1302,6 @@ class _Link:
                 _sock.c_close(self.tcp_fd)
             self.tcp_fd = None
         self._link.close()
-
-
-# --------------------------------------------------------------------- #
-# zcopy completion holder (fires inside uct_iface_progress)               #
-# --------------------------------------------------------------------- #
-class _ZcComp:
-    """A _Completion whose callback finishes a send op (and for put,
-    fires the doorbell). The struct lives on the stack of the post call,
-    so this class keeps it alive as an attribute."""
-
-    def __init__(self, op: LwdUcxOp, kind: str,
-                 doorbell: tuple[int, int] | None = None):
-        self.op = op
-        self.kind = kind
-        self.doorbell = doorbell
-        # hold the ch reference for the doorbell
-        self.ch = None  # set by the caller
-        # build the ctypes completion struct
-        self.comp = None  # built lazily by the link
 
 
 # --------------------------------------------------------------------- #
