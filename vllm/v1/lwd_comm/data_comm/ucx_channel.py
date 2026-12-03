@@ -1503,7 +1503,7 @@ class LwdUcxListener:
         try:
             _sock.c_set_sock_timeouts(fd, self._hs_timeout)
             hdr = _hs_recv_exact(fd, _HS_HEADER.size)
-            _max_msg, _session, token, _n, _cl, _pt = _hs_parse_header(hdr)
+            _max_msg, _session, token, _n, _cl = _hs_parse_header(hdr)
             with self._lock:
                 ch = self._routes.get(token)
             if ch is None:

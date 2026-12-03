@@ -54,7 +54,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-03 rev12 (put_thresh removed; am_max-put split only)"
+_REV = "2026-12-03 rev13 (listener header unpack fixed)"
 
 _rev_logged = False
 

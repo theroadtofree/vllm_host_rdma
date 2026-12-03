@@ -186,6 +186,61 @@ def _guard_symbol_contract() -> list[str]:
     return bad
 
 
+def _guard_handshake_arity() -> list[str]:
+    """Every _hs_pack call must pass what _hs_pack takes, and every
+    _hs_parse_header unpack must match what _hs_parse_header RETURNS.
+    rev12 removed a field and missed the listener's pre-parse call site
+    -- the cloud listener thread died with 'not enough values to unpack
+    (expected 6, got 5)' before any link could build. The wire format
+    itself is NOT the arity: _hs_pack adds magic+session, the parser
+    drops magic, so the definitions are the source of truth."""
+    import ast
+
+    bad: list[str] = []
+    src = (UCT_PATH.parent / "ucx_channel.py").read_text(encoding="utf-8")
+    tree = ast.parse(src, filename="ucx_channel.py")
+
+    ret_arity: int | None = None
+    pack_params: int | None = None
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        if node.name == "_hs_parse_header":
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Return) and isinstance(
+                    sub.value, (ast.Tuple, ast.List)
+                ):
+                    ret_arity = len(sub.value.elts)
+        elif node.name == "_hs_pack":
+            pack_params = len(node.args.args)
+    assert ret_arity is not None, "_hs_parse_header return tuple not found"
+    assert pack_params is not None, "_hs_pack definition not found"
+
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)):
+            continue
+        fn = node.value.func
+        if not isinstance(fn, ast.Name):
+            continue
+        if fn.id == "_hs_parse_header":
+            targets = node.targets[0]
+            if isinstance(targets, (ast.Tuple, ast.List)):
+                got = len(targets.elts)
+                if got != ret_arity:
+                    bad.append(
+                        f"ucx_channel.py:{node.lineno} unpacks {got}, "
+                        f"_hs_parse_header returns {ret_arity}"
+                    )
+        elif fn.id == "_hs_pack":
+            got = len(node.value.args)
+            if got != pack_params:
+                bad.append(
+                    f"ucx_channel.py:{node.lineno} packs {got} args, "
+                    f"_hs_pack takes {pack_params}"
+                )
+    return bad
+
+
 def main() -> int:
     uct = _load_uct()
     os.environ["UCX_NET_DEVICES"] = "rocep131s0f1:1,enp131s0f1"
@@ -222,6 +277,10 @@ def main() -> int:
     # static guard: module attributes must never be read off the CDLL
     offenders = _guard_symbol_contract()
     assert not offenders, f"CDLL non-symbol reads: {offenders}"
+
+    # static guard: handshake pack/unpack arity must match the wire format
+    arity = _guard_handshake_arity()
+    assert not arity, f"handshake arity drift: {arity}"
 
     print("WALK-TEST: OK")
     print(f"  selected dev={res['dev_name']!r} tl={res['tl_name']!r}")
