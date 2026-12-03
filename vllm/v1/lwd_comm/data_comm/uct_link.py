@@ -554,7 +554,7 @@ class UctLink:
             0,
             ctypes.addressof(holder.comp),
         )
-        if rc != _u._UCS_OK and rc != -1:  # -1 = UCS_IN_PROGRESS
+        if rc != _u._UCS_OK and rc != _u._UCS_INPROGRESS:
             self._drop_comp(holder)
             raise RuntimeError(
                 f"uct_ep_am_zcopy failed {_u.status_name(rc)}"
@@ -584,7 +584,7 @@ class UctLink:
             rkey,
             ctypes.addressof(holder.comp),
         )
-        if rc != _u._UCS_OK and rc != -1:  # -1 = UCS_IN_PROGRESS
+        if rc != _u._UCS_OK and rc != _u._UCS_INPROGRESS:
             self._drop_comp(holder)
             raise RuntimeError(
                 f"uct_ep_put_zcopy failed {_u.status_name(rc)}"

@@ -957,7 +957,17 @@ class LwdUcxChannel:
             self._ep_err = None
             self._broken = False
             self._peer_max_msg = link.peer_max_msg
-            self._put_armed = self._put_thresh > 0 and link.peer_n_slots > 0
+            # Transport hard rule (rc_verbs): an AM frame must fit the
+            # peer's pre-posted receive buffer (seg_size); am.max_bcopy is
+            # exactly that bound. Everything at least am_max+1 goes the
+            # RMA put path (the UCP eager/rndv split), so the put path is
+            # armed whenever the peer published slots -- a configured
+            # put_thresh of 0 cannot disable it, it only raises the
+            # split point.
+            am_limit = link.am_max
+            self._put_armed = link.peer_n_slots > 0
+            if self._put_armed and self._put_thresh <= am_limit:
+                self._put_thresh = am_limit + 1
             self._slot_last.clear()
             self._slot_acked.clear()
             restart = (
@@ -1009,6 +1019,17 @@ class LwdUcxChannel:
             return
         if self._put_armed and size >= self._put_thresh:
             self._put_send(link, tag, addr, size, op)
+            return
+        if size > link.am_max:
+            # unreachable while the put path is armed (threshold is
+            # floored at am_max+1); without peer slots there is simply no
+            # legal transport for a frame this large
+            op._finish(
+                error=RuntimeError(
+                    f"frame {size} exceeds the AM bound {link.am_max} "
+                    f"and the put path is not armed (no peer slots)"
+                )
+            )
             return
         # eager: the staging block is already registered (UCT memh), so
         # am_zcopy is zero-copy; for send_bytes the buffer is unregistered,
@@ -1255,6 +1276,17 @@ class _Link:
         reading it off the wrapper: AttributeError '_Link' object has no
         attribute 'block_addr')."""
         return self._link.block_addr
+
+    @property
+    def am_max(self) -> int:
+        """Hard AM frame payload bound. rc_verbs declares am.max_zcopy ==
+        am.max_bcopy == seg_size - am header (rc_iface.c:241-243): an AM
+        SEND (8-byte tag header + payload) must fit the PEER's pre-posted
+        receive buffer. A larger AM completes on the wire with 'local
+        length error' on the peer and its RC QP -- and its process -- die
+        (the mlx5 fatal seen on the cloud). Larger frames MUST go the RMA
+        put path; the 8-byte tag header is subtracted here."""
+        return max(0, self._link.am_max_bcopy - 8)
 
     # AM receive: parse the 8-byte tag header, route by tag bits
     def _am_cb(self, arg, data, length, flags):  # noqa: ANN001

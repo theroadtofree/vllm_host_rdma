@@ -54,7 +54,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-02 rev9 (_Link.block_addr delegation)"
+_REV = "2026-12-03 rev10 (INPROGRESS=+1; AM bounded, oversized -> put)"
 
 _rev_logged = False
 
@@ -85,6 +85,12 @@ def _require_uct() -> ctypes.CDLL:
 
 
 _UCS_OK = 0
+# ucs_status_t (ucs/type/status.h:44-53): UCS_OK=0 and UCS_INPROGRESS=+1
+# are POSITIVE-domain successes (operation queued, completion fires in
+# progress); failures are negative, starting at -1 = UCS_ERR_NO_MESSAGE.
+# rev2-rev9 treated -1 as IN_PROGRESS and rejected +1, so a successfully
+# queued am_zcopy raised "failed status-1".
+_UCS_INPROGRESS = 1
 
 # --------------------------------------------------------------------- #
 # constants (verified against uct.h / uct_def.h)                         #
@@ -134,10 +140,11 @@ UCT_AM_ID_MAX = 32
 # this marks the RMA intent explicitly)
 UCT_MD_MEM_ACCESS_RMA = 0x360
 
-# ucs_status_t decode (subset)
+# ucs_status_t decode (subset, values verified against status.h:44-88)
 _STATUS_NAMES = {
     0: "OK",
-    -1: "IN_PROGRESS",
+    1: "IN_PROGRESS",
+    -1: "NO_MESSAGE",
     -2: "NO_RESOURCE",
     -3: "IO_ERROR",
     -4: "NO_MEMORY",
