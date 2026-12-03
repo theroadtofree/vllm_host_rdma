@@ -103,6 +103,22 @@ def addrs_blob_len(blob: bytes) -> int:
     dlen, ilen, n_eps, elen = struct.unpack_from(_ADDR_FMT, blob, 0)
     return _ADDR_HDR + dlen + ilen + n_eps * elen
 
+
+def stripe_plan(size: int, n_eps: int) -> list[tuple[int, int]]:
+    """(offset, length) slice plan for a striped put: min(n_eps,
+    size/MIN_RMA_CHUNK) slices, 4K-aligned even slices, the last slice
+    takes the remainder. sum(lengths) == size, offsets ascending."""
+    n_active = max(1, min(n_eps, size // _u.MIN_RMA_CHUNK))
+    if n_active > 1:
+        chunk = (size // n_active) & ~0xFFF
+        if chunk == 0:
+            n_active = 1
+    if n_active == 1:
+        return [(0, size)]
+    plan = [(chunk * j, chunk) for j in range(n_active - 1)]
+    plan.append((chunk * (n_active - 1), size - chunk * (n_active - 1)))
+    return plan
+
 # generous bound for a packed rkey (rc_verbs rkeys are small); the exact
 # size comes from md_attr.rkey_packed_size at link construction
 _RKEY_MAX = 64
@@ -137,6 +153,7 @@ class UctLink:
         am_arg=None,
         qos=None,
         n_paths: int = 0,
+        n_lanes: int = 0,
     ) -> None:
         u = _u._require_uct()
         self._u = u
@@ -149,10 +166,12 @@ class UctLink:
         self._worker: Any = None
         self._iface: Any = None
         self._ep: Any = None  # AM/control ep == _eps[0]
-        self._eps: list[Any] = []  # one ep per path (path_index = position)
+        self._eps: list[Any] = []  # eps: n_paths x n_lanes grid
         self._ep_addrs: list[Any] = []
-        self.n_paths = 1  # created ep count (auto: iface dev_num_paths)
-        self.n_paths_eff = 1  # after connect: min(local, peer)
+        self.n_paths = 1  # network path diversity (dev_num_paths)
+        self.n_lanes = 1  # stripe width per frame (UCX_MAX_RNDV_LANES)
+        self.n_eps = 1  # created ep count == n_paths * n_lanes
+        self.n_eps_eff = 1  # after connect: min(local, peer)
         self._attr: Any = None
         self._dev_addr: Any = None
         self._iface_addr: Any = None
@@ -329,20 +348,27 @@ class UctLink:
         self.ep_addr_len = self._attr.ep_addr_len
         self.am_max_bcopy = self._attr.cap.am_max_bcopy
         self.put_max_zcopy = self._attr.cap.put_max_zcopy
-        # multi-path: the transport already parsed UCX_IB_NUM_PATHS into
-        # dev_num_paths (RoCE: LAG level; auto rules in ib_iface.c:1400).
-        # n_paths=0 (channel default) -> auto; explicit config clamps it.
-        # clamp to UCP's classic per-ep lane bound (UCP_MAX_LANES_LEGACY,
-        # ucp_types.h:43) -- same semantic: QPs per endpoint/link
-        self.n_paths = max(1, min(n_paths or self._attr.dev_num_paths or 1, 16))
-        self.n_paths_eff = self.n_paths
+        # ep grid: n_paths (network path diversity; the transport already
+        # parsed UCX_IB_NUM_PATHS into dev_num_paths) x n_lanes (stripe
+        # width per frame; UCX_MAX_RNDV_LANES, 0 -> auto from the env).
+        # ep[i] carries path_index = i % n_paths, so striping a frame
+        # across all eps yields BOTH QP-level parallelism (lanes) and
+        # flow-label network spread (paths) -- UCP's 2-lane x 2-path grid.
+        # Bound: UCP_MAX_LANES_LEGACY (ucp_types.h:43), UCP's classic
+        # per-ep QP cap.
+        self.n_paths = max(1, min(n_paths or self._attr.dev_num_paths or 1, 4))
+        self.n_lanes = max(
+            1, min(n_lanes or _u.rndv_lanes_hint(), 16 // self.n_paths)
+        )
+        self.n_eps = max(1, min(self.n_paths * self.n_lanes, 16))
+        self.n_eps_eff = self.n_eps
         logger.error(
             "[uct][iface-attr] dev=%r flags=%#x cap.am_max_bcopy=%d "
             "cap.put_max_zcopy=%d addr_len(dev/iface/ep)=%d/%d/%d "
-            "dev_num_paths=%d -> n_paths=%d",
+            "dev_num_paths=%d -> n_paths=%d n_lanes=%d n_eps=%d",
             self.dev_name, flags, self.am_max_bcopy, self.put_max_zcopy,
             self.device_addr_len, self.iface_addr_len, self.ep_addr_len,
-            self._attr.dev_num_paths, self.n_paths,
+            self._attr.dev_num_paths, self.n_paths, self.n_lanes, self.n_eps,
         )
 
         # register the AM receive handler (fires inside progress)
@@ -365,24 +391,24 @@ class UctLink:
             )
         logger.error("[uct][am-handler] dev=%r id=%d OK", self.dev_name, _AM_ID)
 
-        # create one (unconnected) ep per path: each carries its
-        # path_index, which rc_verbs bakes into the GRH flow label so the
-        # network hashes the QPs onto different LAG/ECMP members
-        # (wireup_ep.c:511-517 -- UCP's UCX_IB_NUM_PATHS scheme)
-        for path in range(self.n_paths):
+        # create the ep grid: one ep per (lane, path) cell; each carries
+        # path_index = i % n_paths, which rc_verbs bakes into the GRH flow
+        # label so the network hashes the QPs onto different LAG/ECMP
+        # members (wireup_ep.c:511-517 -- UCP's UCX_IB_NUM_PATHS scheme)
+        for i in range(self.n_eps):
             ep_params = _u._EpParams()
             ep_params.field_mask = (
                 UCT_EP_PARAM_FIELD_IFACE | UCT_EP_PARAM_FIELD_PATH_INDEX
             )
             ep_params.iface = self._iface
-            ep_params.path_index = path
+            ep_params.path_index = i % self.n_paths
             ep = ctypes.c_void_p()
             rc = u.uct_ep_create(ctypes.byref(ep_params), ctypes.byref(ep))
             if rc != _u._UCS_OK:
                 self.close()
                 logger.error(
-                    "[uct][ep-create] dev=%r path=%d FAILED: %s",
-                    self.dev_name, path, _u.status_name(rc),
+                    "[uct][ep-create] dev=%r ep=%d FAILED: %s",
+                    self.dev_name, i, _u.status_name(rc),
                 )
                 raise RuntimeError(f"uct_ep_create failed {_u.status_name(rc)}")
             self._eps.append(ep)
@@ -391,8 +417,8 @@ class UctLink:
             if rc != _u._UCS_OK:
                 self.close()
                 logger.error(
-                    "[uct][addr] dev=%r path=%d ep_get_address FAILED: %s",
-                    self.dev_name, path, _u.status_name(rc),
+                    "[uct][addr] dev=%r ep=%d ep_get_address FAILED: %s",
+                    self.dev_name, i, _u.status_name(rc),
                 )
                 raise RuntimeError(
                     f"uct_ep_get_address failed {_u.status_name(rc)}"
@@ -400,9 +426,9 @@ class UctLink:
             self._ep_addrs.append(ep_addr)
         self._ep = self._eps[0]
         logger.error(
-            "[uct][ep-create] dev=%r created %d ep(s) (path_index 0..%d); "
-            "AM/control rides ep[0], put spreads across all",
-            self.dev_name, self.n_paths, self.n_paths - 1,
+            "[uct][ep-create] dev=%r created %d ep(s) = %d path(s) x %d "
+            "lane(s); AM/control rides ep[0], put stripes across all",
+            self.dev_name, self.n_eps, self.n_paths, self.n_lanes,
         )
 
         self._dev_addr = ctypes.create_string_buffer(self.device_addr_len)
@@ -431,7 +457,7 @@ class UctLink:
         logger.error(
             "[uct][addr] dev=%r addresses captured (dev %d B, %d x ep %d B) "
             "-- UctLink construction complete",
-            self.dev_name, self.device_addr_len, self.n_paths,
+            self.dev_name, self.device_addr_len, self.n_eps,
             self.ep_addr_len,
         )
         self._closable = True
@@ -450,10 +476,10 @@ class UctLink:
 
     def connect(self, peer_addrs: bytes) -> None:
         """Connect every local ep to the peer's exchanged ep addresses
-        (ep i <-> peer ep i). The effective path count is the minimum of
+        (ep i <-> peer ep i). The effective ep count is the minimum of
         both sides -- the receiver does not care which QP a put arrives
         on (shared iface AM handler and slots), so a smaller peer simply
-        narrows the sender's spread."""
+        narrows the sender's stripe width."""
         u = self._u
         dev, _iface, peer_eps = _unpack_addrs(peer_addrs)
         n = min(len(self._eps), len(peer_eps))
@@ -479,16 +505,16 @@ class UctLink:
                     f"uct_ep_connect_to_ep failed {_u.status_name(rc)}"
                 )
             logger.error(
-                "[uct][connect] dev=%r path=%d/%d connect_to_ep OK "
+                "[uct][connect] dev=%r ep=%d/%d connect_to_ep OK "
                 "(RC QP transitioned)",
                 self.dev_name, i, n - 1,
             )
-        self.n_paths_eff = n
-        if n != self.n_paths:
+        self.n_eps_eff = n
+        if n != self.n_eps:
             logger.warning(
-                "[uct][connect] dev=%r path count negotiated %d -> %d "
+                "[uct][connect] dev=%r ep count negotiated %d -> %d "
                 "(local/peer mismatch; extras idle)",
-                self.dev_name, self.n_paths, n,
+                self.dev_name, self.n_eps, n,
             )
 
     # ------------------------------------------------------------------ #
@@ -614,7 +640,7 @@ class UctLink:
         iov.memh = self.block_memh.get(blk_index)
         iov.stride = 0
         iov.count = 1
-        holder = self._make_comp(on_done, hdr_buf, iov)
+        holder = self._make_comp(on_done, hdr_buf, [iov])
         # inline function: called through the ops struct (the header is a
         # buffer + length, NOT a u64 immediate)
         rc = _u._ep_am_zcopy(
@@ -622,7 +648,7 @@ class UctLink:
             _AM_ID,
             ctypes.addressof(holder.hdr),
             _AM_HDR_SIZE,
-            ctypes.addressof(holder.iov),
+            ctypes.addressof(holder.iovs[0]),
             1,
             0,
             ctypes.addressof(holder.comp),
@@ -633,48 +659,75 @@ class UctLink:
                 f"uct_ep_am_zcopy failed {_u.status_name(rc)}"
             )
 
-    def put_zcopy(
+    def put_zcopy_striped(
         self, addr: int, size: int, blk_index: int, remote_addr: int,
-        rkey: int, on_done, path: int = 0
+        rkey: int, on_done, spread: int = 0
     ) -> None:
         """Large frame: one-sided RDMA WRITE into the peer's published
-        slot, on ep[path] (the multi-path spread; ``path`` is the caller's
-        slot-derived lane choice, clamped to the connected ep count).
-        ``rkey`` is the unpacked u64 rkey value (from unpack_rkey).
-        ``on_done`` (callable, IO thread) fires when the data has landed
-        (RC CQE, inside progress)."""
-        ep = self._eps[min(path, self.n_paths_eff - 1)]
-        iov = _u._Iov()
-        iov.buffer = ctypes.c_void_p(addr)
-        iov.length = size
-        iov.memh = self.block_memh.get(blk_index)
-        iov.stride = 0
-        iov.count = 1
-        holder = self._make_comp(on_done, None, iov)
-        # inline function: called through the ops struct
-        rc = _u._ep_put_zcopy(
-            ep.value,
-            ctypes.addressof(holder.iov),
-            1,
-            remote_addr,
-            rkey,
-            ctypes.addressof(holder.comp),
-        )
-        if rc != _u._UCS_OK and rc != _u._UCS_INPROGRESS:
-            self._drop_comp(holder)
-            raise RuntimeError(
-                f"uct_ep_put_zcopy failed {_u.status_name(rc)}"
+        slot, STRIPED across the ep grid (UCP's multi-lane scheme).
+
+        The frame splits into n_active slices (n_active = clamped
+        eps x size/MIN_RMA_CHUNK, 4K-aligned slice boundaries); slice j
+        goes to ep[(spread + j) % n_eps_eff], so every stripe covers the
+        whole grid -- lane-level QP parallelism AND flow-label path
+        spread at once. ONE uct_completion_t aggregates all slices
+        (count = n_active): UCT decrements it per completed slice and
+        fires the callback once, when every slice has landed (RC CQEs
+        mean the data is on the peer) -- only then ``on_done`` sends the
+        doorbell.
+
+        Failure rule: if any slice fails to POST, the holder stays on
+        the pending list (already-posted slices keep decrementing it;
+        the count will never reach zero) and the exception propagates --
+        the channel treats it as a broken link. The holder must NOT be
+        dropped: its iov/comp memory is referenced by in-flight WRs."""
+        memh = self.block_memh.get(blk_index)
+        n_eps = self.n_eps_eff
+        plan = stripe_plan(size, n_eps)
+        n_active = len(plan)
+        iovs = []
+        for off, ln in plan:
+            iov = _u._Iov()
+            iov.buffer = ctypes.c_void_p(addr + off)
+            iov.length = ln
+            iov.memh = memh
+            iov.stride = 0
+            iov.count = 1
+            iovs.append(iov)
+        holder = self._make_comp(on_done, None, iovs)
+        holder.comp.count = n_active
+        for j, (off, _ln) in enumerate(plan):
+            ep = self._eps[(spread + j) % n_eps]
+            # inline function: called through the ops struct
+            rc = _u._ep_put_zcopy(
+                ep.value,
+                ctypes.addressof(iovs[j]),
+                1,
+                remote_addr + off,
+                rkey,
+                ctypes.addressof(holder.comp),
             )
+            if rc != _u._UCS_OK and rc != _u._UCS_INPROGRESS:
+                # NOT dropped: in-flight sibling slices still reference
+                # the holder; the never-zero count parks it until the
+                # link teardown clears pending comps
+                raise RuntimeError(
+                    f"uct_ep_put_zcopy slice {j}/{n_active} failed "
+                    f"{_u.status_name(rc)}"
+                )
 
     # ------------------------------------------------------------------ #
     # zcopy completion plumbing                                           #
     # ------------------------------------------------------------------ #
-    def _make_comp(self, on_done, hdr, iov) -> _CompHolder:
+    def _make_comp(self, on_done, hdr, iovs) -> _CompHolder:
         """Build one uct_completion_t whose callback (fired inside
         progress) removes the holder from the pending list and calls
-        on_done. hdr/iov are kept alive on the holder: UCT requires the
-        header buffer and the iov array to stay valid until completion."""
-        holder = _CompHolder(on_done, hdr, iov)
+        on_done. hdr and every iov are kept alive on the holder: UCT
+        requires the header buffer and the iov structs to stay valid
+        until completion. The caller sets comp.count to the number of
+        transport operations sharing this completion (1 for AM, the
+        slice count for striped puts)."""
+        holder = _CompHolder(on_done, hdr, iovs)
         link = self
 
         def _cb(_comp_ptr):  # noqa: ANN001
@@ -758,14 +811,16 @@ class UctLink:
 
 class _CompHolder:
     """One in-flight zcopy completion: the ctypes uct_completion_t, the
-    CFUNCTYPE closure that UCT invokes inside progress, and the header
-    buffer / iov struct that must outlive the post until completion."""
+    CFUNCTYPE closure that UCT invokes inside progress, the header
+    buffer and every iov struct that must outlive the post until
+    completion (one per stripe slice; a single completion aggregates
+    them all -- comp.count == number of transport operations)."""
 
-    __slots__ = ("on_done", "hdr", "iov", "comp", "closure")
+    __slots__ = ("on_done", "hdr", "iovs", "comp", "closure")
 
-    def __init__(self, on_done, hdr, iov) -> None:
+    def __init__(self, on_done, hdr, iovs) -> None:
         self.on_done = on_done
         self.hdr = hdr
-        self.iov = iov
+        self.iovs = iovs
         self.comp = _u._Completion()
         self.closure: Any = None  # set by UctLink._make_comp

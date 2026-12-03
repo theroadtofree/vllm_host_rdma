@@ -54,7 +54,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-03 rev14 (multi-path eps via path_index)"
+_REV = "2026-12-03 rev15 (multi-lane striped put across ep grid)"
 
 _rev_logged = False
 
@@ -135,6 +135,23 @@ UCS_ASYNC_MODE_THREAD_SPINLOCK = 1  # ucs/config/types.h enum order
 # out-of-range". We own this iface exclusively (no UCP worker shares it),
 # so the highest valid id is the clean choice.
 UCT_AM_ID_MAX = 32
+
+
+def rndv_lanes_hint() -> int:
+    """Multi-lane striping width from UCX_MAX_RNDV_LANES (the deployment
+    pins it for the UCP path; UCP's alias MAX_RNDV_RAILS defaults to 2,
+    but we stay opt-in: unset -> 1, i.e. single-QP put)."""
+    try:
+        value = int(os.environ.get("UCX_MAX_RNDV_LANES", "1"))
+    except ValueError:
+        return 1
+    return max(1, value)
+
+
+# stripe split granularity: UCP's MIN_RMA_CHUNK_SIZE default (ucp_context.c
+# "Minimum chunk size to split the message sent with RMA protocol on
+# multiple rails") -- frames below this times the lane count stay whole
+MIN_RMA_CHUNK = 8192
 
 # uct.h enum uct_md_mem_flags: remote put + remote get + local read +
 # local write (verbs MRs get full device access by default, ib_md.c:1594;

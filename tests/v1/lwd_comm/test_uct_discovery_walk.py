@@ -269,6 +269,41 @@ def main() -> int:
     from types import SimpleNamespace
     uct_link = SimpleNamespace(**ns)
 
+    # ---- stripe plan (multi-lane slice computation) ------------------
+    import ast as _ast
+    link_src = (UCT_PATH.parent / "uct_link.py").read_text(encoding="utf-8")
+    tree = _ast.parse(link_src)
+    plan_nodes = [
+        n for n in tree.body
+        if isinstance(n, _ast.FunctionDef) and n.name == "stripe_plan"
+    ]
+    assert plan_nodes, "stripe_plan not found"
+    ns2 = {"_u": type("U", (), {"MIN_RMA_CHUNK": 8192})()}
+    exec(compile(_ast.Module(body=plan_nodes, type_ignores=[]),
+                 "uct_link.py", "exec"), ns2)
+    stripe_plan = ns2["stripe_plan"]
+    for size, n_eps in (
+        (134217728, 4),      # 128MB, 4 eps -> 4 slices
+        (134217728, 1),      # single ep -> whole frame
+        (8256, 4),           # below MIN_RMA_CHUNK -> 1 slice
+        (100000, 4),         # 12 chunks -> 4 slices, 4K-aligned
+        (33554432, 2),       # 32MB, 2 eps -> 2 slices
+    ):
+        plan = stripe_plan(size, n_eps)
+        assert len(plan) <= max(1, min(n_eps, size // 8192)), (
+            size, n_eps, len(plan))
+        total = sum(ln for _, ln in plan)
+        assert total == size, (size, total)
+        off = 0
+        for o, ln in plan:
+            assert o == off, (o, off)
+            off += ln
+        # all but the last slice 4K-aligned
+        for o, ln in plan[:-1]:
+            assert o % 4096 == 0 and ln % 4096 == 0, (o, ln)
+        assert len(plan) <= n_eps
+    print(f"STRIPE-PLAN: OK (e.g. 128MB/4eps -> {stripe_plan(134217728, 4)})")
+
     if uct_link is not None:
         dev = bytes(range(17))
         iface = b""

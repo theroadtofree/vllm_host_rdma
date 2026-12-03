@@ -972,12 +972,12 @@ class LwdUcxChannel:
             self._gen += 1
             logger.warning(
                 "[ucx-chan] %s up gen=%d peer_session=%016x%s max_msg=%dMiB "
-                "put=%s paths=%d",
+                "put=%s paths=%d lanes=%d eps=%d",
                 self._name, self._gen, link.peer_session,
                 " PEER-RESTARTED" if restart else "",
                 self._block_bytes >> 20,
                 "on" if self._put_armed else "off",
-                link.n_paths,
+                link.n_paths, link.n_lanes, link.n_eps,
             )
             if restart and self._restart_cb is not None:
                 try:
@@ -1079,13 +1079,13 @@ class LwdUcxChannel:
                 f"put from unregistered addr {addr:#x}: large frames must "
                 f"originate from an acquire_staging block"
             )
-        # multi-path spread: consecutive slots ride different eps, whose
-        # path_index sends each QP's flow label to a different LAG/ECMP
-        # member (UCX_IB_NUM_PATHS scheme); the receiving side is agnostic
-        path = slot % link.n_paths
+        # stripe the frame across the (lanes x paths) ep grid; the slot
+        # rotates the starting ep so concurrent slots start on different
+        # QPs; the receiving side is stripe-agnostic (doorbell reports the
+        # whole frame)
         link.put_zcopy_send(
             tag, addr, size, blk.index, link.peer_slot_addrs[slot],
-            link.peer_slot_rkeys[slot], op, path,
+            link.peer_slot_rkeys[slot], op, spread=slot,
         )
 
     # ------------------------------------------------------------------ #
@@ -1298,10 +1298,20 @@ class _Link:
         return max(0, self._link.am_max_bcopy - 8)
 
     @property
+    def n_eps(self) -> int:
+        """Connected ep count of the (lanes x paths) grid, after peer
+        negotiation; put stripes spread across these eps."""
+        return self._link.n_eps_eff
+
+    @property
+    def n_lanes(self) -> int:
+        """Stripe width per frame (UCX_MAX_RNDV_LANES-derived)."""
+        return self._link.n_lanes
+
+    @property
     def n_paths(self) -> int:
-        """Connected multi-path ep count (after peer negotiation); the
-        sender spreads put frames across eps by slot % n_paths."""
-        return self._link.n_paths_eff
+        """Network path diversity baked into the ep grid."""
+        return self._link.n_paths
 
     # AM receive: parse the 8-byte tag header, route by tag bits
     def _am_cb(self, arg, data, length, flags):  # noqa: ANN001
@@ -1379,17 +1389,17 @@ class _Link:
 
     def put_zcopy_send(self, tag: int, addr: int, size: int, blk_index: int,
                        remote_addr: int, rkey: int, op: LwdUcxOp,
-                       path: int = 0) -> None:
-        """Large frame: RDMA WRITE into the peer's slot on ep[path] (the
-        multi-path spread). The op completes on the zcopy completion, and
-        the doorbell is sent then."""
+                       spread: int = 0) -> None:
+        """Large frame: RDMA WRITE into the peer's slot, striped across
+        the link's (lanes x paths) ep grid. The op completes when every
+        stripe slice has landed, and the doorbell is sent then."""
         ch = self._ch
 
         def _done() -> None:
             ch._send_doorbell(tag, size)
             op._finish(size=size)
-        self._link.put_zcopy(
-            addr, size, blk_index, remote_addr, rkey, _done, path
+        self._link.put_zcopy_striped(
+            addr, size, blk_index, remote_addr, rkey, _done, spread
         )
 
     def progress(self) -> int:
