@@ -146,10 +146,6 @@ class LwdUcxConfig:
     block_mb:       per-block capacity (receive side ceiling; staging
                     side per-send ceiling).
     n_blocks:       number of receive/staging blocks.
-    put_thresh:     >0 enables the RMA put large-frame path (same on
-                    both peers). Frames at or above this size are
-                    RDMA-WRITTEN into the peer's slots; below, they go
-                    as active messages.
     hs_timeout_s:   TCP handshake timeout (connect and accept sides).
     token:          channel identity, cross-checked in the handshake.
     early_max:      bound on stored early frames.
@@ -163,7 +159,6 @@ class LwdUcxConfig:
 
     block_mb: int = 64
     n_blocks: int = 4
-    put_thresh: int = 0
     hs_timeout_s: float = 5.0
     token: int = 0
     early_max: int = 0
@@ -188,7 +183,7 @@ _AKP = struct.Struct("!Q")
 # Handshake (UHC3): UCT addresses + caps, over the persistent TCP         #
 # --------------------------------------------------------------------- #
 _HS_MAGIC = b"UHC3\0\0\0\0"
-_HS_FMT = "!8sQQQIII"  # magic, max_msg, session, token, n_slots, caps_len, put_thresh
+_HS_FMT = "!8sQQQII"  # magic, max_msg, session, token, n_slots, caps_len
 _HS_HEADER = struct.Struct(_HS_FMT)
 _HS_SESSION = int.from_bytes(os.urandom(8), "little")
 
@@ -199,12 +194,10 @@ _EXPECTS_STUCK_S = 5.0
 _DEFAULT_TL = "rc_verbs"
 
 
-def _hs_pack(
-    max_msg: int, token: int, n_slots: int, caps: bytes, put_thresh: int
-) -> bytes:
+def _hs_pack(max_msg: int, token: int, n_slots: int, caps: bytes) -> bytes:
     return (
         _HS_HEADER.pack(
-            _HS_MAGIC, max_msg, _HS_SESSION, token, n_slots, len(caps), put_thresh
+            _HS_MAGIC, max_msg, _HS_SESSION, token, n_slots, len(caps)
         )
         + caps
     )
@@ -214,12 +207,10 @@ def _hs_parse_header(
     hdr: bytes,
     local_max: int | None = None,
     expect_token: int | None = None,
-) -> tuple[int, int, int, int, int, int]:
+) -> tuple[int, int, int, int, int]:
     """Validate the UHC3 header; return (max_msg, session, token, n_slots,
-    caps_len, put_thresh)."""
-    magic, max_msg, session, token, n_slots, caps_len, put_thresh = (
-        _HS_HEADER.unpack(hdr)
-    )
+    caps_len)."""
+    magic, max_msg, session, token, n_slots, caps_len = _HS_HEADER.unpack(hdr)
     if magic != _HS_MAGIC:
         raise ConnectionError(
             f"bad handshake magic {magic!r}: the peer is not UHC3 "
@@ -235,7 +226,7 @@ def _hs_parse_header(
         raise ConnectionError(
             f"peer max_msg {max_msg} > local {local_max}: block_mb must match"
         )
-    return max_msg, session, token, n_slots, caps_len, put_thresh
+    return max_msg, session, token, n_slots, caps_len
 
 
 def _hs_recv_exact(fd: int, n: int) -> bytes:
@@ -354,7 +345,6 @@ class LwdUcxChannel:
         c = cfg or LwdUcxConfig()
         self._block_bytes = max(1, int(c.block_mb)) << 20
         self._n_blocks = max(2, int(c.n_blocks))
-        self._put_thresh = max(0, int(c.put_thresh))
         self._cfg_traffic_class = c.traffic_class
         self._cfg_sl = c.sl
         self._dev_name = c.dev_name
@@ -738,7 +728,7 @@ class LwdUcxChannel:
             # send our UHC3 hello (UCT addresses + caps)
             mine = _hs_pack(
                 self._block_bytes, self._token, link.caps_n_slots,
-                link.caps_blob, self._put_thresh,
+                link.caps_blob,
             )
             _sock.c_send_bytes(fd, mine)
             logger.error(
@@ -747,18 +737,18 @@ class LwdUcxChannel:
             )
             # receive the peer's UHC3 reply
             hdr = _hs_recv_exact(fd, _HS_HEADER.size)
-            max_msg, session, token, n_slots, caps_len, pthresh = _hs_parse_header(
+            max_msg, session, token, n_slots, caps_len = _hs_parse_header(
                 hdr, self._block_bytes, self._token
             )
             caps = _hs_recv_exact(fd, caps_len) if caps_len else b""
             logger.error(
                 "[ucx-chan][hs] %s: peer hello parsed (max_msg=%d "
-                "session=%d n_slots=%d caps_len=%d put_thresh=%d)",
-                self._name, max_msg, session, n_slots, caps_len, pthresh,
+                "session=%d n_slots=%d caps_len=%d)",
+                self._name, max_msg, session, n_slots, caps_len,
             )
             link.peer_session = session
             link.peer_max_msg = max_msg
-            link.set_peer_caps(n_slots, pthresh, caps)
+            link.set_peer_caps(n_slots, caps)
             # the body starts after the fixed header: the peer's
             # pack_addresses() blob is the first part of the caps
             link.connect_peer(caps)
@@ -794,7 +784,7 @@ class LwdUcxChannel:
             _set_keepalive(fd)
             if hdr is None:
                 hdr = _hs_recv_exact(fd, _HS_HEADER.size)
-            max_msg, session, token, n_slots, caps_len, pthresh = _hs_parse_header(
+            max_msg, session, token, n_slots, caps_len = _hs_parse_header(
                 hdr, self._block_bytes, self._token
             )
             caps = _hs_recv_exact(fd, caps_len) if caps_len else b""
@@ -806,12 +796,12 @@ class LwdUcxChannel:
             # reply with our UHC3 (addresses + caps)
             mine = _hs_pack(
                 self._block_bytes, self._token, link.caps_n_slots,
-                link.caps_blob, self._put_thresh,
+                link.caps_blob,
             )
             _sock.c_send_bytes(fd, mine)
             link.peer_session = session
             link.peer_max_msg = max_msg
-            link.set_peer_caps(n_slots, pthresh, caps)
+            link.set_peer_caps(n_slots, caps)
             link.connect_peer(caps)
             logger.error(
                 "[ucx-chan][hs] %s: uct_ep_connect_to_ep done -- link up "
@@ -958,16 +948,13 @@ class LwdUcxChannel:
             self._broken = False
             self._peer_max_msg = link.peer_max_msg
             # Transport hard rule (rc_verbs): an AM frame must fit the
-            # peer's pre-posted receive buffer (seg_size); am.max_bcopy is
-            # exactly that bound. Everything at least am_max+1 goes the
-            # RMA put path (the UCP eager/rndv split), so the put path is
-            # armed whenever the peer published slots -- a configured
-            # put_thresh of 0 cannot disable it, it only raises the
-            # split point.
-            am_limit = link.am_max
+            # peer's pre-posted receive buffer (am.max_bcopy ~ 8.2K), so
+            # frames above it can ONLY travel as RMA put. In this
+            # deployment every data frame is a hidden-state frame
+            # (T * hidden_size * 2 + int segments, both directions), so
+            # even one decode token exceeds the bound: put carries all
+            # data, AM carries control (doorbells/acks).
             self._put_armed = link.peer_n_slots > 0
-            if self._put_armed and self._put_thresh <= am_limit:
-                self._put_thresh = am_limit + 1
             self._slot_last.clear()
             self._slot_acked.clear()
             restart = (
@@ -1017,24 +1004,35 @@ class LwdUcxChannel:
                 )
             )
             return
-        if self._put_armed and size >= self._put_thresh:
-            self._put_send(link, tag, addr, size, op)
-            return
+        blk = self._find_staging_block(addr, size)
+        # Routing: a frame larger than the transport AM bound can ONLY
+        # travel as RMA put (the peer's pre-posted receive buffer cannot
+        # hold it -- an oversized AM kills the peer's QP). Every data
+        # frame in this deployment is a hidden-state frame, so put
+        # carries all data; AM carries control (doorbells/acks).
         if size > link.am_max:
-            # unreachable while the put path is armed (threshold is
-            # floored at am_max+1); without peer slots there is simply no
-            # legal transport for a frame this large
-            op._finish(
-                error=RuntimeError(
-                    f"frame {size} exceeds the AM bound {link.am_max} "
-                    f"and the put path is not armed (no peer slots)"
+            if not self._put_armed:
+                op._finish(
+                    error=RuntimeError(
+                        f"frame {size} exceeds the AM bound {link.am_max} "
+                        f"and the put path is not armed (no peer slots)"
+                    )
                 )
-            )
+                return
+            if blk is None:
+                op._finish(
+                    error=RuntimeError(
+                        f"frame {size} needs the put path (AM bound "
+                        f"{link.am_max}) but its source is not a "
+                        f"registered staging block"
+                    )
+                )
+                return
+            self._put_send(link, tag, addr, size, op)
             return
         # eager: the staging block is already registered (UCT memh), so
         # am_zcopy is zero-copy; for send_bytes the buffer is unregistered,
         # so we go through am_bcopy (UCT copies it internally)
-        blk = self._find_staging_block(addr, size)
         if blk is not None:
             link.am_zcopy_send(tag, addr, size, blk.index, op)
         else:
@@ -1239,7 +1237,6 @@ class _Link:
         self.peer_session = 0
         self.peer_max_msg = 0
         self.peer_n_slots = 0
-        self.peer_put_thresh = 0
         self.peer_slot_addrs: list[int] = []
         self.peer_slot_rkeys: list[int] = []
         self.tcp_fd: int | None = None
@@ -1328,13 +1325,12 @@ class _Link:
         addr_blob = caps[:addr_len]
         self._link.connect(addr_blob)
 
-    def set_peer_caps(self, n_slots: int, put_thresh: int, caps: bytes) -> None:
+    def set_peer_caps(self, n_slots: int, caps: bytes) -> None:
         """Parse the peer's per-slot caps: (addr u64, rkey_len u32,
         rkey blob) per slot, appended AFTER the addresses blob. Each rkey
         blob is unpacked with our component into the u64 value put_zcopy
         takes (the bundle stays alive on the UctLink)."""
         self.peer_n_slots = n_slots
-        self.peer_put_thresh = put_thresh
         # find where the caps table starts (after the addresses blob)
         if len(caps) < 12:
             self.peer_slot_addrs = []

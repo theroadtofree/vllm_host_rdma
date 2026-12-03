@@ -89,7 +89,6 @@ class _Session:
         cfg = LwdUcxConfig(
             block_mb=int(req["block_mb"]),
             n_blocks=int(req["n_blocks"]),
-            put_thresh=int(req.get("put_thresh", 0)),
             hs_timeout_s=float(req.get("hs_timeout_s", 5.0)),
             token=int(req["token"]),
             early_max=int(req.get("early_max", 0)),

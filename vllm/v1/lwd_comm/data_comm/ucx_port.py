@@ -402,7 +402,6 @@ class LwdUcxDaemonPort:
             "token": cfg.token,
             "block_mb": cfg.block_mb,
             "n_blocks": cfg.n_blocks,
-            "put_thresh": cfg.put_thresh,
             "hs_timeout_s": cfg.hs_timeout_s,
             "early_max": cfg.early_max,
             "pool_staging": cfg.pool_staging,
