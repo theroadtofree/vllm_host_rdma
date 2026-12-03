@@ -54,7 +54,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-03 rev13 (listener header unpack fixed)"
+_REV = "2026-12-03 rev14 (multi-path eps via path_index)"
 
 _rev_logged = False
 
@@ -115,6 +115,7 @@ UCT_IFACE_PARAM_FIELD_ERR_HANDLER = 1 << 7
 UCT_EP_PARAM_FIELD_IFACE = 1 << 0
 UCT_EP_PARAM_FIELD_DEV_ADDR = 1 << 2
 UCT_EP_PARAM_FIELD_IFACE_ADDR = 1 << 3
+UCT_EP_PARAM_FIELD_PATH_INDEX = 1 << 12  # uct.h:979
 
 # uct.h iface capability flags (UCT_RESOURCE_IFACE_CAP)
 UCT_IFACE_FLAG_CONNECT_TO_IFACE = 1 << 0

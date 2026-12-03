@@ -73,7 +73,13 @@ from vllm.logger import init_logger
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import sock as _sock
 from vllm.v1.lwd_comm.data_comm.uct import _UCS_OK
-from vllm.v1.lwd_comm.data_comm.uct_link import UctLink
+from vllm.v1.lwd_comm.data_comm.uct_link import (
+    _ADDR_HDR as _ADDR_HDR_MIN,
+)
+from vllm.v1.lwd_comm.data_comm.uct_link import (
+    UctLink,
+    addrs_blob_len,
+)
 from vllm.v1.lwd_comm.data_comm.ucx_pool import LwdUcxBlock, LwdUcxBlockPool
 
 logger = init_logger(__name__)
@@ -965,11 +971,13 @@ class LwdUcxChannel:
             self._broken_event.clear()
             self._gen += 1
             logger.warning(
-                "[ucx-chan] %s up gen=%d peer_session=%016x%s max_msg=%dMiB put=%s",
+                "[ucx-chan] %s up gen=%d peer_session=%016x%s max_msg=%dMiB "
+                "put=%s paths=%d",
                 self._name, self._gen, link.peer_session,
                 " PEER-RESTARTED" if restart else "",
                 self._block_bytes >> 20,
                 "on" if self._put_armed else "off",
+                link.n_paths,
             )
             if restart and self._restart_cb is not None:
                 try:
@@ -1071,9 +1079,13 @@ class LwdUcxChannel:
                 f"put from unregistered addr {addr:#x}: large frames must "
                 f"originate from an acquire_staging block"
             )
+        # multi-path spread: consecutive slots ride different eps, whose
+        # path_index sends each QP's flow label to a different LAG/ECMP
+        # member (UCX_IB_NUM_PATHS scheme); the receiving side is agnostic
+        path = slot % link.n_paths
         link.put_zcopy_send(
             tag, addr, size, blk.index, link.peer_slot_addrs[slot],
-            link.peer_slot_rkeys[slot], op,
+            link.peer_slot_rkeys[slot], op, path,
         )
 
     # ------------------------------------------------------------------ #
@@ -1285,6 +1297,12 @@ class _Link:
         put path; the 8-byte tag header is subtracted here."""
         return max(0, self._link.am_max_bcopy - 8)
 
+    @property
+    def n_paths(self) -> int:
+        """Connected multi-path ep count (after peer negotiation); the
+        sender spreads put frames across eps by slot % n_paths."""
+        return self._link.n_paths_eff
+
     # AM receive: parse the 8-byte tag header, route by tag bits
     def _am_cb(self, arg, data, length, flags):  # noqa: ANN001
         if length < 8:
@@ -1305,25 +1323,13 @@ class _Link:
         return 0
 
     def connect_peer(self, caps: bytes) -> None:
-        """Connect the UCT ep using the peer's exchanged addresses. The
-        addresses blob is the FIRST part of the handshake body (before
-        the per-slot caps), length-prefixed by pack_addresses()."""
-        # the wire body layout from the peer is: addresses_blob + caps;
-        # we re-derive the split using our knowledge of the sizes
-        # (the handshake header carries caps_len; the addresses blob is
-        # everything before the per-slot caps table)
-        # For P1, the peer packs: pack_addresses() + register_blocks caps
-        # We stored the raw caps in set_peer_caps; the addresses blob is
-        # passed to us via the caps parameter from _build_link (it is
-        # actually the full body). We need the addresses blob only.
-        # The handshake body layout: addresses + caps; addresses has a
-        # 12-byte length prefix (3 x u32)
-        if len(caps) < 12:
+        """Connect the UCT eps using the peer's exchanged addresses. The
+        addresses blob (dev + iface + one ep per path) is the FIRST part
+        of the handshake body, before the per-slot caps table; its exact
+        length comes from the blob's own length prefix."""
+        if len(caps) < _ADDR_HDR_MIN:
             raise ConnectionError("handshake body too short")
-        dlen, ilen, elen = struct.unpack_from("!III", caps, 0)
-        addr_len = 12 + dlen + ilen + elen
-        addr_blob = caps[:addr_len]
-        self._link.connect(addr_blob)
+        self._link.connect(caps[:addrs_blob_len(caps)])
 
     def set_peer_caps(self, n_slots: int, caps: bytes) -> None:
         """Parse the peer's per-slot caps: (addr u64, rkey_len u32,
@@ -1332,12 +1338,11 @@ class _Link:
         takes (the bundle stays alive on the UctLink)."""
         self.peer_n_slots = n_slots
         # find where the caps table starts (after the addresses blob)
-        if len(caps) < 12:
+        if len(caps) < _ADDR_HDR_MIN:
             self.peer_slot_addrs = []
             self.peer_slot_rkeys = []
             return
-        dlen, ilen, elen = struct.unpack_from("!III", caps, 0)
-        off = 12 + dlen + ilen + elen
+        off = addrs_blob_len(caps)
         addrs: list[int] = []
         rkeys: list[int] = []
         for _ in range(n_slots):
@@ -1373,15 +1378,19 @@ class _Link:
         self._link.am_zcopy(tag, addr, size, blk_index, _done)
 
     def put_zcopy_send(self, tag: int, addr: int, size: int, blk_index: int,
-                       remote_addr: int, rkey: int, op: LwdUcxOp) -> None:
-        """Large frame: RDMA WRITE into the peer's slot. The op completes
-        on the zcopy completion, and the doorbell is sent then."""
+                       remote_addr: int, rkey: int, op: LwdUcxOp,
+                       path: int = 0) -> None:
+        """Large frame: RDMA WRITE into the peer's slot on ep[path] (the
+        multi-path spread). The op completes on the zcopy completion, and
+        the doorbell is sent then."""
         ch = self._ch
 
         def _done() -> None:
             ch._send_doorbell(tag, size)
             op._finish(size=size)
-        self._link.put_zcopy(addr, size, blk_index, remote_addr, rkey, _done)
+        self._link.put_zcopy(
+            addr, size, blk_index, remote_addr, rkey, _done, path
+        )
 
     def progress(self) -> int:
         return self._link.progress()

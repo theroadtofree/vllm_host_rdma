@@ -19,6 +19,7 @@ import ctypes
 import importlib.util
 import logging
 import os
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -243,6 +244,50 @@ def _guard_handshake_arity() -> list[str]:
 
 def main() -> int:
     uct = _load_uct()
+
+    # ---- addresses-blob round trip (multi-path wire format) ----------
+    # load uct_link standalone (it imports the vllm package only for the
+    # logger import chain -- use its module file directly)
+    # uct_link.py imports the vllm package (torch on this host), so the
+    # module cannot be loaded standalone; execute the SHIPPED helper
+    # sources (parsed from the file) in a struct-only sandbox instead
+    import ast
+    link_src = (UCT_PATH.parent / "uct_link.py").read_text(encoding="utf-8")
+    tree = ast.parse(link_src)
+    keep = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            getattr(t, "id", "") in ("_ADDR_FMT", "_ADDR_HDR")
+            for t in node.targets
+        ) or isinstance(node, ast.FunctionDef) and node.name in (
+            "_pack_addrs", "_unpack_addrs", "addrs_blob_len"
+        ):
+            keep.append(node)
+    assert len(keep) == 5, f"helpers not found: {[n.name for n in keep]}"
+    ns = {"struct": struct}
+    exec(compile(ast.Module(body=keep, type_ignores=[]), "uct_link.py", "exec"), ns)
+    from types import SimpleNamespace
+    uct_link = SimpleNamespace(**ns)
+
+    if uct_link is not None:
+        dev = bytes(range(17))
+        iface = b""
+        eps = [bytes([0xA0 + i]) * 4 for i in range(3)]
+        blob = uct_link._pack_addrs(dev, iface, eps)
+        assert uct_link.addrs_blob_len(blob) == len(blob), (
+            len(blob), uct_link.addrs_blob_len(blob)
+        )
+        dev2, iface2, eps2 = uct_link._unpack_addrs(blob)
+        assert dev2 == dev and iface2 == iface and eps2 == eps
+        # trailing caps bytes must not disturb the split
+        blob_caps = blob + b"\x00" * 40
+        assert uct_link.addrs_blob_len(blob_caps) == len(blob)
+        dev3, _, eps3 = uct_link._unpack_addrs(blob_caps)
+        assert dev3 == dev and eps3 == eps
+        print(f"ADDRS-ROUNDTRIP: OK (3 eps, {len(blob)} B blob)")
+    else:
+        print("ADDRS-ROUNDTRIP: SKIPPED (vllm package import unavailable)")
+
     os.environ["UCX_NET_DEVICES"] = "rocep131s0f1:1,enp131s0f1"
     lib = _FakeLib(uct)
     uct._require_uct = lambda: lib  # type: ignore[assignment]
