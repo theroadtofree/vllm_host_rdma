@@ -100,6 +100,16 @@ class LwdControlDiag:
         sends no DOWN; the edge delivers via passthrough."""
         return os.getenv(_LWD_ENV_PREFIX + "DISABLE_DOWN") == "1"
 
+    @staticmethod
+    def expose_wire_enabled() -> bool:
+        """EXPOSE_WIRE diagnostic switch: the cloud step head waits for
+        every in-flight UP receive's host block (UCX callback entry,
+        before H2D) before scheduling, putting the wire segment on the
+        critical path.  Upper-bound A/B; pair with
+        VLLM_ASCEND_LWD_WIRE_TRACE for the actual/upper-bound split.
+        Host transport only (a device plane yields a one-time warning)."""
+        return os.getenv(_LWD_ENV_PREFIX + "EXPOSE_WIRE") == "1"
+
     # ------------------------------------------------------------------ #
     # Debug instrumentation forwarding (sole lwd_debug import point)     #
     # ------------------------------------------------------------------ #
