@@ -102,15 +102,18 @@ class LwdControlDiag:
 
     @staticmethod
     def expose_wire_enabled() -> bool:
-        """EXPOSE_WIRE switch, default ON: the cloud step head waits for
-        every in-flight UP receive's host block (UCX callback entry,
-        before H2D) before scheduling, putting the wire segment on the
-        critical path.  VLLM_ASCEND_LWD_EXPOSE_WIRE=0 opts out; any value
-        other than "0"/"1" raises -- a typo must fail loudly, or an
-        operator would believe the default-on exposure is disabled while
-        production keeps waiting.  Upper-bound A/B against the wire-trace
-        lines (VLLM_LWD_LOG_LEVEL=info); host transport only (a device
-        plane logs once and no-ops)."""
+        """EXPOSE_WIRE switch, default ON: the cloud endpoint worker's
+        execute_model waits for every in-flight UP receive's host block
+        (UCX callback entry, before H2D) before running the batch,
+        putting the wire segment on the critical path.  The wait lives
+        in the worker (the sole owner of the comm thread and queues);
+        the multiproc EngineCore process holds neither and must not
+        wait.  VLLM_ASCEND_LWD_EXPOSE_WIRE=0 opts out; any value other
+        than "0"/"1" raises -- a typo must fail loudly, or an operator
+        would believe the default-on exposure is disabled while
+        production keeps waiting.  Upper-bound A/B against the
+        wire-trace lines (VLLM_LWD_LOG_LEVEL=info); host transport only
+        (the device plane no-ops with a one-time notice)."""
         value = os.getenv(_LWD_ENV_PREFIX + "EXPOSE_WIRE", "1")
         if value not in ("0", "1"):
             raise ValueError(

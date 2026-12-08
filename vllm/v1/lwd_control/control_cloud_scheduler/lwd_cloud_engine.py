@@ -931,27 +931,17 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 raise ValueError(
                     f"[LWD] unsupported early-recv completion item: {item!r}"
                 )
-        if watermark_items:
-            advanced = record_irecv_completions(watermark_items)
-            for connection, _, seqno in advanced:
-                self._lwd_ledger.complete_seqno(connection, seqno)
-            lwd_logger.info(
-                "[LWD][pre-recv] DRAIN n=%d advanced=%s ts=%.3f",
-                len(watermark_items),
-                advanced,
-                time.monotonic(),
-            )
-        if LwdControlDiag.expose_wire_enabled():
-            # Errors drained first, then the step serializes behind host
-            # blocks still on the wire: the wire segment's forced exposure
-            # (default on; VLLM_ASCEND_LWD_EXPOSE_WIRE=0 opts out; host
-            # transport only). Receive posts keep their early timing, so
-            # the network behaviour itself is unchanged.
-            from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import (
-                wait_inflight_up_wire,
-            )
-
-            wait_inflight_up_wire()
+        if not watermark_items:
+            return
+        advanced = record_irecv_completions(watermark_items)
+        for connection, _, seqno in advanced:
+            self._lwd_ledger.complete_seqno(connection, seqno)
+        lwd_logger.info(
+            "[LWD][pre-recv] DRAIN n=%d advanced=%s ts=%.3f",
+            len(watermark_items),
+            advanced,
+            time.monotonic(),
+        )
 
     def _lwd_fail_connection(
         self, connection: LwdConnectionId, seqno: int, error: Any
