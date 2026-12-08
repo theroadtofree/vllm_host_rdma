@@ -102,13 +102,22 @@ class LwdControlDiag:
 
     @staticmethod
     def expose_wire_enabled() -> bool:
-        """EXPOSE_WIRE diagnostic switch: the cloud step head waits for
+        """EXPOSE_WIRE switch, default ON: the cloud step head waits for
         every in-flight UP receive's host block (UCX callback entry,
         before H2D) before scheduling, putting the wire segment on the
-        critical path.  Upper-bound A/B; pair with
-        VLLM_ASCEND_LWD_WIRE_TRACE for the actual/upper-bound split.
-        Host transport only (a device plane yields a one-time warning)."""
-        return os.getenv(_LWD_ENV_PREFIX + "EXPOSE_WIRE") == "1"
+        critical path.  VLLM_ASCEND_LWD_EXPOSE_WIRE=0 opts out; any value
+        other than "0"/"1" raises -- a typo must fail loudly, or an
+        operator would believe the default-on exposure is disabled while
+        production keeps waiting.  Upper-bound A/B against the wire-trace
+        lines (VLLM_LWD_LOG_LEVEL=info); host transport only (a device
+        plane logs once and no-ops)."""
+        value = os.getenv(_LWD_ENV_PREFIX + "EXPOSE_WIRE", "1")
+        if value not in ("0", "1"):
+            raise ValueError(
+                f"{_LWD_ENV_PREFIX}EXPOSE_WIRE must be either '0' or '1', "
+                f"got {value!r}"
+            )
+        return value == "1"
 
     # ------------------------------------------------------------------ #
     # Debug instrumentation forwarding (sole lwd_debug import point)     #

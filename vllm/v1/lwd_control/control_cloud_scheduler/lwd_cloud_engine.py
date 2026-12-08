@@ -943,9 +943,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             )
         if LwdControlDiag.expose_wire_enabled():
             # Errors drained first, then the step serializes behind host
-            # blocks still on the wire: the wire segment's upper-bound
-            # exposure (host transport only). Receive posts keep their
-            # early timing, so the network behaviour itself is unchanged.
+            # blocks still on the wire: the wire segment's forced exposure
+            # (default on; VLLM_ASCEND_LWD_EXPOSE_WIRE=0 opts out; host
+            # transport only). Receive posts keep their early timing, so
+            # the network behaviour itself is unchanged.
             from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import (
                 wait_inflight_up_wire,
             )
