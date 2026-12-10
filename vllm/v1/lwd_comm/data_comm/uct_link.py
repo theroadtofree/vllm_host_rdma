@@ -191,6 +191,10 @@ class UctLink:
         # unpacked peer rkey bundles (rkey value + the handle that keeps
         # it valid); released in close()
         self._peer_bundles: list[Any] = []
+        # pre-published receive targets: (addr, length) -> (memh, rkey blob)
+        # -- the UCP-rcache model, MR held for the buffer's life so
+        # repeat publishes of the same consumer buffer cost nothing
+        self._target_regs: dict[tuple[int, int], tuple[Any, bytes]] = {}
         # in-flight zcopy completion holders (freed by their callbacks)
         self._pending_comps: list[_CompHolder] = []
         self._closable = False
@@ -588,6 +592,57 @@ class UctLink:
         self._peer_bundles.append(bundle)
         return int(bundle.rkey)
 
+    def register_target(self, addr: int, length: int) -> bytes | None:
+        """Register a CONSUMER buffer for direct peer puts (the UCP-rndv
+        zero-copy scheme): the receiver publishes (addr, rkey) for the
+        sender, which put_zcopy's straight into the final destination --
+        no intermediate slot, no copy-out. Cached by (addr, length): the
+        MR is held for the buffer's life (UCP's rcache model), so repeat
+        publishes of the same long-lived buffer are free. Returns the
+        packed rkey blob, or None when registration fails (the caller
+        falls back to the slot path)."""
+        key = (addr, length)
+        cached = self._target_regs.get(key)
+        if cached is not None:
+            return cached[1]
+        u = self._u
+        memh = ctypes.c_void_p()
+        rc = u.uct_md_mem_reg(
+            self._md,
+            ctypes.c_void_p(addr),
+            length,
+            _u.UCT_MD_MEM_ACCESS_RMA,
+            ctypes.byref(memh),
+        )
+        if rc != _u._UCS_OK:
+            logger.error(
+                "[uct][tgt-reg] dev=%r buffer %#x+%d FAILED: %s "
+                "(receiver falls back to slot delivery)",
+                self.dev_name, addr, length, _u.status_name(rc),
+            )
+            return None
+        rkey_buf = ctypes.create_string_buffer(self._rkey_packed_size)
+        rc = u.uct_md_mkey_pack(
+            self._md, memh, ctypes.addressof(rkey_buf)
+        )
+        if rc != _u._UCS_OK:
+            with contextlib.suppress(Exception):
+                u.uct_md_mem_dereg(self._md, memh)
+            logger.error(
+                "[uct][tgt-reg] dev=%r buffer %#x mkey_pack FAILED: %s",
+                self.dev_name, addr, _u.status_name(rc),
+            )
+            return None
+        blob = bytes(rkey_buf.raw)
+        self._target_regs[key] = (memh, blob)
+        logger.error(
+            "[uct][tgt-reg] dev=%r consumer buffer %#x+%d registered "
+            "(rkey %d B, cache %d)",
+            self.dev_name, addr, length, self._rkey_packed_size,
+            len(self._target_regs),
+        )
+        return blob
+
     # ------------------------------------------------------------------ #
     # data path (IO thread only)                                         #
     # ------------------------------------------------------------------ #
@@ -779,6 +834,10 @@ class UctLink:
             with contextlib.suppress(Exception):
                 u.uct_md_mem_dereg(self._md, memh)
         self.block_memh.clear()
+        for memh, _blob in self._target_regs.values():
+            with contextlib.suppress(Exception):
+                u.uct_md_mem_dereg(self._md, memh)
+        self._target_regs.clear()
         self.block_rkey.clear()
         self.block_addr.clear()
         for ep in getattr(self, "_eps", None) or []:

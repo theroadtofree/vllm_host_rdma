@@ -183,8 +183,35 @@ _TAG_ACK = 1 << 61
 _TAG_DOORBELL = 1 << 62
 _TAG_USER_MAX = (1 << 61) - 1
 
-_DB = struct.Struct("!QQ")
+# doorbell: tag, size, flags (bit0 = targeted -- the data was put straight
+# into the receiver's pre-published consumer buffer, no slot involved)
+_DB = struct.Struct("!QQB")
+_DB_TARGETED = 1
 _AKP = struct.Struct("!Q")
+
+# --------------------------------------------------------------------- #
+# Pre-published receive targets (UCP-rndv zero-copy scheme) over the     #
+# persistent data_port TCP: the receiver registers its recv_into buffer  #
+# and frames (tag, addr, rkey); the sender put_zcopy's directly into it. #
+# Slot delivery remains the fallback (publish not yet arrived / failed). #
+# --------------------------------------------------------------------- #
+_TGT_MAGIC = b"TGT\0"
+_TGT_FMT = "!4sQQI"  # magic, tag, addr, rkey_len
+_TGT_HDR = struct.calcsize(_TGT_FMT)
+
+
+def _tgt_pack(tag: int, addr: int, rkey: bytes) -> bytes:
+    return struct.pack(_TGT_FMT, _TGT_MAGIC, tag, addr, len(rkey)) + rkey
+
+
+def _tgt_hdr_parse(buf: bytes) -> tuple[int, int, int]:
+    """Validate a target-publish header; return (tag, addr, rkey_len)."""
+    magic, tag, addr, rkey_len = struct.unpack_from(_TGT_FMT, buf, 0)
+    if magic != _TGT_MAGIC:
+        raise ConnectionError(f"bad target-frame magic {magic!r}")
+    if rkey_len > 256:
+        raise ConnectionError(f"bad target rkey_len {rkey_len}")
+    return tag, addr, rkey_len
 
 # --------------------------------------------------------------------- #
 # Handshake (UHC3): UCT addresses + caps, over the persistent TCP         #
@@ -910,6 +937,38 @@ class LwdUcxChannel:
             "send" if self._pool_staging else "recv",
         )
 
+    def _target_reader(self, link: _Link) -> None:
+        """Read peer-published receive targets off the persistent
+        data_port TCP (frames of _tgt_pack), one thread per adopted
+        link. The handshake receive timeout is cleared first (a timeout
+        mid-frame would corrupt the stream): recv blocks until the peer
+        sends a frame or the fd closes on link teardown; liveness is the
+        TCP keepalive's job, not this loop's. Exits on any error --
+        sends then simply fall back to slot delivery."""
+        fd = link.tcp_fd
+        with contextlib.suppress(Exception):
+            _sock.c_set_sock_timeouts(fd, 0)  # timeval{0,0} = blocking
+        while not self._stopped and self._link is link:
+            try:
+                hdr = _hs_recv_exact(fd, _TGT_HDR)
+                tag, addr, rkey_len = _tgt_hdr_parse(hdr)
+                rkey = _hs_recv_exact(fd, rkey_len) if rkey_len else b""
+                link.add_peer_target(tag, addr, rkey)
+                logger.error(
+                    "[ucx-chan][tgt] %s peer target tag=%d addr=%#x "
+                    "(direct put enabled)",
+                    self._name, tag, addr,
+                )
+            except Exception as exc:  # noqa: BLE001
+                # fd closed by link.close() is the normal exit; anything
+                # else just degrades the sender to slot delivery
+                if not isinstance(exc, (ConnectionError, OSError)):
+                    logger.exception(
+                        "[ucx-chan][tgt] %s target reader failed",
+                        self._name,
+                    )
+                return
+
     def _progress_link(self) -> None:
         """Drive the UCT iface: AM receive callbacks and zcopy completion
         callbacks all fire inside uct_iface_progress()."""
@@ -968,6 +1027,15 @@ class LwdUcxChannel:
                 self._peer_session != 0 and self._peer_session != link.peer_session
             )
             self._peer_session = link.peer_session
+            # target reader: consumes peer-published recv_into buffers
+            # off the persistent TCP for direct (zero-copy) puts
+            if link.tcp_fd is not None:
+                threading.Thread(
+                    target=self._target_reader,
+                    args=(link,),
+                    name=f"ucx-chan-tgt:{self._name}",
+                    daemon=True,
+                ).start()
             self._ready.set()
             self._broken_event.clear()
             self._gen += 1
@@ -1064,6 +1132,24 @@ class LwdUcxChannel:
                   op: LwdUcxOp) -> None:
         """Large frame: one-sided RDMA WRITE into the peer's slot, then a
         doorbell AM. Slot reuse is gated by the receiver's ACK."""
+        blk = self._find_staging_block(addr, size)
+        if blk is None:
+            raise RuntimeError(
+                f"put from unregistered addr {addr:#x}: large frames must "
+                f"originate from an acquire_staging block"
+            )
+        # zero-copy fast path: the receiver pre-published this tag's
+        # consumer buffer (register_target + TGT frame over the TCP
+        # channel) -- put straight into the final destination; no slot is
+        # consumed, so there is nothing to wait for or ACK
+        target = link.peer_targets.get(tag)
+        if target is not None:
+            t_addr, t_rkey = target
+            link.put_zcopy_send(
+                tag, addr, size, blk.index, t_addr, t_rkey, op,
+                spread=tag, targeted=True,
+            )
+            return
         slot = tag % link.peer_n_slots
         while (
             slot in self._slot_last
@@ -1074,12 +1160,6 @@ class LwdUcxChannel:
             if not link.progress():
                 time.sleep(0.0002)
         self._slot_last[slot] = tag
-        blk = self._find_staging_block(addr, size)
-        if blk is None:
-            raise RuntimeError(
-                f"put from unregistered addr {addr:#x}: large frames must "
-                f"originate from an acquire_staging block"
-            )
         # stripe the frame across the (lanes x paths) ep grid; the slot
         # rotates the starting ep so concurrent slots start on different
         # QPs; the receiving side is stripe-agnostic (doorbell reports the
@@ -1087,6 +1167,7 @@ class LwdUcxChannel:
         link.put_zcopy_send(
             tag, addr, size, blk.index, link.peer_slot_addrs[slot],
             link.peer_slot_rkeys[slot], op, spread=slot,
+            targeted=False,
         )
 
     # ------------------------------------------------------------------ #
@@ -1097,8 +1178,8 @@ class LwdUcxChannel:
         data (0). ACKs (61) arrive on the same handler; UHC3 routes them
         by the tag bits too. Fires on the IO thread inside progress."""
         if tag & _TAG_DOORBELL:
-            db_tag, size = _DB.unpack(data[: _DB.size])
-            self._on_doorbell(db_tag, size)
+            db_tag, size, flags = _DB.unpack(data[: _DB.size])
+            self._on_doorbell(db_tag, size, bool(flags & _DB_TARGETED))
             return
         if tag & _TAG_ACK:
             ack_tag, = _AKP.unpack(data[: _AKP.size])
@@ -1108,9 +1189,40 @@ class LwdUcxChannel:
             return
         self._deliver(tag & _TAG_USER_MAX, data)
 
-    def _on_doorbell(self, tag: int, size: int) -> None:
-        """Doorbell: the data is already in this side's slot. Copying it
-        out completes consumption, then ACK."""
+    def _settle_targeted(self, tag: int, size: int) -> None:
+        """Complete a pending recv_into whose consumer buffer the peer
+        filled directly -- the data is already in place, so only the
+        bookkeeping remains (no copy, no ACK, no slot)."""
+        q = self._expects.get(tag)
+        if not q:
+            logger.error(
+                "[ucx-chan] %s targeted doorbell tag=%d size=%d with no "
+                "pending recv (dropped: link restart or protocol error)",
+                self._name, tag, size,
+            )
+            return
+        op = q.popleft()
+        if not q:
+            del self._expects[tag]
+            if not self._expects:
+                self._expects_t0 = 0.0
+        if not op._into_addr:
+            op._finish(
+                error=RuntimeError(
+                    f"targeted delivery to a non-recv_into op tag={tag}"
+                )
+            )
+            return
+        op._finish(size=size)
+
+    def _on_doorbell(self, tag: int, size: int, targeted: bool = False) -> None:
+        """Doorbell: the data has landed. ``targeted`` means the peer
+        wrote straight into OUR pre-published consumer buffer (zero
+        copy -- the pending recv_into op is already satisfied); the slot
+        path copies out of the pool block and ACKs."""
+        if targeted:
+            self._settle_targeted(tag, size)
+            return
         try:
             if size > self._block_bytes:
                 raise ConnectionError(
@@ -1135,12 +1247,16 @@ class LwdUcxChannel:
         _AKP.pack_into(buf, 0, tag)
         link.am_bcopy_send(tag | _TAG_ACK, bytes(buf), None)
 
-    def _send_doorbell(self, tag: int, size: int) -> None:
+    def _send_doorbell(
+        self, tag: int, size: int, targeted: bool = False
+    ) -> None:
         link = self._link
         if link is None:
             return
         buf = bytearray(_DB.size)
-        _DB.pack_into(buf, 0, tag, size)
+        _DB.pack_into(
+            buf, 0, tag, size, _DB_TARGETED if targeted else 0
+        )
         link.am_bcopy_send(tag | _TAG_DOORBELL, bytes(buf), None)
 
     def _do_recv(self, tag: int, op: LwdUcxOp) -> None:
@@ -1155,6 +1271,15 @@ class LwdUcxChannel:
         if not self._expects:
             self._expects_t0 = time.monotonic()
         self._expects.setdefault(tag, deque()).append(op)
+        # zero-copy delivery: publish the consumer buffer to the peer so
+        # its next put for this tag lands directly in the final
+        # destination (publish is best-effort -- until the frame arrives
+        # the sender keeps using slot delivery)
+        if op._into_addr:
+            link = self._link
+            if link is not None and link.tcp_fd is not None:
+                with contextlib.suppress(Exception):
+                    link.publish_target(tag, op._into_addr, op._into_cap)
 
     def _deliver(self, tag: int, data: bytes) -> None:
         q = self._expects.get(tag)
@@ -1250,6 +1375,9 @@ class _Link:
         self.peer_session = 0
         self.peer_max_msg = 0
         self.peer_am_max: int | None = None  # set by the handshake
+        # pre-published receive targets: tag -> (remote addr, rkey u64),
+        # filled by THIS side's target reader from the peer's TGT frames
+        self.peer_targets: dict[int, tuple[int, int]] = {}
         self.peer_n_slots = 0
         self.peer_slot_addrs: list[int] = []
         self.peer_slot_rkeys: list[int] = []
@@ -1318,6 +1446,34 @@ class _Link:
     def n_paths(self) -> int:
         """Network path diversity baked into the ep grid."""
         return self._link.n_paths
+
+    def publish_target(self, tag: int, addr: int, cap: int) -> bool:
+        """Register the consumer buffer and frame (tag, addr, rkey) to
+        the peer over the persistent data_port TCP. The peer then
+        put_zcopy's directly into this buffer -- zero-copy delivery, no
+        slot consumed. Returns False when registration or the TCP send
+        fails (the sender falls back to slot delivery for this tag)."""
+        if self.tcp_fd is None:
+            return False
+        try:
+            rkey = self._link.register_target(addr, cap)
+            if rkey is None:
+                return False
+            _sock.c_send_bytes(self.tcp_fd, _tgt_pack(tag, addr, rkey))
+            return True
+        except OSError:
+            logger.error(
+                "[ucx-chan][tgt] %s publish tag=%d addr=%#x over TCP "
+                "failed (sender falls back to slot)",
+                self._name, tag, addr,
+            )
+            return False
+
+    def add_peer_target(self, tag: int, addr: int, rkey_blob: bytes) -> None:
+        """Store one peer-published target (target reader thread). The
+        rkey blob is unpacked with our component; the bundle stays alive
+        on the UctLink for the link's lifetime."""
+        self.peer_targets[tag] = (addr, self._link.unpack_rkey(rkey_blob))
 
     # AM receive: parse the 8-byte tag header, route by tag bits
     def _am_cb(self, arg, data, length, flags):  # noqa: ANN001
@@ -1395,14 +1551,15 @@ class _Link:
 
     def put_zcopy_send(self, tag: int, addr: int, size: int, blk_index: int,
                        remote_addr: int, rkey: int, op: LwdUcxOp,
-                       spread: int = 0) -> None:
-        """Large frame: RDMA WRITE into the peer's slot, striped across
+                       spread: int = 0, targeted: bool = False) -> None:
+        """Large frame: RDMA WRITE into the peer's slot (or its
+        pre-published consumer buffer when ``targeted``), striped across
         the link's (lanes x paths) ep grid. The op completes when every
         stripe slice has landed, and the doorbell is sent then."""
         ch = self._ch
 
         def _done() -> None:
-            ch._send_doorbell(tag, size)
+            ch._send_doorbell(tag, size, targeted)
             op._finish(size=size)
         self._link.put_zcopy_striped(
             addr, size, blk_index, remote_addr, rkey, _done, spread
