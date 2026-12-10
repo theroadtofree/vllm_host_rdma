@@ -8,7 +8,7 @@ import threading
 
 import pytest
 
-from vllm.v1.lwd_comm.data_comm.ucx_channel import (
+from vllm.v1.lwd_comm.data_comm.ucx_channel_uct import (
     LwdUcxChannel,
     LwdUcxConfig,
     LwdUcxListener,

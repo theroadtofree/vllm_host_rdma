@@ -198,7 +198,7 @@ def _guard_handshake_arity() -> list[str]:
     import ast
 
     bad: list[str] = []
-    src = (UCT_PATH.parent / "ucx_channel.py").read_text(encoding="utf-8")
+    src = (UCT_PATH.parent / "ucx_channel_uct.py").read_text(encoding="utf-8")
     tree = ast.parse(src, filename="ucx_channel.py")
 
     ret_arity: int | None = None

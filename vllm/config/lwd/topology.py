@@ -126,6 +126,13 @@ class LwdHostDataPlane:
     listeners and engines attach through the ctl socket + shm. Both peers
     of a link must match."""
 
+    backend: Literal["uct", "ucp"] = "uct"
+    """Host data-plane transport kernel: "uct" = direct-UCT (UHC3 wire,
+    default; works under the edge-cloud firewall policy) or "ucp" =
+    classic UCP worker/ep (UHC1 wire; where the network allows UCP
+    wireup, e.g. same-rack test beds). Both peers of a link must
+    match."""
+
 
 LWD_API_BIND_BASE_PORT_DEFAULT = 61000
 """Default ``deployment.api_bind_base_port``: the reserved edge_share

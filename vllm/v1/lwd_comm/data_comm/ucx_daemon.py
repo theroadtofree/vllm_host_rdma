@@ -43,14 +43,11 @@ import threading
 import time
 import traceback
 from collections import deque
+from typing import Any
 
 from vllm.logger import init_logger
+from vllm.v1.lwd_comm.data_comm import ucx_channel as _backend
 from vllm.v1.lwd_comm.data_comm import ucx_shm as shm
-from vllm.v1.lwd_comm.data_comm.ucx_channel import (
-    LwdUcxChannel,
-    LwdUcxConfig,
-    LwdUcxListener,
-)
 
 logger = init_logger("lwd_host_comm")
 
@@ -86,9 +83,11 @@ class _Session:
         with _Session._key_lock:
             self.key = _Session._next_key
             _Session._next_key += 1
-        cfg = LwdUcxConfig(
+        cfg = _backend.make_cfg(
+            req.get("backend", _backend.DEFAULT_BACKEND),
             block_mb=int(req["block_mb"]),
             n_blocks=int(req["n_blocks"]),
+            put_thresh=int(req.get("put_thresh", 0)),
             hs_timeout_s=float(req.get("hs_timeout_s", 5.0)),
             token=int(req["token"]),
             early_max=int(req.get("early_max", 0)),
@@ -338,13 +337,15 @@ class LwdUcxDaemon:
         self._path = sock_path
         self._sessions: dict[int, _Session] = {}
         self._lock = threading.Lock()
-        self._listeners: dict[tuple[str, int], LwdUcxListener] = {}
+        # (backend, host, port) -> shared listener; backend-keyed so
+        # uct/ucp listeners never mix on one port
+        self._listeners: dict[tuple[str, str, int], Any] = {}
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._idle_since: float | None = time.monotonic()
 
     def open_channel(
-        self, cfg: LwdUcxConfig, req: dict, sess: _Session
-    ) -> LwdUcxChannel:
+        self, cfg: Any, req: dict, sess: _Session
+    ) -> Any:
         role = req.get("role", "connect")
         host, port = req.get("host", ""), int(req.get("port", 0))
         if role == "serve":
@@ -352,19 +353,20 @@ class LwdUcxDaemon:
             # channel. Register first (done inside serve_via) and start
             # afterwards, so an accept cannot hit an unknown token before
             # routing is ready.
-            lk = (host or "0.0.0.0", port)
+            backend = _backend.normalize_backend(cfg)
+            lk = (backend, host or "0.0.0.0", port)
             listener = self._listeners.get(lk)
             fresh = listener is None
             if listener is None:
-                listener = LwdUcxListener(lk[0], lk[1])
+                listener = _backend.listener_class(backend)(lk[1], lk[2])
                 self._listeners[lk] = listener
-            ch = LwdUcxChannel.serve_via(listener, cfg=cfg)
+            ch = _backend.channel_class(cfg).serve_via(listener, cfg=cfg)
             if fresh:
                 listener.start()
             return ch
         if not (host and port):
             raise RuntimeError("connect role requires host and port")
-        return LwdUcxChannel.connect(host, port, cfg=cfg)
+        return _backend.channel_class(cfg).connect(host, port, cfg=cfg)
 
     # ------------------------------------------------------------------ #
     # ctl service                                                        #

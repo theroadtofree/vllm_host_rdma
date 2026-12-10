@@ -16,8 +16,8 @@ from typing import Any
 
 import pytest
 
-from vllm.v1.lwd_comm.data_comm import ucx_channel
-from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxChannel
+from vllm.v1.lwd_comm.data_comm import ucx_channel_uct as ucx_channel
+from vllm.v1.lwd_comm.data_comm.ucx_channel_uct import LwdUcxChannel
 
 _NOW = 100.0
 

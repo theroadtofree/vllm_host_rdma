@@ -39,8 +39,11 @@ import time
 from typing import Any, Protocol
 
 from vllm.logger import init_logger
+from vllm.v1.lwd_comm.data_comm import ucx_channel as _backend
 from vllm.v1.lwd_comm.data_comm import ucx_shm as _shm
-from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxChannel, LwdUcxConfig
+from vllm.v1.lwd_comm.data_comm.ucx_channel import (
+    LwdUcxConfig,
+)
 
 logger = init_logger(__name__)
 
@@ -111,15 +114,16 @@ def open_transport(
     and the daemon is spawned on demand by this process).
     """
     if mode == "embedded":
+        ch_cls = _backend.channel_class(cfg)
         if serve:
             if listener is not None:
-                return LwdUcxChannel.serve_via(listener, cfg=cfg)
-            return LwdUcxChannel.serve(host, port, cfg=cfg)
+                return ch_cls.serve_via(listener, cfg=cfg)
+            return ch_cls.serve(host, port, cfg=cfg)
         if not (host and port):
             raise RuntimeError(
                 "connect mode requires host and port (serve mode requires serve=True)"
             )
-        return LwdUcxChannel.connect(host, port, cfg=cfg)
+        return ch_cls.connect(host, port, cfg=cfg)
     if mode == "daemon":
         if listener is not None:
             raise RuntimeError(
@@ -397,11 +401,15 @@ class LwdUcxDaemonPort:
         req = {
             "cmd": "ATTACH",
             "role": "serve" if serve else "connect",
+            "backend": _backend.normalize_backend(cfg),
             "host": host,
             "port": port,
             "token": cfg.token,
             "block_mb": cfg.block_mb,
             "n_blocks": cfg.n_blocks,
+            # ucp-only knob (gates UCP_FEATURE_RMA + slot mapping); the
+            # uct config dropped the field, so read it defensively
+            "put_thresh": getattr(cfg, "put_thresh", 0),
             "hs_timeout_s": cfg.hs_timeout_s,
             "early_max": cfg.early_max,
             "pool_staging": cfg.pool_staging,
