@@ -55,8 +55,8 @@ from vllm.logger import logger
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm.ucx_channel import (
     LwdHostDoneEvent,
-    LwdUcxConfig,
     LwdUcxListener,
+    make_cfg,
 )
 from vllm.v1.lwd_comm.data_comm.ucx_port import LwdUcxTransportPort, open_transport
 from vllm.v1.lwd_observability import lwd_observability
@@ -95,6 +95,9 @@ class LwdBaseUcxChannelIoConfig:
     token: int = 0
     listener: LwdUcxListener | None = None
     transport_mode: Literal["embedded", "daemon"] = "embedded"
+    transport_backend: Literal["uct", "ucp"] = "uct"
+    """Data-plane kernel: 'uct' = direct-UCT (UHC3, default) or 'ucp' =
+    classic UCP (UHC1). Both peers of a link must match."""
     traffic_class: int | None = None
     sl: int | None = None
     submit_wait_ready_s: float = 5.0
@@ -146,7 +149,8 @@ class LwdBaseUcxChannelIo:
             )
         self._block_bytes = _block_mb << 20
         self._block_env = _block_env
-        cfg = LwdUcxConfig(
+        cfg = make_cfg(
+            config.transport_backend,
             block_mb=self._block_bytes >> 20,
             n_blocks=BLOCKS_PER_CHANNEL,
             early_max=_EARLY_MAX,
