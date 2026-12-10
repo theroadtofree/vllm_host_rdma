@@ -65,6 +65,7 @@ import socket as _pysock
 import struct
 import threading
 import time
+import weakref
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -398,6 +399,9 @@ class LwdUcxChannel:
         self._expects_t0 = 0.0
         self._early: dict[int, deque[bytes]] = {}
         self._early_count = 0
+        # slot leases released by the consumer: (gen, tag) pairs
+        # ACKed from the IO loop (UCT posts must stay single-threaded)
+        self._ack_todo: deque[int] = deque()
 
         # link lifecycle
         self._q: queue.Queue[Any | None] = queue.Queue()
@@ -869,6 +873,15 @@ class LwdUcxChannel:
     def _run(self) -> None:
         last_log = 0.0
         while True:
+            # slot leases released by the consumer: ACK from THIS thread
+            # (UCT serialized mode forbids posting AMs elsewhere)
+            while True:
+                try:
+                    gen, tag = self._ack_todo.popleft()
+                except IndexError:
+                    break
+                if gen == self._gen and not self._broken:
+                    self._send_ack(tag)
             with contextlib.suppress(queue.Empty):
                 link = self._linkq.get_nowait()
                 if link is not None:
@@ -1229,8 +1242,32 @@ class LwdUcxChannel:
                     f"doorbell size {size} > block {self._block_bytes} on {self._name}"
                 )
             slot = self._pool.blocks[tag % self._n_blocks]
-            data = bytes(memoryview(slot.buf)[:size])
-            self._deliver(tag, data)
+            view = memoryview(slot.buf)[:size]
+            q = self._expects.get(tag)
+            if q:
+                # steady state: a recv is waiting -- hand the slot VIEW
+                # straight to the consumer (zero host copies; the H2D
+                # reads directly from the pool block). The ACK is
+                # deferred until the last reference to the view dies
+                # (the future's keepalive), i.e. the device is done
+                op = q.popleft()
+                if not q:
+                    del self._expects[tag]
+                if not self._expects:
+                    self._expects_t0 = 0.0
+                # the view rides to the consumer (op.data -> the future's
+                # keepalive); its release (weakref finalizer, fired on
+                # the last reference dying) queues the slot's ACK for
+                # the IO loop -- UCP's pre-posted-buffer lifecycle
+                fin = weakref.finalize(
+                    view, self._ack_todo.append, (self._gen, tag)
+                )
+                fin.atexit = False
+                self._settle(op, view)
+                return  # ACK rides the view release
+            # rare path: no consumer yet -- materialize bytes (the early
+            # queue must not pin slots) and ACK immediately
+            self._deliver(tag, bytes(view))
         except Exception as exc:  # noqa: BLE001
             self._broken = True
             self._fail_all_pending(exc)
@@ -1305,14 +1342,17 @@ class LwdUcxChannel:
         self._early.setdefault(tag, deque()).append(data)
         self._early_count += 1
 
-    def _settle(self, op: LwdUcxOp, data: bytes) -> None:
+    def _settle(self, op: LwdUcxOp, data: bytes | memoryview) -> None:
         if op._into_addr:
             if len(data) > op._into_cap:
                 op._finish(
                     error=RuntimeError(f"recv_into cap {op._into_cap} < {len(data)}B")
                 )
                 return
-            ctypes.memmove(op._into_addr, data, len(data))
+            # ctypes.memmove takes no memoryview source; from_buffer gives
+            # it an addressable zero-copy view over the slot
+            buf = (ctypes.c_char * len(data)).from_buffer(data)
+            ctypes.memmove(op._into_addr, buf, len(data))
             op._finish(size=len(data))
             return
         op._finish(data=data)
