@@ -25,11 +25,19 @@ they dereference:
 from __future__ import annotations
 
 import ctypes
-import logging
 import os
 import threading
 
-logger = logging.getLogger(__name__)
+try:  # normal deployment: the vllm package loggers
+    from vllm.logger import init_logger
+    from vllm.lwd_logger import lwd_logger
+
+    logger = init_logger(__name__)
+except ImportError:  # standalone (walk-test loads this file by path)
+    import logging
+
+    logger = logging.getLogger("vllm.v1.lwd_comm.data_comm.uct")
+    lwd_logger = logger
 
 # --------------------------------------------------------------------- #
 # library loading (libuct + libucs, same names UCP loads)                #
@@ -65,8 +73,8 @@ def _log_rev_once() -> None:
         _rev_logged = True
         # error level on purpose: the deployment log must prove which
         # revision is running without any log-level tuning
-        logger.error("[uct] libuct bindings loaded: %s", _REV)
-        logger.error(
+        lwd_logger.info("[uct] libuct bindings loaded: %s", _REV)
+        lwd_logger.info(
             "[uct] UCX_NET_DEVICES=%r -> device hint %r",
             os.environ.get("UCX_NET_DEVICES", ""),
             _net_devices_hint(),
@@ -848,13 +856,13 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
     hint = _net_devices_hint()
     want = dev_name or hint
     if auto:
-        logger.error(
+        lwd_logger.info(
             "[uct][discover] dev_name not configured: auto-selecting "
             "from UCX_NET_DEVICES hint %r",
             hint or "(none)",
         )
     else:
-        logger.error(
+        lwd_logger.info(
             "[uct][discover] dev_name configured: %r", dev_name,
         )
     u = _require_uct()
@@ -866,7 +874,7 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
     )
     if rc != _UCS_OK or not components or n_components.value <= 0:
         raise RuntimeError("uct_query_components returned no components")
-    logger.error(
+    lwd_logger.info(
         "[uct][discover] uct_query_components: %d component(s)",
         n_components.value,
     )
@@ -888,7 +896,7 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
             if rc1 != _UCS_OK:
                 # name is only filled when query_md_resources succeeds,
                 # so decode whatever is there (may be empty)
-                logger.error(
+                lwd_logger.warning(
                     "[uct][discover] component[%d] phase1 (NAME|COUNT) "
                     "query failed: %s (partial name %r)",
                     ci, status_name(rc1),
@@ -897,13 +905,13 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                 continue
             count = attr.md_resource_count
             if count == 0:
-                logger.error(
+                lwd_logger.info(
                     "[uct][discover] component[%d] %s: 0 md resources",
                     ci, attr.name.decode(errors="replace"),
                 )
                 continue
             comp_name = attr.name.decode(errors="replace")
-            logger.error(
+            lwd_logger.info(
                 "[uct][discover] component[%d] %s: %d md resource(s)",
                 ci, comp_name, count,
             )
@@ -918,13 +926,13 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
             )
             rc = u.uct_component_query(comp, ctypes.byref(attr))
             if rc != _UCS_OK:
-                logger.error(
+                lwd_logger.warning(
                     "[uct][discover] component[%d] %s phase2 query failed: %s",
                     ci, comp_name, status_name(rc),
                 )
                 continue
             if attr.md_resource_count != count:
-                logger.warning(
+                lwd_logger.warning(
                     "[uct] component[%d] %s md count changed %d -> %d",
                     ci, comp_name, count, attr.md_resource_count,
                 )
@@ -933,7 +941,7 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                 md_name = md_array[mi].md_name
                 # uct_md_config_read takes env_prefix/filename -- NOT the
                 # md name (uct_hello_world.c:343-345)
-                logger.error(
+                lwd_logger.info(
                     "[uct][discover] component[%d] %s: opening md %r",
                     ci, comp_name, md_name.decode(errors="replace"),
                 )
@@ -944,7 +952,7 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                     )
                     != _UCS_OK
                 ):
-                    logger.error(
+                    lwd_logger.warning(
                         "[uct][discover] md %r: uct_md_config_read failed",
                         md_name.decode(errors="replace"),
                     )
@@ -957,7 +965,7 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                 # (uct_hello_world.c:353)
                 u.uct_config_release(md_config)
                 if rc != _UCS_OK or not md.value:
-                    logger.error(
+                    lwd_logger.warning(
                         "[uct][discover] md %r: uct_md_open failed: %s",
                         md_name.decode(errors="replace"), status_name(rc),
                     )
@@ -979,7 +987,7 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                             r = tls[ti]
                             r_tl = r.tl_name.decode()
                             r_dev = r.dev_name.decode()
-                            logger.error(
+                            lwd_logger.info(
                                 "[uct][discover] md %r: tl resource %r/%r",
                                 md_name.decode(errors="replace"), r_dev, r_tl,
                             )
@@ -1042,7 +1050,7 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                 "this is the 'failed to find port' risk device",
                 tl_name, want, winner["dev_name"],
             )
-    logger.error(
+    lwd_logger.info(
         "[uct][discover] selected %r/%r from %d candidate(s); this "
         "dev_name is what uct_iface_open receives",
         winner["dev_name"], winner["tl_name"], len(candidates),

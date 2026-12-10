@@ -41,7 +41,7 @@ from typing import Any, Protocol
 from vllm.logger import init_logger
 from vllm.v1.lwd_comm.data_comm import ucx_channel as _backend
 from vllm.v1.lwd_comm.data_comm import ucx_shm as _shm
-from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxChannel, LwdUcxConfig
+from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxConfig
 from vllm.v1.lwd_observability import lwd_observability
 
 logger = init_logger(__name__)
