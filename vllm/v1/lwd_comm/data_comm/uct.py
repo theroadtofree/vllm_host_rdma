@@ -54,7 +54,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-03 rev15 (multi-lane striped put across ep grid)"
+_REV = "2026-12-03 rev16 (am_max exchanged; dead env path removed)"
 
 _rev_logged = False
 

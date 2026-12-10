@@ -50,8 +50,9 @@ Interface contract (same as UHC1, unchanged):
 
 Deployment prerequisites: both peers point LD_LIBRARY_PATH at UCX 1.22;
 the (dev,tl) resource comes from the topology (e.g.
-rocep131s0f1/rc_verbs). QoS (traffic class / SL) rides the UCT env
-(IB_TRAFFIC_CLASS / IB_SL), set from the channel config via os.environ.
+rocep131s0f1/rc_verbs). QoS (traffic class / SL) is injected into the
+iface config via uct_config_modify(IB_TRAFFIC_CLASS / IB_SL) before
+uct_iface_open -- the same keys UCP's ucp_apply_uct_config_list writes.
 """
 
 from __future__ import annotations
@@ -189,7 +190,7 @@ _AKP = struct.Struct("!Q")
 # Handshake (UHC3): UCT addresses + caps, over the persistent TCP         #
 # --------------------------------------------------------------------- #
 _HS_MAGIC = b"UHC3\0\0\0\0"
-_HS_FMT = "!8sQQQII"  # magic, max_msg, session, token, n_slots, caps_len
+_HS_FMT = "!8sQQQIII"  # magic, max_msg, session, token, n_slots, caps_len, am_max
 _HS_HEADER = struct.Struct(_HS_FMT)
 _HS_SESSION = int.from_bytes(os.urandom(8), "little")
 
@@ -200,10 +201,11 @@ _EXPECTS_STUCK_S = 5.0
 _DEFAULT_TL = "rc_verbs"
 
 
-def _hs_pack(max_msg: int, token: int, n_slots: int, caps: bytes) -> bytes:
+def _hs_pack(max_msg: int, token: int, n_slots: int, am_max: int,
+             caps: bytes) -> bytes:
     return (
         _HS_HEADER.pack(
-            _HS_MAGIC, max_msg, _HS_SESSION, token, n_slots, len(caps)
+            _HS_MAGIC, max_msg, _HS_SESSION, token, n_slots, len(caps), am_max
         )
         + caps
     )
@@ -213,10 +215,15 @@ def _hs_parse_header(
     hdr: bytes,
     local_max: int | None = None,
     expect_token: int | None = None,
-) -> tuple[int, int, int, int, int]:
+) -> tuple[int, int, int, int, int, int]:
     """Validate the UHC3 header; return (max_msg, session, token, n_slots,
-    caps_len)."""
-    magic, max_msg, session, token, n_slots, caps_len = _HS_HEADER.unpack(hdr)
+    caps_len, am_max). am_max is the peer's AM payload bound: a sender
+    must keep every AM frame within min(local, peer) -- an AM larger than
+    the RECEIVER's pre-posted buffer completes with 'local length error'
+    and kills the receiver's QP and process."""
+    magic, max_msg, session, token, n_slots, caps_len, am_max = (
+        _HS_HEADER.unpack(hdr)
+    )
     if magic != _HS_MAGIC:
         raise ConnectionError(
             f"bad handshake magic {magic!r}: the peer is not UHC3 "
@@ -224,6 +231,8 @@ def _hs_parse_header(
         )
     if caps_len > (1 << 24) or n_slots > 64:
         raise ConnectionError(f"bad handshake caps {caps_len}/{n_slots}")
+    if am_max > (1 << 24):
+        raise ConnectionError(f"bad handshake am_max {am_max}")
     if expect_token is not None and token != expect_token:
         raise ConnectionError(
             f"handshake token mismatch {token:#x} != {expect_token:#x}"
@@ -232,7 +241,7 @@ def _hs_parse_header(
         raise ConnectionError(
             f"peer max_msg {max_msg} > local {local_max}: block_mb must match"
         )
-    return max_msg, session, token, n_slots, caps_len
+    return max_msg, session, token, n_slots, caps_len, am_max
 
 
 def _hs_recv_exact(fd: int, n: int) -> bytes:
@@ -245,16 +254,6 @@ def _hs_recv_exact(fd: int, n: int) -> bytes:
             raise ConnectionError("peer closed during UHC3 handshake")
         got += m
     return buf.raw
-
-
-def _set_uct_env(cfg: LwdUcxConfig) -> None:
-    """Apply QoS to the UCT env before the link opens its iface (UCT
-    reads IB_TRAFFIC_CLASS / IB_SL at iface_open via uct_iface_config_read).
-    """
-    if cfg.traffic_class is not None:
-        os.environ.setdefault("IB_TRAFFIC_CLASS", str(int(cfg.traffic_class)))
-    if cfg.sl is not None:
-        os.environ.setdefault("IB_SL", str(int(cfg.sl)))
 
 
 # --------------------------------------------------------------------- #
@@ -361,8 +360,6 @@ class LwdUcxChannel:
         self._pool_staging = bool(c.pool_staging)
         self._name = name or "ucx-chan"
         self._role = ""
-
-        _set_uct_env(c)  # QoS must land before the first iface_open
 
         self._pool = LwdUcxBlockPool(self._n_blocks, self._block_bytes)
         if self._pool_staging:
@@ -731,10 +728,10 @@ class LwdUcxChannel:
             )
             _sock.c_set_sock_timeouts(fd, self._hs_timeout_s)
             _set_keepalive(fd)
-            # send our UHC3 hello (UCT addresses + caps)
+            # send our UHC3 hello (UCT addresses + caps + our AM bound)
             mine = _hs_pack(
                 self._block_bytes, self._token, link.caps_n_slots,
-                link.caps_blob,
+                link.am_max, link.caps_blob,
             )
             _sock.c_send_bytes(fd, mine)
             logger.error(
@@ -743,17 +740,19 @@ class LwdUcxChannel:
             )
             # receive the peer's UHC3 reply
             hdr = _hs_recv_exact(fd, _HS_HEADER.size)
-            max_msg, session, token, n_slots, caps_len = _hs_parse_header(
-                hdr, self._block_bytes, self._token
+            max_msg, session, token, n_slots, caps_len, peer_am = (
+                _hs_parse_header(hdr, self._block_bytes, self._token)
             )
             caps = _hs_recv_exact(fd, caps_len) if caps_len else b""
             logger.error(
                 "[ucx-chan][hs] %s: peer hello parsed (max_msg=%d "
-                "session=%d n_slots=%d caps_len=%d)",
+                "session=%d n_slots=%d caps_len=%d am_max %d->%d)",
                 self._name, max_msg, session, n_slots, caps_len,
+                link.am_max, peer_am,
             )
             link.peer_session = session
             link.peer_max_msg = max_msg
+            link.peer_am_max = peer_am
             link.set_peer_caps(n_slots, caps)
             # the body starts after the fixed header: the peer's
             # pack_addresses() blob is the first part of the caps
@@ -790,23 +789,25 @@ class LwdUcxChannel:
             _set_keepalive(fd)
             if hdr is None:
                 hdr = _hs_recv_exact(fd, _HS_HEADER.size)
-            max_msg, session, token, n_slots, caps_len = _hs_parse_header(
-                hdr, self._block_bytes, self._token
+            max_msg, session, token, n_slots, caps_len, peer_am = (
+                _hs_parse_header(hdr, self._block_bytes, self._token)
             )
             caps = _hs_recv_exact(fd, caps_len) if caps_len else b""
             logger.error(
                 "[ucx-chan][hs] %s: peer hello parsed (serve: max_msg=%d "
-                "session=%d n_slots=%d caps_len=%d)",
+                "session=%d n_slots=%d caps_len=%d am_max %d->%d)",
                 self._name, max_msg, session, n_slots, caps_len,
+                link.am_max, peer_am,
             )
-            # reply with our UHC3 (addresses + caps)
+            # reply with our UHC3 (addresses + caps + our AM bound)
             mine = _hs_pack(
                 self._block_bytes, self._token, link.caps_n_slots,
-                link.caps_blob,
+                link.am_max, link.caps_blob,
             )
             _sock.c_send_bytes(fd, mine)
             link.peer_session = session
             link.peer_max_msg = max_msg
+            link.peer_am_max = peer_am
             link.set_peer_caps(n_slots, caps)
             link.connect_peer(caps)
             logger.error(
@@ -1248,6 +1249,7 @@ class _Link:
         self.adopted = threading.Event()
         self.peer_session = 0
         self.peer_max_msg = 0
+        self.peer_am_max: int | None = None  # set by the handshake
         self.peer_n_slots = 0
         self.peer_slot_addrs: list[int] = []
         self.peer_slot_rkeys: list[int] = []
@@ -1288,14 +1290,18 @@ class _Link:
 
     @property
     def am_max(self) -> int:
-        """Hard AM frame payload bound. rc_verbs declares am.max_zcopy ==
-        am.max_bcopy == seg_size - am header (rc_iface.c:241-243): an AM
-        SEND (8-byte tag header + payload) must fit the PEER's pre-posted
-        receive buffer. A larger AM completes on the wire with 'local
-        length error' on the peer and its RC QP -- and its process -- die
-        (the mlx5 fatal seen on the cloud). Larger frames MUST go the RMA
-        put path; the 8-byte tag header is subtracted here."""
-        return max(0, self._link.am_max_bcopy - 8)
+        """Hard AM frame payload bound: min of our own and the PEER's
+        iface bound (exchanged in the UHC3 hello). rc_verbs declares
+        am.max_zcopy == am.max_bcopy == seg_size - am header
+        (rc_iface.c:241-243): an AM SEND (8-byte tag header + payload)
+        must fit the RECEIVER's pre-posted receive buffer or it completes
+        with 'local length error' and kills the receiver's QP -- and its
+        process (the mlx5 fatal seen on the cloud). The peer exchange
+        guards against asymmetric seg_size configs; the 8-byte tag header
+        is subtracted here."""
+        local = max(0, self._link.am_max_bcopy - 8)
+        peer = self.peer_am_max
+        return local if peer is None else min(local, peer)
 
     @property
     def n_eps(self) -> int:
@@ -1522,7 +1528,7 @@ class LwdUcxListener:
         try:
             _sock.c_set_sock_timeouts(fd, self._hs_timeout)
             hdr = _hs_recv_exact(fd, _HS_HEADER.size)
-            _max_msg, _session, token, _n, _cl = _hs_parse_header(hdr)
+            _m, _s, token, _n, _c, _a = _hs_parse_header(hdr)
             with self._lock:
                 ch = self._routes.get(token)
             if ch is None:
