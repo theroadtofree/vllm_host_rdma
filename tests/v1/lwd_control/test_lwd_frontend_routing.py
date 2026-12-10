@@ -6,11 +6,10 @@ output grouping).
 
 Covers the behavioral seams of the frontend-attach plan:
 
-* A - scene validation (``LwdAPIConfig.validate_topology``):
-  ``edge_share`` keeps the one-to-one primary/non-primary pairing and is
-  the only scene that accepts attach metadata; ``client_index`` stays a
-  frontend grouping key (the attach frontend's non-primary edge instance
-  id), never a topology identity;
+* A - the topology ``edges[].api`` schema (``LwdTopology._validate_api``):
+  ``rpc_port`` names the engine primary, ``attach`` sends that instance's
+  frontend to it, and an omitted block keeps an independent engine;
+  ``client_index`` stays a frontend grouping key, never a topology identity;
 * B - the edge scheduler's ``_lwd_req_id_to_client`` pin table and the
   per-client output grouping in ``update_from_output`` (added with the
   grouping commit).
@@ -44,37 +43,60 @@ SCHED_PATH = (
 
 # 1E1C edge_share: two one-to-one pairs (edge i -> cloud i).
 EDGE_SHARE = ("edge_share", 2, 2)
-# 2E1C cloud_share: two edges sharing one cloud, full mesh.
-CLOUD_SHARE = ("cloud_share", 2, 1)
+# 2E1C lwd_cluster: two edges sharing one cloud, full mesh.
+SHARED_CLOUD = ("lwd_cluster", 2, 1)
 # 2E2C lwd_cluster: full mesh.
 LWD_CLUSTER = ("lwd_cluster", 2, 2)
-# 1E1C single instance.
-SINGLE_INSTANCE = ("single_instance", 1, 1)
+# 1E1C lwd_cluster: a single edge/cloud pair.
+SINGLE_PAIR = ("lwd_cluster", 1, 1)
 
 
-def _topology(shape: tuple[str, int, int]) -> LwdTopology:
+def _topology(
+    shape: tuple[str, int, int],
+    *,
+    api: dict[int, dict[str, str]] | None = None,
+    host_comm: bool = False,
+) -> LwdTopology:
     """Valid typed topology for a scene.
 
     edge_share instances share one edge allocation (one physical engine
     group); every other scene gives each instance its own rank. Cloud DPs
     always carry a ctrl_port; distinct cloud DPs on one address use
-    different ports.
+    different ports. ``api`` injects the frontend attach blocks being
+    tested; ``host_comm`` switches to the rank-less host layout.
     """
     scene, edges, clouds = shape
     shared_edge = scene == "edge_share"
-    edge_entries = [
+    # Multi-connection topologies require enabled coordination (with an
+    # advertised coord_port on every cloud DP); 1E1C keeps it optional.
+    coordinated = scene != "edge_share" and (edges > 1 or clouds > 1)
+    edge_entries: list[dict[str, Any]] = [
         {
             "id": edge_id,
             "dp": [
                 {
                     "dp_idx": 0,
                     "addr": "127.0.0.1",
-                    "ranks": [0] if shared_edge else [edge_id],
+                    **(
+                        {}
+                        if host_comm
+                        else {"ranks": [0] if shared_edge else [edge_id]}
+                    ),
                 }
             ],
+            **(
+                {"coordination": {"enabled": True, "placement_only": True}}
+                if host_comm
+                else {"coordination": {"enabled": True}}
+                if coordinated
+                else {}
+            ),
         }
         for edge_id in range(edges)
     ]
+    if api:
+        for edge_id, block in api.items():
+            edge_entries[edge_id]["api"] = block
     cloud_base = 1 if shared_edge else edges
     cloud_entries = [
         {
@@ -83,10 +105,28 @@ def _topology(shape: tuple[str, int, int]) -> LwdTopology:
                 {
                     "dp_idx": 0,
                     "addr": "127.0.0.1",
-                    "ranks": [cloud_base + cloud_id],
+                    **({} if host_comm else {"ranks": [cloud_base + cloud_id]}),
                     "ctrl_port": 5550 + cloud_id,
+                    **(
+                        {
+                            "data_port": 7000 + cloud_id,
+                            "coord_port": 8100 + cloud_id,
+                            "coord_url": f"http://127.0.0.1:{8100 + cloud_id}",
+                        }
+                        if host_comm
+                        else {"coord_port": 8100 + cloud_id}
+                        if coordinated
+                        else {}
+                    ),
                 }
             ],
+            **(
+                {"coordination": {"enabled": True, "listen_host": "0.0.0.0"}}
+                if host_comm
+                else {"coordination": {"enabled": True}}
+                if coordinated
+                else {}
+            ),
         }
         for cloud_id in range(clouds)
     ]
@@ -94,15 +134,19 @@ def _topology(shape: tuple[str, int, int]) -> LwdTopology:
         links = [{"edge": i, "cloud": i} for i in range(edges)]
     else:
         links = [{"edge": i, "cloud": j} for i in range(edges) for j in range(clouds)]
+    deployment: dict[str, Any] = {
+        "mode": 0,
+        "scene": scene,
+        "edges_num": edges,
+        "clouds_num": clouds,
+    }
+    if host_comm:
+        deployment["data_plane_comm"] = "host"
+    else:
+        deployment["hccl_world_size"] = cloud_base + clouds
     return LwdTopology.from_dict(
         {
-            "deployment": {
-                "mode": 0,
-                "scene": scene,
-                "hccl_world_size": cloud_base + clouds,
-                "edges_num": edges,
-                "clouds_num": clouds,
-            },
+            "deployment": deployment,
             "feature_ctrl": {"enable_early_recv": False},
             "edges": edge_entries,
             "clouds": cloud_entries,
@@ -112,74 +156,72 @@ def _topology(shape: tuple[str, int, int]) -> LwdTopology:
 
 
 def _lwd(
-    shape: tuple[str, int, int], role: str, instance_id: int, **api: str
+    shape: tuple[str, int, int],
+    role: str,
+    instance_id: int,
+    *,
+    api: dict[int, dict[str, str]] | None = None,
+    host_comm: bool = False,
 ) -> LwdConfig:
-    """LWD identity with attach API metadata; construction itself runs
-    ``LwdAPIConfig.validate_topology`` (raises on any violated rule)."""
+    """LWD identity whose api view is derived from the topology blocks."""
     return LwdConfig(
         path="",
         role=role,
         instance_id=instance_id,
-        topology=_topology(shape),
-        api=LwdAPIConfig(**api),
+        topology=_topology(shape, api=api, host_comm=host_comm),
     )
 
 
 class TestAttachSceneValidation:
-    """A: scene rules of the attach metadata validation."""
+    """A: the yaml api schema replaces the retired CLI scene rules."""
 
-    ATTACH = "10.0.0.1:9700"
-    RPC = "10.0.0.1:9701"
+    ENDPOINT = "127.0.0.1:9700"
 
-    def test_edge_share_attach_requires_non_primary_edge(self) -> None:
-        # Legacy one-to-one pairing: frontend i is edge instance i's
-        # frontend; instance 0's frontend belongs to the main command.
-        _lwd(EDGE_SHARE, "edge", 1, api_server_attach=self.ATTACH)
-        with pytest.raises(ValueError, match="non-primary"):
-            _lwd(EDGE_SHARE, "edge", 0, api_server_attach=self.ATTACH)
+    def test_edge_share_accepts_attach_on_device_comm(self) -> None:
+        config = _lwd(
+            EDGE_SHARE,
+            "edge",
+            1,
+            api={0: {"rpc_port": self.ENDPOINT}, 1: {"attach": self.ENDPOINT}},
+        )
+        assert config.api.attach == self.ENDPOINT
+        assert config.api.primary == 0
 
-    def test_edge_share_rpc_port_requires_primary_edge(self) -> None:
-        _lwd(EDGE_SHARE, "edge", 0, api_server_rpc_port=self.RPC)
-        with pytest.raises(ValueError, match="instance_id=0"):
-            _lwd(EDGE_SHARE, "edge", 1, api_server_rpc_port=self.RPC)
+    def test_host_comm_rejects_attach_outside_edge_share(self) -> None:
+        for shape in (SHARED_CLOUD, LWD_CLUSTER):
+            with pytest.raises(ValueError, match="only valid for scene=edge_share"):
+                _lwd(
+                    shape,
+                    "edge",
+                    1,
+                    api={0: {"rpc_port": self.ENDPOINT}, 1: {"attach": self.ENDPOINT}},
+                    host_comm=True,
+                )
 
-    def test_decoupled_scenes_reject_attach(self) -> None:
-        # Attachment remains an edge_share feature; cloud_share and
-        # lwd_cluster do not acquire frontend pairing semantics.
-        for shape in (CLOUD_SHARE, LWD_CLUSTER):
-            with pytest.raises(ValueError, match="scene=edge_share"):
-                _lwd(shape, "edge", 1, api_server_attach=self.ATTACH)
-
-    def test_decoupled_scenes_keep_primary_rules(self) -> None:
-        with pytest.raises(ValueError, match="non-primary"):
-            _lwd(CLOUD_SHARE, "edge", 0, api_server_attach=self.ATTACH)
-        with pytest.raises(ValueError, match="scene=edge_share"):
-            _lwd(CLOUD_SHARE, "edge", 0, api_server_rpc_port=self.RPC)
-        with pytest.raises(ValueError, match="instance_id=0"):
-            _lwd(LWD_CLUSTER, "edge", 1, api_server_rpc_port=self.RPC)
-
-    def test_single_instance_scene_rejects_attach(self) -> None:
-        with pytest.raises(ValueError, match="scene=edge_share"):
-            _lwd(SINGLE_INSTANCE, "edge", 0, api_server_attach=self.ATTACH)
-
-    def test_cloud_role_rejects_attach(self) -> None:
-        with pytest.raises(ValueError, match="edge instances only"):
-            _lwd(EDGE_SHARE, "cloud", 0, api_server_attach=self.ATTACH)
-
-    def test_rpc_port_and_attach_are_mutually_exclusive(self) -> None:
-        with pytest.raises(ValueError, match="mutually exclusive"):
+    def test_decoupled_scene_rejects_attach_on_device_comm(self) -> None:
+        # A shared engine exists only in edge_share; other scenes reject the
+        # api block on the device plane as well.
+        with pytest.raises(ValueError, match="only valid for scene=edge_share"):
             _lwd(
-                EDGE_SHARE,
+                SINGLE_PAIR,
                 "edge",
                 0,
-                api_server_rpc_port=self.RPC,
-                api_server_attach=self.ATTACH,
+                api={0: {"rpc_port": self.ENDPOINT}},
             )
 
-    def test_unrequested_api_config_accepts_any_identity(self) -> None:
-        # No API options: validation is inert (single-instance identity
-        # without attach flags must construct cleanly).
-        _lwd(SINGLE_INSTANCE, "edge", 0)
+    def test_api_needs_exactly_one_endpoint(self) -> None:
+        for block in ({}, {"rpc_port": self.ENDPOINT, "attach": self.ENDPOINT}):
+            with pytest.raises(ValueError, match="exactly one"):
+                _lwd(EDGE_SHARE, "edge", 0, api={0: block})
+
+    def test_attach_must_resolve_to_a_declared_rpc_port(self) -> None:
+        with pytest.raises(ValueError, match="no edge declares"):
+            _lwd(EDGE_SHARE, "edge", 1, api={1: {"attach": self.ENDPOINT}})
+
+    def test_no_api_block_keeps_an_independent_engine(self) -> None:
+        config = _lwd(SINGLE_PAIR, "edge", 0)
+        assert not config.api.requested
+        assert len(config.connections) == 1
 
 
 def _load_attach_fn(fn_name: str, **dependencies: Any) -> Any:
@@ -198,7 +240,7 @@ def _load_attach_fn(fn_name: str, **dependencies: Any) -> Any:
 _LWD_IDENTITIES: dict[int, NS] = {}
 
 
-def _stub_lwd_identity(additional_config: dict[str, Any], *, api: LwdAPIConfig) -> NS:
+def _stub_lwd_identity(additional_config: dict[str, Any]) -> NS:
     """Identity stub keyed by the additional-config mapping."""
     return _LWD_IDENTITIES[id(additional_config)]
 
@@ -208,19 +250,25 @@ class TestFrontendCountDecoupling:
 
     RPC = "10.0.0.1:9701"
 
-    def _args(self, edges: int, count: int | None) -> NS:
+    def _args(
+        self, edges: int, count: int | None, extra: dict[str, Any] | None = None
+    ) -> NS:
         additional_config = {"marker": object()}
         args = NS(
             api_server_count=count,
-            api_server_rpc_port=self.RPC,
-            api_server_attach=None,
             additional_config=additional_config,
+            **(extra or {}),
         )
+        members = tuple(range(edges))
         _LWD_IDENTITIES[id(additional_config)] = NS(
+            api=NS(requested=True, rpc_port=self.RPC, attach=None, primary=0),
             instance_id=0,
             topology=NS(
                 digest="topology-digest",
-                edges=[None] * edges,
+                frontend_digest="frontend-digest",
+                deployment=NS(api_bind_base_port=8100),
+                is_host_comm=False,
+                engine_members=lambda role, identity: members,
             ),
         )
         return args
@@ -230,6 +278,7 @@ class TestFrontendCountDecoupling:
         resolve = _load_attach_fn(
             "resolve_attach_plan",
             LwdAPIConfig=LwdAPIConfig,
+            LWD_API_MAX_FRONTENDS=8,
             envs=NS(VLLM_USE_RUST_FRONTEND=False),
             resolve_lwd_config=_stub_lwd_identity,
             _additional_config_dict=lambda value: value.additional_config,
@@ -240,19 +289,20 @@ class TestFrontendCountDecoupling:
         finally:
             _LWD_IDENTITIES.pop(id(args.additional_config), None)
 
-    def test_count_defaults_to_edge_instances(self) -> None:
+    def test_count_defaults_to_shared_engine_members(self) -> None:
         assert self._resolve(3, None) == 3
         assert self._resolve(2, 2) == 2
 
     def test_explicit_count_must_pair_one_to_one(self) -> None:
-        with pytest.raises(ValueError, match="edge_share"):
+        with pytest.raises(ValueError, match="shared edge"):
             self._resolve(3, 2)
 
-    def test_prepare_attach_mode_uses_resolved_count(self) -> None:
+    def test_prepare_attach_mode_accepts_yaml_primary(self) -> None:
         args = self._args(3, 3)
         registration_server = object()
         prepare = _load_attach_fn(
             "prepare_attach_mode",
+            resolve_attach_plan=lambda actual_args: NS(mode="primary"),
             create_frontend_registration_server=lambda actual_args, count: (
                 registration_server
             ),
@@ -265,6 +315,37 @@ class TestFrontendCountDecoupling:
     def test_explicit_zero_count_is_rejected(self) -> None:
         with pytest.raises(ValueError, match="api-server-count"):
             self._resolve(2, 0)
+
+    @pytest.mark.parametrize(
+        "extra, message",
+        [
+            ({"grpc": True}, "requires the HTTP frontend"),
+            ({"headless": True}, "requires the HTTP frontend"),
+            (
+                {"data_parallel_multi_port_external_lb": True},
+                "cannot be combined",
+            ),
+        ],
+    )
+    def test_incompatible_frontend_modes_are_rejected(
+        self, extra: dict[str, Any], message: str
+    ) -> None:
+        """Modes that cannot host an attach frontend fail at plan resolution."""
+        args = self._args(3, None, extra=extra)
+        resolve = _load_attach_fn(
+            "resolve_attach_plan",
+            LwdAPIConfig=LwdAPIConfig,
+            LWD_API_MAX_FRONTENDS=8,
+            envs=NS(VLLM_USE_RUST_FRONTEND=False),
+            resolve_lwd_config=_stub_lwd_identity,
+            _additional_config_dict=lambda value: value.additional_config,
+            FrontendAttachPlan=NS,
+        )
+        try:
+            with pytest.raises(ValueError, match=message):
+                resolve(args)
+        finally:
+            _LWD_IDENTITIES.pop(id(args.additional_config), None)
 
 
 def test_serve_wires_frontend_attach_dispatch() -> None:
@@ -388,8 +469,8 @@ class _Account:
 
     def __init__(self, connection_id: tuple[str, int, int]) -> None:
         self.connection_id = connection_id
-        self.pending_batches = {}
-        self.dropped = []
+        self.pending_batches: dict[int, set[str]] = {}
+        self.dropped: list[str] = []
 
     def drop_request(self, request_id: str) -> None:
         self.dropped.append(request_id)
@@ -403,15 +484,17 @@ class _SchedBase:
     methods reference but do not need real logic for."""
 
     def __init__(self) -> None:
-        self.requests = {}
+        self.requests: dict[str, Any] = {}
         self.vllm_config = None
-        self._lwd_route = {}
+        self._lwd_route: dict[str, tuple[str, int, int]] = {}
         self._lwd_accounts = {_CONNECTION: _Account(_CONNECTION)}
-        self._lwd_req_id_to_client = {}
+        self._lwd_req_id_to_client: dict[str, int] = {}
         self.lwd_model_family = LwdModelFamily()
-        self._lwd_pending_refills = deque()
-        self._lwd_aborted_req_ids = {_CONNECTION: []}
-        self._lwd_announced_refills = set()
+        self._lwd_pending_refills: deque[Any] = deque()
+        self._lwd_aborted_req_ids: dict[tuple[str, int, int], list[str]] = {
+            _CONNECTION: []
+        }
+        self._lwd_announced_refills: set[tuple[tuple[str, int, int], int]] = set()
 
     def _lwd_validate_request(self, request: NS) -> None:
         pass
@@ -678,6 +761,29 @@ class TestOutputGrouping:
         assert out.new_token_ids == [42]
         assert results[3].finished_requests == {"r1"}
         assert "r1" not in sched._lwd_req_id_to_client
+
+    def test_zero_token_error_reaches_pinned_client(self) -> None:
+        """A link-error C2E needs no DOWN payload to settle the Edge request."""
+        sched = _make_sched()
+        request = _request("r1", client_index=3)
+        request.lwd_prefix_nonce = 7
+        sched.requests["r1"] = request
+        sched._lwd_route["r1"] = _CONNECTION
+        sched._lwd_req_id_to_client["r1"] = 3
+        sched.lwd_on_tokens = None
+        sched.lwd_on_finish = None
+        notify = _notify(["r1"], [_FinishReason.ERROR])
+        notify.num_accepted_tokens = [0]
+        notify.prefix_nonces = [7]
+
+        results = _unembed_step(sched, notify, {"r1": []})
+
+        (out,) = results[3].outputs
+        assert out.new_token_ids == []
+        assert out.finish_reason.code == _FinishReason.ERROR
+        assert results[3].finished_requests == {"r1"}
+        assert request.finished
+        assert "r1" not in sched._lwd_route
 
 
 if __name__ == "__main__":

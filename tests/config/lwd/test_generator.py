@@ -25,17 +25,17 @@ def generate(
 
 
 @pytest.mark.parametrize(
-    "scene,edges,clouds,prefix",
+    "scene,edges,clouds,name",
     [
-        ("single_instance", "10.0.0.1", "10.1.0.1", "s1"),
-        ("edge_share", "10.0.0.1", "0@10.1.0.1,1@10.1.0.2", "s2"),
-        ("cloud_share", "0@10.0.0.1,1@10.0.0.2", "10.1.0.1", "s3"),
-        ("lwd_cluster", "10.0.0.1,10.0.0.2", "10.1.0.1,10.1.0.2", "s4"),
+        ("lwd_cluster", "10.0.0.1", "10.1.0.1", "s1_pair"),
+        ("edge_share", "10.0.0.1", "0@10.1.0.1,1@10.1.0.2", "s2_edge_share"),
+        ("lwd_cluster", "0@10.0.0.1,1@10.0.0.2", "10.1.0.1", "s3_shared_cloud"),
+        ("lwd_cluster", "0@10.0.0.1,1@10.0.0.2", "10.1.0.1,10.1.0.2", "s4_lwd_cluster"),
     ],
 )
 @pytest.mark.parametrize("dp", [1, 2])
 def test_explicit_card_counts_reproduce_original_payloads(
-    tmp_path: Path, scene: str, edges: str, clouds: str, prefix: str, dp: int
+    tmp_path: Path, scene: str, edges: str, clouds: str, name: str, dp: int
 ) -> None:
     output = tmp_path / "topology.yaml"
     generate(
@@ -43,10 +43,10 @@ def test_explicit_card_counts_reproduce_original_payloads(
         scene=scene,
         edge_machines=edges,
         cloud_machines=clouds,
-        cloud_cards="0:8" if prefix in ("s1", "s3") else "0:8,1:8",
+        cloud_cards="0:8" if name.startswith(("s1", "s3")) else "0:8,1:8",
         dp=str(dp),
     ).check_returncode()
-    expected = topology_payload(f"{prefix}_{scene}_{dp}dp.yaml")
+    expected = topology_payload(f"{name}_{dp}dp.yaml")
     assert yaml.safe_load(output.read_text()) == expected
     assert list(tmp_path.iterdir()) == [output]
 
@@ -54,8 +54,8 @@ def test_explicit_card_counts_reproduce_original_payloads(
 @pytest.mark.parametrize(
     "scene,edges,clouds,cards",
     [
-        ("single_instance", "10.0.0.1", "10.1.0.1", "0:8"),
-        ("cloud_share", "0@10.0.0.1,1@10.0.0.2", "10.1.0.1", "0:8"),
+        ("lwd_cluster", "10.0.0.1", "10.1.0.1", "0:8"),
+        ("lwd_cluster", "0@10.0.0.1,1@10.0.0.2", "10.1.0.1", "0:8"),
     ],
 )
 def test_gateway_url_emits_explicit_gateway_mode(
@@ -94,7 +94,7 @@ def test_explicit_colocated_ids_generate_independent_ranks(tmp_path: Path) -> No
     output = tmp_path / "topology.yaml"
     generate(
         output,
-        scene="cloud_share",
+        scene="lwd_cluster",
         edge_machines="1@76.76.26.17,0@76.76.26.17",
         cloud_machines="76.76.26.232",
         cloud_cards="0:8",
@@ -173,27 +173,26 @@ def test_edge_share_allocates_explicit_cards_per_instance(
 
 
 @pytest.mark.parametrize(
-    "scene,edges",
+    "edges,edge_count",
     [
-        ("single_instance", "10.0.0.1"),
-        ("cloud_share", "0@10.0.0.1,1@10.0.0.1"),
+        ("10.0.0.1", 1),
+        ("0@10.0.0.1,1@10.0.0.1", 2),
     ],
 )
 @pytest.mark.parametrize("cards,dp", [(4, 1), (4, 2), (16, 2)])
 def test_cloud_size_is_not_inferred_from_host_address(
-    tmp_path: Path, scene: str, edges: str, cards: int, dp: int
+    tmp_path: Path, edges: str, edge_count: int, cards: int, dp: int
 ) -> None:
     output = tmp_path / "topology.yaml"
     generate(
         output,
-        scene=scene,
+        scene="lwd_cluster",
         edge_machines=edges,
         cloud_machines="10.1.0.1",
         cloud_cards=f"0:{cards}",
         dp=str(dp),
     ).check_returncode()
     topology = LwdTopology.from_file(str(output))
-    edge_count = 1 if scene == "single_instance" else 2
     assert topology.deployment.hccl_world_size == edge_count + cards
     assert [len(d.ranks) for d in topology.clouds[0].dp] == [cards // dp] * dp
 
@@ -201,8 +200,8 @@ def test_cloud_size_is_not_inferred_from_host_address(
 @pytest.mark.parametrize(
     "scene,edges,clouds,cards",
     [
-        ("single_instance", "10.1.0.1", "10.1.0.1", "0:6"),
-        ("cloud_share", "0@10.0.0.1,1@10.0.0.1,2@10.0.0.2", "10.1.0.1", "0:12"),
+        ("lwd_cluster", "10.1.0.1", "10.1.0.1", "0:6"),
+        ("lwd_cluster", "0@10.0.0.1,1@10.0.0.1,2@10.0.0.2", "10.1.0.1", "0:12"),
         ("edge_share", "10.0.0.1", "0@10.1.0.1,1@10.1.0.2,2@10.1.0.1", "0:3,1:6,2:9"),
         (
             "lwd_cluster",
@@ -248,10 +247,8 @@ def test_allocation_rules_scale_beyond_two_instances_and_two_dps(
 
 
 _SCENE_INPUTS = {
-    "single_instance": ("10.0.0.1", "10.1.0.1", "0:8"),
     "edge_share": ("10.0.0.1", "0@10.1.0.1,1@10.1.0.2", "0:4,1:4"),
-    "cloud_share": ("0@10.0.0.1,1@10.0.0.2", "10.1.0.1", "0:8"),
-    "lwd_cluster": ("10.0.0.1,10.0.0.2", "0@10.1.0.1,1@10.1.0.1", "0:4,1:4"),
+    "lwd_cluster": ("0@10.0.0.1,1@10.0.0.2", "0@10.1.0.1,1@10.1.0.1", "0:4,1:4"),
 }
 
 
@@ -259,17 +256,17 @@ _SCENE_INPUTS = {
     "scene,overrides,match",
     [
         (
-            "cloud_share",
+            "lwd_cluster",
             {"edge_machines": "0@10.0.0.1,0@10.0.0.2"},
             "unique and contiguous",
         ),
         (
-            "cloud_share",
+            "lwd_cluster",
             {"edge_machines": "0@10.0.0.1,2@10.0.0.2"},
             "unique and contiguous",
         ),
-        ("cloud_share", {"edge_machines": "0@10.0.0.1,10.0.0.2"}, "Do not mix"),
-        ("cloud_share", {"dp": "1,2"}, "invalid int value"),
+        ("lwd_cluster", {"edge_machines": "0@10.0.0.1,10.0.0.2"}, "Do not mix"),
+        ("lwd_cluster", {"dp": "1,2"}, "invalid int value"),
         # Match card IDs so these cases reach duplicate/gapped instance ID checks.
         (
             "edge_share",
@@ -295,15 +292,15 @@ _SCENE_INPUTS = {
         ("edge_share", {"dp": 8}, "divisible"),
         ("edge_share", {"dp": 2, "port_base": 65535}, "within 1..65535"),
         ("edge_share", {"dp": 2, "coord_port_base": 65535}, "within 1..65535"),
-        ("single_instance", {"cloud_cards": None}, "required"),
-        ("single_instance", {"cloud_cards": "0:0"}, "positive"),
-        ("single_instance", {"cloud_cards": "0:-1"}, "ID:count"),
-        ("single_instance", {"cloud_cards": "0:3", "dp": 2}, "divisible"),
-        ("single_instance", {"cloud_cards": "0:4,0:4"}, "duplicate"),
-        ("single_instance", {"cloud_cards": "1:4"}, "every cloud instance"),
-        ("single_instance", {"cloud_cards": "0:4,1:4"}, "every cloud instance"),
-        ("single_instance", {"cloud_cards": "4"}, "ID:count"),
-        ("single_instance", {"cloud_cards": "0:4", "dp": 0}, "positive integer"),
+        ("lwd_cluster", {"cloud_cards": None}, "required"),
+        ("lwd_cluster", {"cloud_cards": "0:0"}, "positive"),
+        ("lwd_cluster", {"cloud_cards": "0:-1"}, "ID:count"),
+        ("lwd_cluster", {"cloud_cards": "0:3,1:3", "dp": 2}, "divisible"),
+        ("lwd_cluster", {"cloud_cards": "0:4,0:4"}, "duplicate"),
+        ("lwd_cluster", {"cloud_cards": "1:4"}, "every cloud instance"),
+        ("lwd_cluster", {"cloud_cards": "0:4,2:4"}, "every cloud instance"),
+        ("lwd_cluster", {"cloud_cards": "4"}, "ID:count"),
+        ("lwd_cluster", {"cloud_cards": "0:4", "dp": 0}, "positive integer"),
         ("lwd_cluster", {"port_base": 65535}, "ctrl_port"),
         (
             "edge_share",
@@ -312,7 +309,7 @@ _SCENE_INPUTS = {
         ),
         ("edge_share", {"edge_machines": "0@10.0.0.1,1@10.0.0.1"}, "one plain edge IP"),
         (
-            "cloud_share",
+            "lwd_cluster",
             {"edge_machines": "10.0.0.1,10.0.0.2"},
             "--edge-machines ID@IP",
         ),
@@ -345,7 +342,7 @@ def test_retired_instance_coordination_cli_is_rejected(
     output = tmp_path / "topology.yaml"
     result = generate(
         output,
-        scene="single_instance",
+        scene="lwd_cluster",
         edge_machines="10.0.0.1",
         cloud_machines="10.1.0.1",
         cloud_cards="0:8",
@@ -362,7 +359,7 @@ def test_custom_coord_port_base_generates_complete_ipv6_endpoints(
     output = tmp_path / "topology.yaml"
     result = generate(
         output,
-        scene="single_instance",
+        scene="lwd_cluster",
         edge_machines="10.0.0.1",
         cloud_machines="2001:db8::1",
         cloud_cards="0:8",

@@ -10,19 +10,23 @@ from sample_topologies import PAYLOADS, topology_payload
 
 
 def cloud_reuse(dp: int = 2) -> dict:
-    return topology_payload(f"s3_cloud_share_{dp}dp.yaml")
+    return topology_payload(f"s3_shared_cloud_{dp}dp.yaml")
 
 
 @pytest.mark.parametrize("name", sorted(PAYLOADS))
 def test_original_eight_layouts_keep_rank_and_link_contract(name: str) -> None:
     topology = LwdTopology.from_dict(topology_payload(name))
     expected = {
-        "single_instance": (9, 1),
-        "edge_share": (17, 2),
-        "cloud_share": (10, 2),
-        "lwd_cluster": (18, 4),
+        "s1_pair_1dp.yaml": (9, 1),
+        "s1_pair_2dp.yaml": (9, 1),
+        "s2_edge_share_1dp.yaml": (17, 2),
+        "s2_edge_share_2dp.yaml": (17, 2),
+        "s3_shared_cloud_1dp.yaml": (10, 2),
+        "s3_shared_cloud_2dp.yaml": (10, 2),
+        "s4_lwd_cluster_1dp.yaml": (18, 4),
+        "s4_lwd_cluster_2dp.yaml": (18, 4),
     }
-    world, links = expected[topology.deployment.scene]
+    world, links = expected[name]
     assert topology.deployment.hccl_world_size == world
     assert len(topology.instance_links) == links
     dp_count = len(topology.clouds[0].dp)
@@ -98,14 +102,14 @@ def test_edge_share_still_requires_equal_instance_counts() -> None:
         LwdTopology.from_dict(raw)
 
 
-def test_single_edge_cloud_share_is_the_degenerate_pipeline_form() -> None:
-    """Regression (1-edge cloud_share drill): a one-edge, one-cloud
-    cloud_share deployment is the degenerate form of the shared-cloud
-    pipeline and must load — the validator used to demand >= 2 edges and
+def test_single_edge_lwd_cluster_is_the_degenerate_full_mesh_form() -> None:
+    """Regression (1-edge shared-cloud drill): a one-edge, one-cloud
+    lwd_cluster deployment is the degenerate form of the full-mesh
+    family and must load — the validator used to demand >= 2 edges and
     the whole deployment was rejected at config parse time."""
     raw = minimal_edge_share_payload()
-    raw["deployment"]["scene"] = "cloud_share"
-    # cloud_share still requires an enabled coordination block per instance.
+    raw["deployment"]["scene"] = "lwd_cluster"
+    # lwd_cluster keeps the coordination block optional per instance.
     for instance in ("edges", "clouds"):
         for entry in raw[instance]:
             entry["coordination"] = {"enabled": True}
@@ -117,7 +121,7 @@ def test_single_edge_cloud_share_is_the_degenerate_pipeline_form() -> None:
     raw["clouds"][0]["coordination"]["listen_host"] = "16.32.2.2"
     raw["clouds"][0]["dp"][0].update(coord_port=9133, coord_url="http://16.32.2.2:9133")
     topology = LwdTopology.from_dict(raw)
-    assert topology.deployment.scene == "cloud_share"
+    assert topology.deployment.scene == "lwd_cluster"
     (connection,) = topology.connections("edge", 0)
     assert connection.connection_id == LwdConnectionId(0, 0, 0)
     # The cloud sees the same single connection from its own side.
@@ -464,6 +468,48 @@ def test_edge_share_omitted_links_derive_full_mesh_then_fail_scene() -> None:
         LwdTopology.from_dict(raw)
 
 
+def test_full_mesh_shape_is_derived_from_the_instance_lists() -> None:
+    """The lwd_cluster shape comes from the instance lists, not the label
+    (edge_share is the only structural exception)."""
+    raw = cloud_reuse(1)
+    topology = LwdTopology.from_dict(raw)
+    assert topology.deployment.scene == "lwd_cluster"
+    assert len(topology.instance_links) == 2
+
+
+@pytest.mark.parametrize(
+    "role,match",
+    [
+        ("edges", "each edge instance"),
+        ("clouds", "each cloud instance"),
+    ],
+)
+def test_multi_connection_requires_coordination_on_every_instance(
+    role: str, match: str
+) -> None:
+    raw = topology_payload("s4_lwd_cluster_1dp.yaml")
+    raw[role][0].pop("coordination")
+    with pytest.raises(ValueError, match=match):
+        LwdTopology.from_dict(raw)
+
+
+def test_single_connection_keeps_coordination_optional() -> None:
+    """One edge and one cloud: coordination stays optional (structure
+    keeps it that way, no label forces it)."""
+    raw = cloud_reuse(1)
+    raw["edges"].pop()
+    raw["deployment"]["edges_num"] = 1
+    for dp in raw["clouds"][0]["dp"]:
+        dp["ranks"] = [r - 1 for r in dp["ranks"]]
+    raw["deployment"]["hccl_world_size"] = 9
+    topology = LwdTopology.from_dict(raw)
+    assert len(topology.instance_links) == 1
+    assert topology.edges[0].coordination is not None
+    del raw["edges"][0]["coordination"]
+    del raw["clouds"][0]["coordination"]
+    assert LwdTopology.from_dict(raw).edges[0].coordination is None
+
+
 @pytest.mark.parametrize(
     "links,match",
     [
@@ -523,7 +569,7 @@ def test_disabled_or_omitted_gateway_keeps_direct_configuration() -> None:
 
 
 def test_enabled_gateway_requires_coordination_on_every_instance() -> None:
-    raw = topology_payload("s1_single_instance_1dp.yaml")
+    raw = topology_payload("s1_pair_1dp.yaml")
     raw["gateway"] = {
         "enabled": True,
         "url": "https://gateway.example.com/v1/chat/completions",
@@ -578,7 +624,7 @@ def test_probe_poll_budget_yaml_config() -> None:
 
 
 def test_explicit_gateway_coord_url_and_ipv6_derivation() -> None:
-    raw = topology_payload("s1_single_instance_1dp.yaml")
+    raw = topology_payload("s1_pair_1dp.yaml")
     dp = raw["clouds"][0]["dp"][0]
     dp["coord_url"] = "https://gateway.example.com:443"
     topology = LwdTopology.from_dict(raw)
@@ -618,14 +664,14 @@ def test_gateway_coord_url_can_be_shared_by_all_dps() -> None:
     ],
 )
 def test_coord_url_rejects_invalid_endpoint(url: str, match: str) -> None:
-    raw = topology_payload("s1_single_instance_1dp.yaml")
+    raw = topology_payload("s1_pair_1dp.yaml")
     raw["clouds"][0]["dp"][0]["coord_url"] = url
     with pytest.raises(ValueError, match=match):
         LwdTopology.from_dict(raw)
 
 
 def test_coord_url_requires_coord_port() -> None:
-    raw = topology_payload("s1_single_instance_1dp.yaml")
+    raw = topology_payload("s1_pair_1dp.yaml")
     del raw["clouds"][0]["dp"][0]["coord_port"]
     with pytest.raises(ValueError, match="coord_url requires coord_port"):
         LwdTopology.from_dict(raw)
@@ -641,7 +687,7 @@ def test_enabled_cloud_requires_coord_port_on_every_dp() -> None:
 
 
 def test_enabled_edge_requires_complete_linked_cloud_endpoints() -> None:
-    raw = topology_payload("s1_single_instance_1dp.yaml")
+    raw = topology_payload("s1_pair_1dp.yaml")
     raw["edges"][0]["coordination"] = {
         "enabled": True,
         "tenant_key_file": "/run/secrets/edge-cloud-tenant-key",
@@ -682,7 +728,7 @@ def test_coord_port_collisions_are_rejected(conflict: str) -> None:
 
 
 def test_coord_port_cannot_collide_with_host_data_port() -> None:
-    raw = host_payload("s1_single_instance_1dp.yaml")
+    raw = host_payload("s1_pair_1dp.yaml")
     dp = raw["clouds"][0]["dp"][0]
     dp["coord_port"] = dp["data_port"]
     dp["coord_url"] = f"http://{dp['addr']}:{dp['coord_port']}"
@@ -707,7 +753,7 @@ def test_api_bind_base_port_is_configurable_in_edge_share() -> None:
 def test_api_bind_base_port_rejected_outside_edge_share() -> None:
     """Only edge_share may configure the band base: any other scene gets a
     loud config error instead of silently ignoring it."""
-    raw = topology_payload("s3_cloud_share_2dp.yaml")
+    raw = topology_payload("s3_shared_cloud_2dp.yaml")
     raw["deployment"]["api_bind_base_port"] = 62000
     with pytest.raises(ValueError, match="edge_share setting"):
         LwdTopology.from_dict(raw)

@@ -328,7 +328,13 @@ class CudaPlatformBase(Platform):
         model_config = vllm_config.model_config
 
         if parallel_config.worker_cls == "auto":
-            parallel_config.worker_cls = "vllm.v1.worker.gpu_worker.Worker"
+            lwd_config = vllm_config.lwd_config
+            if lwd_config is not None and lwd_config.role == "edge":
+                parallel_config.worker_cls = (
+                    "vllm.v1.worker.lwd_edge.lwd_edge_worker.LwdEdgeWorker"
+                )
+            else:
+                parallel_config.worker_cls = "vllm.v1.worker.gpu_worker.Worker"
 
         scheduler_config = vllm_config.scheduler_config
         # Note: model_config may be None during testing

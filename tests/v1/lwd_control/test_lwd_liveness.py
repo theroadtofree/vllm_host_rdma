@@ -38,6 +38,7 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_heartbeat import (
 from vllm.v1.lwd_control.lwd_comm import lwd_restart_hooks as hooks_module
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdCloudHeartbeat,
+    LwdExtra,
     LwdPrefixReadyNotify,
     lwd_decode_cloud_to_edge,
     lwd_encode_message,
@@ -129,7 +130,10 @@ def _edge_engine(
 
 
 def test_heartbeat_codec_round_trip() -> None:
-    decoded = lwd_decode_cloud_to_edge(lwd_encode_message(LwdCloudHeartbeat("boot-1")))
+    decoded, extra = lwd_decode_cloud_to_edge(
+        lwd_encode_message(LwdCloudHeartbeat("boot-1")),
+    )
+    assert extra == LwdExtra()
     assert isinstance(decoded, LwdCloudHeartbeat)
     assert decoded.boot_id == "boot-1"
 
@@ -264,7 +268,7 @@ def test_dispatch_of_a_business_frame_refreshes_activity(
     monkeypatch.setattr(engine, "_lwd_connection_of", lambda peer: CONNECTION)
     peer = SimpleNamespace(instance_id=0, dp_rank=0)
     msg = LwdPrefixReadyNotify(request_id="r", hit_tokens=3, nonce=1)
-    assert engine._lwd_dispatch_message(peer, msg) is True
+    assert engine._lwd_dispatch_message(peer, msg, LwdExtra()) is True
     assert CONNECTION in engine._lwd_heartbeat._business_last
     assert (
         engine._lwd_heartbeat._business_last[CONNECTION]
@@ -381,7 +385,7 @@ def test_gate_rejects_when_the_requests_edge_has_no_adopted_cloud(
 def test_gate_admits_a_bare_id_on_a_standalone_nonzero_edge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Regression (cloud_share drill): a standalone edge engine whose
+    """Regression (shared-cloud drill): a standalone edge engine whose
     instance id is NOT 0 serves bare request ids. The gate used to derive
     the edge from the id string, and ``parse_edge_id`` defaults an
     unparsable id to edge 0 — on edge 1 no connection matched and every
@@ -615,7 +619,8 @@ def test_cloud_send_until_queued_drops_for_an_unreachable_peer(
     engine: Any = object.__new__(LwdCloudEngineCore)
     engine.shutdown_state = EngineShutdownState.RUNNING
 
-    def send(peer, message):  # noqa: ANN001
+    def send(peer, message, *, extra=None):  # noqa: ANN001
+        assert extra is None
         raise LwdPeerNotRegisteredError(f"{peer} has not completed the handshake")
 
     monkeypatch.setattr(engine, "_lwd_send", send)
@@ -637,40 +642,107 @@ def test_edge_send_to_cloud_drops_for_an_unreachable_peer(
     engine: Any = object.__new__(LwdEdgeEngineCore)
     engine._lwd_clouds = {CONNECTION: "peer-gone"}
 
-    def send(peer, message):  # noqa: ANN001
+    def send(peer, message, *, extra=None):  # noqa: ANN001
+        assert extra is None
         raise LwdPeerNotRegisteredError(f"{peer} has not completed the handshake")
 
     monkeypatch.setattr(engine, "_lwd_send", send)
     engine._lwd_send_to_cloud(CONNECTION, LwdAbortNotify("req-1", 0))  # no raise
 
 
-def test_edge_reregistration_resets_the_connection_seqno_books(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Regression (fifth incident): a restarted edge's seqno stream restarts
-    at 0 while _lwd_latest_seqnos kept the old incarnation's high-water
-    mark — the new stream's first RangeNotify was dropped as a duplicate
-    and the request hung with its UP frame already sent."""
+def _cloud_registration_engine(
+    monkeypatch: pytest.MonkeyPatch, *, sidecar: bool, rpc_result: list
+) -> tuple[Any, list, Any]:
+    """Build the real cloud ledger in a minimal registration harness."""
     from types import SimpleNamespace
 
+    from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_ledger import (
+        LwdCloudLedger,
+    )
     from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+
+    class RecordingExecutor:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, tuple]] = []
+
+        def collective_rpc(self, method: str, args: tuple) -> list:
+            self.calls.append((method, args))
+            return rpc_result
 
     engine: Any = object.__new__(LwdCloudEngineCore)
     engine._lwd_edges = set()
+    engine._lwd_seen_connections = set()
     engine._lwd_cloud_params = SimpleNamespace()
-    engine._lwd_latest_seqnos = {CONNECTION: 3}
-    engine._lwd_pending_seqnos = {CONNECTION: {3: {"old-req"}}}
-    engine.lwd_config = SimpleNamespace(instance_id=0)
+    engine._lwd_ledger = LwdCloudLedger(
+        SimpleNamespace(lwd_recv_rows={}, pending_c2e=[])
+    )
+    topology = SimpleNamespace(
+        is_host_comm=sidecar,
+        deployment=SimpleNamespace(
+            data_plane_host=SimpleNamespace(
+                deployment="sidecar" if sidecar else "in_process"
+            )
+        ),
+    )
+    engine.lwd_config = SimpleNamespace(instance_id=0, topology=topology)
+    engine.model_executor = RecordingExecutor()
     sent: list = []
     monkeypatch.setattr(
         engine, "_lwd_send_until_queued", lambda peer, message: sent.append(peer)
     )
-    engine._lwd_handle_peer_registered(LwdPeer(instance_id=0, dp_rank=0))
-    # The old incarnation's seqno books are gone; the new stream's
-    # seqno=0 passes the duplicate gate (0 > -1).
-    assert engine._lwd_latest_seqnos == {}
-    assert engine._lwd_pending_seqnos == {}
-    assert len(sent) == 1  # scheduling limits still go out first
+    return engine, sent, LwdPeer(instance_id=0, dp_rank=0)
+
+
+def test_edge_reregistration_resets_the_connection_seqno_books(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh Edge session must not be blocked by the old seqno high-water."""
+    engine, sent, peer = _cloud_registration_engine(
+        monkeypatch, sidecar=False, rpc_result=[]
+    )
+    engine._lwd_ledger.track_range(CONNECTION, 3, ["old-req"])
+    engine._lwd_ledger.complete_seqno(CONNECTION, 3)
+    engine._lwd_ledger.failed_connections.add(CONNECTION)
+    engine._lwd_seen_connections.add(CONNECTION)
+    engine._lwd_handle_peer_registered(peer)
+    assert engine._lwd_ledger.latest_seqnos == {}
+    assert engine._lwd_ledger.pending_seqnos == {}
+    assert engine._lwd_ledger.request_seqnos == {}
+    assert CONNECTION in engine._lwd_ledger.failed_connections
+    assert len(sent) == 1
+
+
+def test_sidecar_reset_only_runs_after_the_first_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Initial attach is untouched; an Edge restart resets its Worker once."""
+    engine, sent, peer = _cloud_registration_engine(
+        monkeypatch, sidecar=True, rpc_result=[None, True, None]
+    )
+    engine._lwd_handle_peer_registered(peer)
+    assert engine.model_executor.calls == []
+
+    engine._lwd_ledger.track_range(CONNECTION, 0, ["old-req"])
+    engine._lwd_ledger.complete_seqno(CONNECTION, 0)
+    engine._lwd_handle_peer_registered(peer)
+    assert engine.model_executor.calls == [("lwd_reset_peer_connection", (CONNECTION,))]
+    assert engine._lwd_ledger.latest_seqnos == {}
+    assert engine._lwd_ledger.pending_seqnos == {}
+    assert CONNECTION not in engine._lwd_ledger.failed_connections
+    assert len(sent) == 2
+
+
+def test_sidecar_reset_failure_marks_the_connection_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed reset must fail new work explicitly instead of hanging it."""
+    engine, sent, peer = _cloud_registration_engine(
+        monkeypatch, sidecar=True, rpc_result=[None]
+    )
+    engine._lwd_seen_connections.add(CONNECTION)
+    engine._lwd_handle_peer_registered(peer)
+    assert CONNECTION in engine._lwd_ledger.failed_connections
+    assert len(sent) == 1
 
 
 def test_beat_survives_the_mid_assembly_window(monkeypatch: pytest.MonkeyPatch) -> None:

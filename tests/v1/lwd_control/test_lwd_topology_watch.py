@@ -597,8 +597,7 @@ def test_the_watch_gate_watches_only_the_shared_side_of_the_scene(
     tmp_path: Path,
 ) -> None:
     """The shared side watches its plan: the edge engine in edge_share
-    (clouds join the running engine), the cloud engine in cloud_share
-    (edges join the running cloud) — and BOTH sides in lwd_cluster,
+    (clouds join the running engine) — and BOTH sides in lwd_cluster,
     where every engine watches the file and applies only its own
     instance's connections. The other side always starts fresh
     with the grown yaml and never watches; device comm never watches."""
@@ -622,16 +621,13 @@ def test_the_watch_gate_watches_only_the_shared_side_of_the_scene(
         return engine(role, scene, host_comm=host_comm)._lwd_topology_watch_enabled()
 
     assert gated("edge", "edge_share", host_comm=True)
-    assert gated("cloud", "cloud_share", host_comm=True)
     # lwd_cluster: every engine watches (each applies its own instance).
     assert gated("edge", "lwd_cluster", host_comm=True)
     assert gated("cloud", "lwd_cluster", host_comm=True)
-    # The fresh side of each scene, the flipped scene, and device comm.
+    # The fresh side of edge_share and device comm never watch.
     assert not gated("cloud", "edge_share", host_comm=True)
-    assert not gated("edge", "cloud_share", host_comm=True)
-    assert not gated("edge", "single_instance", host_comm=True)
     assert not gated("edge", "edge_share", host_comm=False)
-    assert not gated("cloud", "cloud_share", host_comm=False)
+    assert not gated("cloud", "lwd_cluster", host_comm=False)
 
 
 def test_the_cloud_engine_admits_edges_and_builds_the_data_plane(
@@ -668,7 +664,7 @@ def test_the_cloud_engine_admits_edges_and_builds_the_data_plane(
         raise AssertionError(f"unexpected rpc under test: {name}")
 
     topology_file = tmp_path / "cloud_topology.yaml"
-    _cloud_share_write(topology_file, 1)
+    _shared_cloud_write(topology_file, 1)
     engine: Any = object.__new__(LwdCloudEngineCore)
     engine.lwd_config = SimpleNamespace(
         path=str(topology_file),
@@ -695,7 +691,7 @@ def test_the_cloud_engine_admits_edges_and_builds_the_data_plane(
         engine._lwd_done_mqs[connection] = "done-mq"
 
     monkeypatch.setattr(engine, "_lwd_wire_runtime_hint_mq", fake_wire)
-    _cloud_share_write(topology_file, 2)
+    _shared_cloud_write(topology_file, 2)
     verdict = engine._lwd_process_topology_reload()
     assert verdict is not None and not isinstance(verdict, LwdTopologyUpdateRejected)
     assert verdict.new_edge_ids == (1,)
@@ -757,15 +753,15 @@ def test_cloud_apply_adopts_only_its_own_dp_connections(
     assert engine._lwd_control_plane.allowed == [1]
 
 
-def _cloud_share_write(path: Path, edges: int) -> None:
-    """A cloud_share topology on the cloud host's copy of the file: N
-    edges, one cloud, full mesh. The scene's enabled coordination blocks
+def _shared_cloud_write(path: Path, edges: int) -> None:
+    """A shared-cloud lwd_cluster topology on the cloud host's copy of the
+    file: N edges, one cloud, full mesh. The enabled coordination blocks
     make the cloud DP's coordination endpoint (coord_port, coord_url
     derived from it) mandatory."""
     payload = {
         "deployment": {
             "mode": 0,
-            "scene": "cloud_share",
+            "scene": "lwd_cluster",
             "edges_num": edges,
             "clouds_num": 1,
             "data_plane_comm": "host",

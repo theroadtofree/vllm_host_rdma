@@ -23,7 +23,7 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_heartbeat import (
     LwdHeartbeatMonitor,
 )
-from vllm.v1.lwd_control.lwd_comm.lwd_messages import LwdCloudParamsNotify
+from vllm.v1.lwd_control.lwd_comm.lwd_messages import LwdCloudParamsNotify, LwdExtra
 
 CLOUD_0 = LwdConnectionId(0, 0, 0)
 CLOUD_1 = LwdConnectionId(0, 1, 0)
@@ -72,7 +72,7 @@ def test_late_cloud_params_adopt_the_connection() -> None:
 
     peer = SimpleNamespace(instance_id=1, dp_rank=0)
     msg = _params()
-    assert engine._lwd_dispatch_message(peer, msg)
+    assert engine._lwd_dispatch_message(peer, msg, LwdExtra())
 
     assert CLOUD_1 in engine._lwd_clouds  # sendable peer adopted
     assert engine._lwd_cloud_params[CLOUD_1] is msg
@@ -84,7 +84,7 @@ def test_late_cloud_params_adopt_the_connection() -> None:
 
     # Idempotent: a re-arrival (e.g. the watchdog's periodic limits
     # refresh) just refreshes the same state.
-    assert engine._lwd_dispatch_message(peer, msg)
+    assert engine._lwd_dispatch_message(peer, msg, LwdExtra())
     assert len(engine._lwd_clouds) == 2
 
 
@@ -99,7 +99,7 @@ def test_config_mismatch_on_adoption_fails_loudly() -> None:
     bad = _params()
     bad.max_num_batched_tokens = 4096
     try:
-        engine._lwd_dispatch_message(peer, bad)
+        engine._lwd_dispatch_message(peer, bad, LwdExtra())
     except RuntimeError as exc:
         assert "mismatch" in str(exc)
     else:  # pragma: no cover - the check must raise

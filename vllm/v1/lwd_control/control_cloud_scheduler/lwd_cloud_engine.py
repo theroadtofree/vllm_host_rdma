@@ -63,6 +63,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdCloudParamsNotify,
     LwdCloudToEdgeMessage,
     LwdEdgeToCloudMessage,
+    LwdExtra,
     LwdMessage,
     LwdPrefixReadyNotify,
     LwdRangeNotify,
@@ -73,6 +74,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     lwd_decode_structured_outputs,
 )
 from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
+from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.request import Request
 
 # Sleep between retries of a full outbound queue: step metadata must not be
@@ -130,6 +132,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
     """The LWD seams of a cloud engine, shared by both engine bases."""
 
     lwd_scheduler_cls = LwdCloudScheduler
+    lwd_role = "cloud"
     scheduler: LwdCloudScheduler
 
     def __init__(self, *args: Any, lwd_dp_size: int, **kwargs: Any) -> None:
@@ -226,6 +229,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             )
         self._lwd_init_prefix_cache()
         self._lwd_edges: set[LwdPeer] = set()
+        self._lwd_seen_connections: set[LwdConnectionId] = set()
         self._lwd_ledger = LwdCloudLedger(self.scheduler)
         self.scheduler.lwd_hash_block_size = self._lwd_hash_block_size
         prefix_hash_block_size = self._lwd_hash_block_size
@@ -329,23 +333,62 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         local = self.lwd_config.instance.dp[dp_rank]
         return f"tcp://{local.addr}:{port}"
 
-    def _lwd_decode(self, payload: bytes) -> LwdMessage:
+    def _lwd_decode(self, payload: bytes) -> tuple[LwdMessage, LwdExtra]:
         return lwd_decode_edge_to_cloud(payload)
+
+    def _lwd_reset_sidecar_peer(self, connection: LwdConnectionId) -> bool | None:
+        """Reset an idle sidecar connection after a fresh Edge registration."""
+        topology = self.lwd_config.topology
+        host_plane = topology.deployment.data_plane_host
+        if (
+            not topology.is_host_comm
+            or host_plane is None
+            or host_plane.deployment != "sidecar"
+        ):
+            return None
+        try:
+            results = self.model_executor.collective_rpc(
+                "lwd_reset_peer_connection", args=(connection,)
+            )
+        except Exception:
+            lwd_logger.exception(
+                "[LWD][cloud] sidecar peer reset failed for %s", connection
+            )
+            return False
+        reset_count = sum(result is True for result in results)
+        if reset_count != 1:
+            lwd_logger.error(
+                "[LWD][cloud] sidecar peer reset for %s expected one endpoint "
+                "worker, got %d",
+                connection,
+                reset_count,
+            )
+            return False
+        return True
 
     def _lwd_handle_peer_registered(self, peer: LwdPeer) -> None:
         """Engine thread: remember the edge and send it the scheduling
         limits before anything else."""
+        connection = self._lwd_connection_of(peer)
+        is_restart = connection in self._lwd_seen_connections
+        reset_result = self._lwd_reset_sidecar_peer(connection) if is_restart else None
+        if reset_result is False:
+            # Do not hang the next request behind a failed reset: admission
+            # will fail it explicitly. A later fresh session may retry.
+            self._lwd_ledger.failed_connections.add(connection)
+        elif reset_result is True:
+            self._lwd_ledger.failed_connections.discard(connection)
+        self._lwd_seen_connections.add(connection)
         self._lwd_edges.add(peer)
         # A (re)registered edge is a NEW process incarnation: its seqno
         # streams restart from zero, so the connection's old-incarnation
-        # bookkeeping must not gate the new one. _lwd_latest_seqnos kept
-        # the old stream's high-water mark, dropping the new stream's
+        # bookkeeping must not gate the new one. The ledger's latest_seqnos
+        # kept the old stream's high-water mark, dropping the new stream's
         # first RangeNotify as a "duplicate" — the request hung with its
         # UP frame already sent and nothing posted to receive it. (This
         # callback fires only for a fresh registration or a session
         # replacement, never for the same process's retried hellos, so
         # the reset cannot fire on a mere link blip.)
-        connection = self._lwd_connection_of(peer)
         self._lwd_ledger.latest_seqnos.pop(connection, None)
         self._lwd_ledger.pending_seqnos.pop(connection, None)
         self._lwd_send_until_queued(peer, self._lwd_cloud_params)
@@ -356,7 +399,11 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         )
 
     def _lwd_send_until_queued(
-        self, peer: LwdPeer, message: LwdCloudToEdgeMessage
+        self,
+        peer: LwdPeer,
+        message: LwdCloudToEdgeMessage,
+        *,
+        extra: LwdExtra | None = None,
     ) -> None:
         """Retry a full outbound queue until the message is queued; gives up
         with an error once shutdown is requested, so a stalled edge cannot
@@ -365,7 +412,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         the engine: the restarted edge's state is fresh and the stale
         message has no receiver."""
         try:
-            while not self._lwd_send(peer, message):
+            while not self._lwd_send(peer, message, extra=extra):
                 if self.shutdown_state != EngineShutdownState.RUNNING:
                     lwd_logger.error(
                         "[LWD][cloud] %s to edge %s dropped: shutting down "
@@ -382,6 +429,8 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 peer,
             )
             return
+        if isinstance(message, LwdC2eNotify):
+            lwd_observability.count(self._lwd_connection_of(peer), "DOWN", "C2E_SENT")
         _lwd_log_sent_to_edge(peer, message)
 
     def _lwd_prefix_replay_start(self, request: Request, hit_tokens: int) -> int:
@@ -488,6 +537,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         if request_id not in self._lwd_ledger.request_routes:
             # Every legitimate ADD follows a RequestNotify that registered the
             # route; a missing route with no abort tombstone is a wiring bug.
+            # Native API requests have no route either. If one reaches this guard,
+            # the uncaught exception shuts down EngineCore; AsyncLLM rejects such
+            # requests before ADD.
             raise RuntimeError(f"[LWD] ADD without a request route: {request_id}")
         if not self._lwd_prefix_enabled:
             super().add_request(request, request_wave)
@@ -569,7 +621,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 "[LWD][pre-recv] hint MQ missing: pre-recv gate will never open"
             )
 
-    def _lwd_dispatch_message(self, peer: LwdPeer, msg: LwdMessage) -> bool:
+    def _lwd_dispatch_message(
+        self, peer: LwdPeer, msg: LwdMessage, extra: LwdExtra
+    ) -> bool:
         """IO thread: preserve order and hand business messages to the engine."""
         if not isinstance(
             msg,
@@ -580,7 +634,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             ),
         ):
             return False
-        self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, (peer, msg)))
+        self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, (peer, msg, extra)))
         return True
 
     def _handle_client_request(
@@ -598,12 +652,12 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         if (
             request_type == EngineCoreRequestType.WAKEUP
             and isinstance(request, tuple)
-            and len(request) == 2
+            and len(request) == len((LwdPeer, LwdEdgeToCloudMessage, LwdExtra))
             and isinstance(request[0], LwdPeer)
         ):
-            peer, msg = request
+            peer, msg, extra = request
             try:
-                self._lwd_handle_edge_message(peer, msg)
+                self._lwd_handle_edge_message(peer, msg, extra)
             except Exception as exc:
                 lwd_logger.exception(
                     "[LWD][cloud] ingest of %s failed", type(msg).__name__
@@ -613,7 +667,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         super()._handle_client_request(request_type, request)
 
     def _lwd_handle_edge_message(
-        self, peer: LwdPeer, msg: LwdEdgeToCloudMessage
+        self, peer: LwdPeer, msg: LwdEdgeToCloudMessage, extra: LwdExtra
     ) -> None:
         lwd_logger.info(
             "[LWD][cloud] ingest msg=%s seqno=%s",
@@ -621,20 +675,11 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             getattr(msg, "seqno", "-"),
         )
         connection_id = self._lwd_connection_of(peer)
+        if isinstance(msg, LwdRangeNotify):
+            lwd_observability.count(connection_id, "UP", "RANGE_RECEIVED")
         if connection_id in self._lwd_ledger.failed_connections:
             if isinstance(msg, LwdRequestNotify):
-                from vllm.v1.engine import FinishReason
-
-                self._lwd_send_until_queued(
-                    peer,
-                    LwdC2eNotify(
-                        hidden_num_elements=0,
-                        top_id_ths=[[]],
-                        num_accepted_tokens=[0],
-                        req_ids=[msg.request_id],
-                        finish_reasons=[int(FinishReason.ERROR)],
-                    ),
-                )
+                self._lwd_send_error_c2e(peer, msg.request_id, msg.prefix_nonce)
             return
         if isinstance(msg, LwdRangeNotify):
             # Every request id in the batch enters the cloud namespace once.
@@ -656,13 +701,31 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         if isinstance(msg, LwdRequestNotify):
             self._lwd_ledger.retired_routes.pop(canonical_id, None)
             self._lwd_ledger.request_routes[canonical_id] = peer
-            self._lwd_handle_request_notify(msg)
+            self._lwd_handle_request_notify(msg, extra)
         else:
             self._lwd_handle_abort_notify(msg)
 
     def _lwd_connection_of(self, peer: LwdPeer) -> LwdConnectionId:
         return LwdConnectionId(
             peer.instance_id, self.lwd_config.instance_id, peer.dp_rank
+        )
+
+    def _lwd_send_error_c2e(
+        self, peer: LwdPeer, request_id: str, prefix_nonce: int = 0
+    ) -> None:
+        """Settle one Edge request explicitly when no DOWN carrier can exist."""
+        from vllm.v1.engine import FinishReason
+
+        self._lwd_send_until_queued(
+            peer,
+            LwdC2eNotify(
+                hidden_num_elements=0,
+                top_id_ths=[[]],
+                num_accepted_tokens=[0],
+                req_ids=[request_id],
+                finish_reasons=[int(FinishReason.ERROR)],
+                prefix_nonces=[prefix_nonce],
+            ),
         )
 
     def _lwd_apply_topology_increment(self, increment: LwdTopologyIncrement) -> None:
@@ -679,10 +742,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         assert isinstance(plane, LwdCloudControlPlane)
         # In lwd_cluster each cloud engine serves only its own instance's
         # connections (other cloud engines watch the same file and apply
-        # their own). In cloud_share every new connection goes to the
-        # single shared cloud, but a shared cloud with multiple DP ranks
-        # runs one engine per DP: each engine must adopt only its own
-        # DP's connections (the same per-DP filter as __init__), or every
+        # their own). A single shared cloud with multiple DP ranks runs one
+        # engine per DP: each engine must adopt only its own DP's
+        # connections (the same per-DP filter as __init__), or every
         # engine extends worker state with the other DPs' connection ids
         # and the runner's per-edge connection resolution loses
         # uniqueness.
@@ -868,12 +930,15 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             )
         )
 
-    def _lwd_handle_request_notify(self, notify: LwdRequestNotify) -> None:
+    def _lwd_handle_request_notify(
+        self, notify: LwdRequestNotify, extra: LwdExtra
+    ) -> None:
         request_id = notify.request_id
         self._lwd_ledger.prompt_lens[request_id] = notify.num_prompt_tokens
-        if notify.prefix_nonce:
-            self._lwd_ledger.request_nonces[request_id] = notify.prefix_nonce
-        request = self._lwd_build_request(notify)
+        # Zero is a real generation nonce, not an absent value. Always replace
+        # the previous generation before any ERROR/abort path reads the ledger.
+        self._lwd_ledger.request_nonces[request_id] = notify.prefix_nonce
+        request = self._lwd_build_request(notify, extra)
         if request.use_structured_output:
             # This path constructs Request directly and therefore bypasses
             # EngineCore.preprocess_add_request, the native grammar-init hook;
@@ -903,11 +968,16 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         retired = ledger.retired_nonces.get(request_id)
         if request_id in ledger.retired_req_ids and retired == notify.prefix_nonce:
             return
-        if (
-            ledger.request_nonces.get(request_id) is None
-            and retired is None
-            and notify.prefix_nonce != 0
-        ):
+        current = ledger.request_nonces.get(request_id)
+        if current is not None and notify.prefix_nonce != current:
+            lwd_logger.warning(
+                "[LWD][cloud] ignore stale abort for req=%s nonce=%d current=%d",
+                request_id,
+                notify.prefix_nonce,
+                current,
+            )
+            return
+        if current is None and retired is None and notify.prefix_nonce != 0:
             lwd_logger.warning(
                 "[LWD][cloud] ignore abort for unknown generation req=%s nonce=%d",
                 request_id,
@@ -934,7 +1004,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_heartbeat_stop.set()
         super().shutdown()
 
-    def _lwd_build_request(self, req_notify: LwdRequestNotify) -> Request:
+    def _lwd_build_request(
+        self, req_notify: LwdRequestNotify, extra: LwdExtra
+    ) -> Request:
         """Build a placeholder request and adopt the edge's native wire hashes
         for single-instance prefix negotiation."""
         sampling_params = self._lwd_build_sampling_params(req_notify)
@@ -982,8 +1054,8 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 req_notify.reasoning_parser_kwargs
             ),
         )
-        request.lwd_mrope_positions = req_notify.mrope_positions
-        request.lwd_image_placeholder_spans = list(req_notify.image_placeholder_spans)
+        request.lwd_mrope_positions = extra.mrope_positions
+        request.lwd_image_placeholder_spans = list(extra.image_placeholder_spans)
         request.lwd_prefix_nonce = req_notify.prefix_nonce
         request.lwd_wire_hashes_adopted = (
             local_hasher is not None and len(req_notify.block_hashes) == expected
@@ -1266,8 +1338,14 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             request_id
             for request_id, peer in ledger.request_routes.items()
             if self._lwd_connection_of(peer) == connection
+            and request_id not in ledger.retired_req_ids
         ]
         for request_id in request_ids:
+            self._lwd_send_error_c2e(
+                ledger.request_routes[request_id],
+                unwrap_req_id(request_id),
+                ledger.request_nonces.get(request_id, 0),
+            )
             if request_id not in getattr(self.scheduler, "requests", {}):
                 # Same abort-before-ADD race as a plain abort: guard the
                 # queued ADD so it drops instead of resurrecting the request.

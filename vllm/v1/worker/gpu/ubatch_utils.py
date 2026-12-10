@@ -177,6 +177,11 @@ def _slice_input_batch(
         dcp_local_seq_lens=dcp_local_seq_lens,
         num_computed_tokens_np=input_batch.num_computed_tokens_np[req_start:req_stop],
         prefill_len_np=input_batch.prefill_len_np[req_start:req_stop],
+        prompt_len_np=(
+            None
+            if input_batch.prompt_len_np is None
+            else input_batch.prompt_len_np[req_start:req_stop]
+        ),
         num_computed_prefill_tokens_np=input_batch.num_computed_prefill_tokens_np[
             req_start:req_stop
         ],

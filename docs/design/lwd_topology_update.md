@@ -1,7 +1,7 @@
 # LWD Runtime Topology Update — Increment Contract (item 1)
 
-> Elastic scale-out of the host-RoCE `edge_share` scene, reviewed item by
-> item. This document fixes the **increment comparison contract** — the
+> Elastic scale-out of the host-RoCE scenes — `edge_share` and the
+> `lwd_cluster` full-mesh family — reviewed item by item. This document fixes the **increment comparison contract** — the
 > foundation of Phase A (detect). Later items (trigger method, control-plane
 > link addition, data-plane incremental assembly, digest split) extend this
 > document as they are approved.
@@ -12,7 +12,9 @@
 ## 1. Scope and design principle
 
 * **Scope (v1)**: running engines with `data_plane_comm: host` in
-  `edge_share`, `cloud_share` and `lwd_cluster`. The HCCL (device-comm)
+  `edge_share` and in `lwd_cluster` — the one full-mesh family, whose
+  shape (one-edge-one-cloud, N edges × 1 cloud, N × M) follows the
+  instance lists, not the label. The HCCL (device-comm)
   path is untouched: the watch is gated on host comm plus the scene/role
   rules below, and the increment contract itself is pure config-layer
   code.
@@ -28,15 +30,17 @@
 The engine polls the topology file itself; there is no operator signal
 and no separate database:
 
-* **Who polls (2026-11-19: lifted to the shared base, role-aware)**: the
-  **shared side of the scene** — `LwdBaseEngineCore` starts the watch
-  after a successful assembly when
+* **Who polls (2026-11-19: lifted to the shared base, role-aware)**:
+  `LwdBaseEngineCore` starts the watch after a successful assembly when
   `_lwd_topology_watch_enabled()`: the edge engine in `edge_share`
-  (clouds join the running shared engine), the cloud engine in
-  `cloud_share` (edges join the running shared cloud), and **both roles**
-  in `lwd_cluster` (each engine applies only its own instance's
-  connections). The other side of a shared scene starts fresh with the
-  grown yaml and needs no watch. Device comm never watches — the HCCL
+  (clouds join the running shared engine) and **both roles** in
+  `lwd_cluster` (each engine applies only its own instance's
+  connections — in the shared-cloud shape the running cloud adopts
+  the new edges; from one-edge-one-cloud either direction grows and
+  the surviving side is the adopter). The other side of `edge_share`
+  starts fresh with the grown yaml and needs no watch; in
+  `lwd_cluster` a just-added instance watches too, ready for the next
+  increment. Device comm never watches — the HCCL
   path is untouched.
 * **How**: a daemon thread (`lwd-topology-watch`, cadence
   `_LWD_TOPOLOGY_POLL_INTERVAL_S = 1.0s`) stats the file's mtime. A
@@ -77,8 +81,8 @@ rejecting"** until their data-plane link exists (Phase C).
 * Idempotent: a replayed connection id is dropped with a debug log (the
   live session is never disturbed).
 * HCCL neutrality: the queue's only producer is `add_link`; the only
-  caller is the reload handler, gated on
-  `is_host_comm && scene == edge_share`. Device-comm planes never
+  caller is the reload handler, gated on the watch conditions of §2
+  (`is_host_comm` plus the scene/role rules). Device-comm planes never
   enqueue — the base-class drain hook is a no-op by construction.
 
 ### 3.2 Transport
@@ -133,8 +137,9 @@ queue on first submit per `(connection, channel, op)` and the host queue
 resolves its UCX IO by connection — so item 8 (transfer queues) needs
 no work. In `edge_share`, the added cloud is a fresh process reading the
 updated yaml, so its listener, tokens and hint MQs exist from its own
-init. The running cloud in `cloud_share` and each existing cloud in
-`lwd_cluster` instead need the worker RPC and MQ additions in C-2..C-4
+init. A running cloud in `lwd_cluster` — the adopter of any
+cloud-side increment, whatever the shape — instead needs the worker
+RPC and MQ additions in C-2..C-4
 below.
 
 ### 4.2 Layering
@@ -223,23 +228,24 @@ the `edges_num`/`clouds_num` declarations) — while the full
   `diff_topology`'s no-op check keep the FULL digest — they must notice
   every content change; only the frontend comparison narrows.
 
-## 6. cloud_share scale-out plan (2026-11-19 re-analysis)
+## 6. Shared-cloud scale-out plan (2026-11-19 re-analysis)
 
-The elastic chain above grew the shared EDGE. cloud_share is its mirror:
-the running shared CLOUD grows by edges. Re-analysis against this repo
+The elastic chain above grew the shared EDGE. Its mirror is the
+full-mesh family's shared-cloud shape (`lwd_cluster`, N edges × 1
+cloud): the running shared CLOUD grows by edges. Re-analysis against this repo
 (kill corrected item by item — the old session's three: listener token
 registration is already supported by the locked `_routes` on
 `LwdUcxListener` (`register` is callable mid-run; `serve_via` registers
 synchronously); `expected_edge_ids` is real but shrinks to an atomic
 superset swap; the topology digest does not exist in the edge→cloud
 join path at all — the frontend-attach digest is the only one, and
-cloud_share edges do not attach):
+full-mesh edges do not attach (attach is `edge_share`-only):
 
-* **C-1 (this change)**: scene-parameterized contract + the watch lifted
-  to `LwdBaseEngineCore` with the role-aware gate. The cloud engine
-  detects `cloud_share` increments (edges only, links to the existing
-  cloud) and `lwd_cluster` increments affecting its own instance; its
-  apply hook runs C-2..C-4 below.
+* **C-1 (this change)**: the scene-parameterized contract + the watch
+  lifted to `LwdBaseEngineCore` with the role-aware gate. The cloud
+  engine detects `lwd_cluster` increments affecting its own instance —
+  edges only, links to the existing cloud, in the shared-cloud shape;
+  its apply hook runs C-2..C-4 below.
 * **C-2**: `LwdCloudControlPlane.allow_edge(edge_id)` — an atomic
   frozenset superset swap on the handshake's allowlist — wired from the
   cloud's `_lwd_apply_topology_increment`. Late-edge HELLOs then
@@ -298,8 +304,8 @@ not refusal. A refusal leaves the connection control-plane only for a
 later increment to retry.
 
 **C-4 detail (2026-11-19)**: the hint/done MQ pair for a late edge —
-the ONE genuinely new mechanism of the cloud_share chain (in
-edge_share, a new cloud is a fresh process whose MQs exist from its
+the ONE genuinely new mechanism of the cloud-side adoption chain (in
+`edge_share`, a new cloud is a fresh process whose MQs exist from its
 own init):
 
 * **Engine** (`_lwd_wire_runtime_hint_mq`): `create_hint_mq`,
@@ -320,7 +326,8 @@ own init):
   in C, a Python-level iteration would raise). This also closes the
   latent P1-family risk for the STARTUP connections' dict.
 
-Acceptance: 1-edge cloud_share running → grow the cloud host's yaml to
+Acceptance: a 1-edge `lwd_cluster` deployment (one edge, one cloud)
+running → grow the cloud host's yaml to
 2 edges → launch edge 1 → the cloud's watch fires, the edge registers,
 its UCX pair builds on the shared listener → requests through edge 1
 serve, edge 0 never drops.
@@ -358,9 +365,11 @@ instance_id`); edge_share's shared engine must NOT filter — its
 startup `lwd_config.connections` cannot contain the logical edges the
 increment adds (the startup topology remains the diff baseline and never
 advances), so a snapshot-based filter dropped exactly the connections
-the scale-out was supposed to add. `cloud_share` edges never watch; the
-cloud side's instance filter (`cloud_id == instance_id`) was already
-correct, and `lwd_cluster` clouds use the same filter.
+the scale-out was supposed to add. The filter is symmetric — the cloud
+side's `cloud_id == instance_id` was already correct — and covers
+every `lwd_cluster` shape; in the full-mesh family both roles watch,
+so an edge sees its own cloud additions through the same instance
+filter.
 
 Acceptance: 2-edge 1-cloud lwd_cluster running → grow to 2 clouds →
 launch cloud 1 → each edge's watch fires, the control plane and data
@@ -385,8 +394,8 @@ into it.
 ## 7. Processing order (caller flow, Phase A)
 
 ```text
-trigger (host comm; the shared side of the scene — the edge engine in
-         edge_share, the cloud engine in cloud_share)
+trigger (host comm; the edge engine in edge_share, both roles in
+         lwd_cluster)
 → LwdTopology.from_file(path)   # parse + the FULL standard validation
                                   # (scene shape, port uniqueness, count
                                   # consistency, contiguous ids, link
@@ -405,11 +414,11 @@ messages.
 
 | Rule | Content | Why |
 | --- | --- | --- |
-| R0 | the scene stays the same. `edge_share`, `cloud_share` and `lwd_cluster` have runtime-update semantics; only `single_instance` increments are refused with "no runtime-update semantics; restart the engine" | a same-shape `single_instance` file parses clean, so the scene must be compared explicitly |
+| R0 | the scene stays the same. `edge_share` and `lwd_cluster` — the one full-mesh family covering one-edge-one-cloud, shared-cloud (N edges × 1 cloud) and many-by-many — both have runtime-update semantics; a scene flip is refused with `scene changed: X -> Y; restart the engine to change its plan` | a one-edge-one-cloud file is shape-valid under BOTH scenes, so the scene must be compared explicitly |
 | R1 | global blocks frozen: `deployment` (minus `edges_num`/`clouds_num`, which follow the added instances), `feature_ctrl`, `control_plane`. **`qos` is exempt by deployment guarantee, not by code** (2026-11-18 review decision) | they size the realized pools (`up_buffer_size`), seed channel scrambling (`feature_ctrl.scramble`) and configure the control plane — none can be applied retroactively |
 | R2 | every realized instance survives byte-identical — dp list and coordination block included, with **no exemption**. The old `control_url_map` exemption is retired: that field is rejected at parse time, and a new cloud carries its own `coord_url` / `coord_port`, so adding it requires no edit to an existing edge | pins every realized connection; rules out shrink and mid-flight renumbering |
 | R3 | links are addition-only | a swap of realized links is a change |
-| R4 | the addition shape is the scene's (2026-11-19): **edge_share** adds whole instance pairs (2026-11-18 review decision) and a new link may not cross old and new instances; **cloud_share** adds edges only, and every new link MUST cross — new edge → the existing cloud, per the full-mesh scene; **lwd_cluster** permits edge and/or cloud additions and relies on standard full-mesh validation | each scene's "who joins the running process" differs; the standard scene validation enforces the link shape, and the shared-scene diff asserts it for a pointed message |
+| R4 | the addition shape is the scene's: **edge_share** adds whole instance pairs (2026-11-18 review decision) and a new link may not cross old and new instances (one-to-one); **lwd_cluster** adds either role — edge and/or cloud — from any starting shape (one-edge-one-cloud grows to 2E1C or 1E2C alike) and relies on standard full-mesh validation | each scene's "who joins the running process" differs; edge_share needs the pointed no-cross check, the full-mesh family needs none beyond standard validation |
 
 Ids are append-only by construction: layout validation requires instance
 ids unique and contiguous from 0, so a valid addition can only append the
@@ -457,7 +466,7 @@ touched but its semantics did not change; the digest fast path catches it).
 Pattern `[LWD] topology update rejected: <rule>: <detail>`:
 
 ```text
-scene changed: edge_share -> single_instance
+scene changed: edge_share -> lwd_cluster; restart the engine to change its plan
 global block changed: deployment.api_bind_base_port: 61000 -> 62000
 global block changed: feature_ctrl.enable_early_recv: False -> True
 existing instance modified: cloud 0.dp[0].ctrl_port: 5550 -> 5599
@@ -470,8 +479,9 @@ new link crosses old and new instances: edge 2 - cloud 0
 ## 12. Tests
 
 `tests/config/lwd/test_topology_update.py` — no-op (digest fast
-path, deepcopy), edge_share pair additions, cloud_share edge additions,
-scene support/change, frozen deployment / feature_ctrl, qos exemption,
+path, deepcopy), edge_share pair additions, shared-cloud edge additions
+(including one-edge-one-cloud growing to 2E1C), scene change
+rejection, frozen deployment / feature_ctrl, qos exemption,
 strict R2 with no retired-field exemption, existing instance and
 coordination modification, shrink, link swap, id gap at parse, frontend
 digest stability, and parse-before-diff ordering.

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
+
+import numpy as np
 import pytest
 import torch
 from transformers import PreTrainedConfig
@@ -18,6 +21,12 @@ from vllm.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
 )
+from vllm.v1.core.sched.output import (
+    CachedRequestData,
+    NewRequestData,
+    SchedulerOutput,
+)
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.lwd.model_runner import (
     LwdCloudModelRunnerV2,
     _validate_lwd_v2_config,
@@ -30,7 +39,7 @@ from vllm.v1.worker.worker_base import WorkerBase
 
 class _EmbeddingModel(torch.nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return input_ids.to(torch.bfloat16)
+        return input_ids.to(torch.bfloat16).unsqueeze(-1).repeat(1, 2)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states * 2
@@ -39,6 +48,41 @@ class _EmbeddingModel(torch.nn.Module):
 class _CustomStateModel(_EmbeddingModel):
     def get_model_state_cls(self) -> type[DefaultModelState]:
         return DefaultModelState
+
+
+class _PromptStage:
+    def __init__(self, received: int, hidden_size: int = 2) -> None:
+        self.received = received
+        self.hidden_size = hidden_size
+        self.host = torch.zeros(received * hidden_size, dtype=torch.bfloat16)
+        self.consumed = 0
+
+    def take_req(self, req_id: str) -> "_PromptStage":
+        return self
+
+    def segment_for(self, req_id: str, n_rows: int) -> tuple[int, int, int]:
+        return self.consumed * self.hidden_size, n_rows * self.hidden_size, 0
+
+    def consume(self, req_id: str, n_rows: int) -> None:
+        self.consumed += n_rows
+
+    def consumed_rows(self, req_id: str) -> int:
+        return self.consumed
+
+    def recv_rows(self, req_id: str) -> int:
+        return self.received
+
+    def rewind_consumed(self, req_id: str, to_rows: int) -> bool:
+        if to_rows < 0 or to_rows > self.consumed:
+            raise ValueError("rewind target outside consumed rows")
+        self.consumed = to_rows
+        return True
+
+    def skip_consumed(self, req_id: str, to_rows: int) -> bool:
+        if to_rows < self.consumed or to_rows > self.received:
+            raise ValueError("skip target outside arrival window")
+        self.consumed = to_rows
+        return True
 
 
 def _model_config(tmp_path, model_type: str = "qwen3") -> ModelConfig:
@@ -53,6 +97,31 @@ def _model_config(tmp_path, model_type: str = "qwen3") -> ModelConfig:
     )
     hf_config.save_pretrained(tmp_path)
     return ModelConfig(model=str(tmp_path), enable_prompt_embeds=True, max_model_len=16)
+
+
+def _new_request_output(req_id: str, computed: int) -> SchedulerOutput:
+    prompt_token_ids = [0, 1, 2, 3]
+    new_request = NewRequestData(
+        req_id=req_id,
+        prompt_token_ids=prompt_token_ids,
+        mm_features=[],
+        sampling_params=None,
+        pooling_params=None,
+        block_ids=([],),
+        num_computed_tokens=computed,
+        lora_request=None,
+        prefill_token_ids=prompt_token_ids,
+    )
+    return SchedulerOutput(
+        scheduled_new_reqs=[new_request],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_scheduled_tokens={req_id: 2},
+        total_num_scheduled_tokens=2,
+        scheduled_spec_decode_tokens={},
+        scheduled_encoder_inputs={},
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+    )
 
 
 def _dspark_config(tmp_path) -> VllmConfig:
@@ -194,3 +263,121 @@ def test_lwd_runner_binds_prompt_stage_with_torch_global_rank(
     runner.load_model(model=runner.model)
 
     assert runner.model_state.lwd_input_assembler._local_rank == 0
+
+
+@pytest.mark.parametrize(
+    ("consumed", "computed"),
+    [(3, 0), (1, 2)],
+    ids=["preemption-rewind", "prefix-readmission-skip"],
+)
+def test_lwd_runner_aligns_resumed_new_request(
+    tmp_path, distributed_runtime, consumed: int, computed: int
+) -> None:
+    config = VllmConfig(model_config=_model_config(tmp_path))
+    runner = LwdCloudModelRunnerV2(config, torch.device("cpu"))
+    runner.model = _EmbeddingModel()
+    runner.worker = WorkerBase(
+        vllm_config=config,
+        local_rank=0,
+        rank=0,
+        distributed_init_method="",
+    )
+    runner.load_model(model=runner.model)
+    stage = _PromptStage(received=4)
+    runner.model_state.bind_lwd_prompt_stage(stage, runner._lwd_request_connection)
+    scheduler_output = _new_request_output("r1", computed)
+
+    stage.consume("r1", consumed)
+    runner.req_states.add_request(
+        req_id="r1",
+        prompt_len=4,
+        all_token_ids=[0, 1, 2, 3],
+        num_computed_tokens=computed,
+        max_tokens=1,
+    )
+    runner.update_requests(scheduler_output)
+
+    assert stage.consumed_rows("r1") == computed
+
+
+def test_lwd_resume_uses_prompt_boundary_for_remote_rows(
+    tmp_path, distributed_runtime
+) -> None:
+    config = VllmConfig(model_config=_model_config(tmp_path))
+    runner = LwdCloudModelRunnerV2(config, torch.device("cpu"))
+    runner.model = _EmbeddingModel()
+    runner.worker = WorkerBase(
+        vllm_config=config,
+        local_rank=0,
+        rank=0,
+        distributed_init_method="",
+    )
+    runner.load_model(model=runner.model)
+    stage = _PromptStage(received=4)
+    stage.host.copy_(torch.arange(1, 9, dtype=torch.bfloat16))
+    runner.model_state.bind_lwd_prompt_stage(stage, runner._lwd_request_connection)
+    runner.req_states.add_request(
+        req_id="r1",
+        prompt_len=4,
+        all_token_ids=[0, 1, 2, 3, 7],
+        num_computed_tokens=0,
+        max_tokens=1,
+    )
+    req_index = runner.req_states.req_id_to_index["r1"]
+    batch = InputBatch.make_dummy(1, 4, runner.input_buffers)
+    batch = replace(
+        batch,
+        req_ids=["r1"],
+        idx_mapping=torch.tensor([req_index]),
+        idx_mapping_np=np.array([req_index], dtype=np.intp),
+        num_scheduled_tokens=np.array([4], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 4]),
+        query_start_loc_np=np.array([0, 4], dtype=np.int32),
+        seq_lens=torch.tensor([4]),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+        prefill_len_np=np.array([5], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([0], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        has_prefill=True,
+    )
+
+    inputs_embeds = runner.model_state.prepare_inputs_embeds(
+        {}, batch, runner.req_states
+    )
+
+    assert inputs_embeds.view(4, 2).tolist() == stage.host.view(4, 2).tolist()
+    assert stage.consumed_rows("r1") == 4
+    assert runner.model_state.next_prompt_embeds[req_index].tolist() == [0.0, 0.0]
+
+    next_step = SchedulerOutput.make_empty()
+    next_step.scheduled_cached_reqs = CachedRequestData(
+        req_ids=["r1"],
+        resumed_req_ids=set(),
+        new_token_ids=[],
+        all_token_ids={},
+        new_block_ids=[None],
+        num_computed_tokens=[4],
+        num_output_tokens=[1],
+    )
+    next_step.num_scheduled_tokens = {"r1": 1}
+    next_step.total_num_scheduled_tokens = 1
+    runner.update_requests(next_step)
+    runner.input_buffers.input_ids[0] = 7
+    batch = replace(
+        batch,
+        num_scheduled_tokens=np.array([1], dtype=np.int32),
+        num_tokens=1,
+        num_tokens_after_padding=1,
+        query_start_loc=torch.tensor([0, 1]),
+        query_start_loc_np=np.array([0, 1], dtype=np.int32),
+        seq_lens=torch.tensor([5]),
+        num_computed_tokens_np=np.array([4], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([4], dtype=np.int32),
+    )
+
+    inputs_embeds = runner.model_state.prepare_inputs_embeds(
+        {}, batch, runner.req_states
+    )
+
+    assert inputs_embeds.tolist() == [[7.0, 7.0]]
+    assert stage.consumed_rows("r1") == 4

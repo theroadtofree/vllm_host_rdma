@@ -120,7 +120,6 @@ class LwdCloudScheduler(LwdBaseScheduler):
             out = self._lwd_schedule(decode_ids)
         if windows:
             self._lwd_verify_w2(out, windows, decode_exact)
-            self._lwd_warn_under_scheduled(out, windows)
         self._lwd_attach_request_metadata(out)
         self._lwd_attach_abort_notice(out)
         return out
@@ -137,7 +136,29 @@ class LwdCloudScheduler(LwdBaseScheduler):
         ]
 
     def _lwd_compute_decode_consumption(self, decode_ids: list[str]) -> int:
-        """Mirror native decode guards and placeholder accounting exactly."""
+        """Mirror native decode guards and placeholder accounting exactly.
+
+        The one native term no static mirror can know is the spec-decode
+        padding of a decode admission: native pads ``num_new_tokens == 1``
+        to ``1 + num_spec_tokens`` by queue order (waiting-path spec
+        padding), and an undercount here shrinks the dispatch budget cap by
+        exactly that padding -- cutting the last rows off a freshly
+        dispatched prefill window and then starving the tail chunk to zero
+        for consecutive steps (observed: want=2/24 got=0 while the big
+        window was cut by the same amount). An overcount is harmless: the
+        cap only loosens, and ``lwd_window_cap`` still clamps every window
+        request to its arrived rows, so the padding is counted whenever it
+        may apply.
+
+        The eligibility guard must use the step number native is about to
+        execute, not the last one: this mirror runs before native's
+        ``schedule()`` increments ``current_step``, while native's running
+        loop checks after. With the V2 runner's decode stagger
+        (``next_decode_eligible_step = step + pp_size`` after every decode
+        step, pp_size == 1), comparing against the stale step excluded
+        every active decode request every step -- a deficit of 2 rows per
+        decode request that came straight off the prefill windows.
+        """
         decode_exact = 0
         for request_id in decode_ids:
             request = self.requests[request_id]
@@ -148,14 +169,24 @@ class LwdCloudScheduler(LwdBaseScheduler):
                 >= request.num_prompt_tokens + request.max_tokens
             ):
                 continue
-            if self.current_step < request.next_decode_eligible_step:
+            if self.current_step + 1 < request.next_decode_eligible_step:
                 continue
+            consumption = (
+                request.num_tokens_with_spec
+                + placeholders
+                - request.num_computed_tokens
+            )
+            if (
+                consumption == 1
+                and self.num_spec_tokens > 0
+                and self.num_sampled_tokens_per_step > 0
+                and self.dynamic_sd_lookup is None
+            ):
+                consumption += self.num_spec_tokens
             decode_exact += max(
                 0,
                 min(
-                    request.num_tokens_with_spec
-                    + placeholders
-                    - request.num_computed_tokens,
+                    consumption,
                     self.max_model_len
                     - self.num_sampled_tokens_per_step
                     - request.num_computed_tokens,
@@ -344,23 +375,6 @@ class LwdCloudScheduler(LwdBaseScheduler):
                     f"lookahead={lookahead}, decode_exact={decode_exact}"
                 )
 
-    @staticmethod
-    def _lwd_warn_under_scheduled(
-        out: SchedulerOutput, windows: list[_LwdPrefillWindow]
-    ) -> None:
-        requested = sum(window.num_rows for window in windows)
-        scheduled = sum(
-            out.num_scheduled_tokens.get(window.request.request_id, 0)
-            for window in windows
-        )
-        if scheduled < requested:
-            lwd_logger.warning(
-                "[cloud-sched] native under-scheduled prefill=%d < windows=%d; "
-                "the remainder is retried next step",
-                scheduled,
-                requested,
-            )
-
     def _lwd_attach_request_metadata(self, out: SchedulerOutput) -> None:
         """Hand the whole-request values the edge announced to the runner."""
         for data in out.scheduled_new_reqs:
@@ -461,9 +475,14 @@ class LwdCloudScheduler(LwdBaseScheduler):
         self._lwd_cleanup_arrivals(engine_core_outputs)
         carriers = getattr(model_runner_output, "lwd_down_carriers", None)
         if carriers:
+            committed = {
+                out.request_id: len(out.new_token_ids)
+                for outputs in engine_core_outputs.values()
+                for out in outputs.outputs
+            }
             for carrier in carriers:
                 self._lwd_append_carrier_c2e(
-                    carrier[:4], engine_core_outputs, nonce_snapshot
+                    carrier[:4], engine_core_outputs, nonce_snapshot, committed
                 )
         elif LwdControlDiag.disable_down_enabled():
             self._lwd_append_diag_c2e(engine_core_outputs, nonce_snapshot)
@@ -489,13 +508,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
         carrier: LwdDownCarrier,
         engine_core_outputs: dict[int, EngineCoreOutputs],
         nonce_snapshot: dict[str, int],
+        committed: dict[str, int],
     ) -> None:
         meta = self._lwd_carrier_to_meta(carrier)
-        committed = {
-            out.request_id: len(out.new_token_ids)
-            for outputs in engine_core_outputs.values()
-            for out in outputs.outputs
-        }
         meta.num_accepted_tokens = [committed.get(rid, 0) for rid in meta.req_ids]
         LwdControlDiag.cloud_step(self, meta, engine_core_outputs)
         finish_reasons = self._lwd_c2e_finish_reasons(meta.req_ids, engine_core_outputs)

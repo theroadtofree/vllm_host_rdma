@@ -20,7 +20,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import (
     LwdRunnerKind,
     lwd_edge_identity,
 )
-from vllm.v1.lwd_control.lwd_comm.lwd_messages import LWD_MESSAGE_VERSION
 
 
 class LwdHandshakeError(RuntimeError):
@@ -184,11 +183,6 @@ class LwdCloudHandshake:
             return (
                 f"link protocol version {hello.link_version} != cloud "
                 f"{LWD_LINK_PROTOCOL_VERSION}"
-            )
-        if hello.message_version != LWD_MESSAGE_VERSION:
-            return (
-                f"message version {hello.message_version} != cloud "
-                f"{LWD_MESSAGE_VERSION}"
             )
         if hello.dp_rank != self._dp_rank:
             return (

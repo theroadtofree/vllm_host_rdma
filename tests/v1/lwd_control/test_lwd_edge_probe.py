@@ -52,9 +52,7 @@ def _config(prefix_enabled: bool) -> SimpleNamespace:
                 probe_timeout=1.0,
                 tenant_key_file=None,
             ),
-            topology=SimpleNamespace(
-                deployment=SimpleNamespace(scene="single_instance")
-            ),
+            topology=SimpleNamespace(deployment=SimpleNamespace(scene="lwd_cluster")),
             instance_id=0,
         ),
         cache_config=SimpleNamespace(

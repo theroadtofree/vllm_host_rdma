@@ -14,13 +14,11 @@ from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import (
     LwdLinkHello,
     LwdLinkReject,
 )
-from vllm.v1.lwd_control.lwd_comm.lwd_messages import LWD_MESSAGE_VERSION
 
 
 def _hello(edge_id: int, *, session: str = "s1", dp_rank: int = 0) -> LwdLinkHello:
     return LwdLinkHello(
         link_version=LWD_LINK_PROTOCOL_VERSION,
-        message_version=LWD_MESSAGE_VERSION,
         instance_id=edge_id,
         dp_rank=dp_rank,
         dp_size=1,

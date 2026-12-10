@@ -17,9 +17,13 @@ from vllm.v1.lwd_control.control_scheduler.lwd_base_engine import LwdBaseEngineC
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LWD_SAMPLING_DEFAULTS,
     LwdAbortNotify,
+    LwdExtra,
     LwdRequestNotify,
 )
-from vllm.v1.lwd_control.lwd_model.lwd_model_family import LwdMropeModelFamily
+from vllm.v1.lwd_control.lwd_model.lwd_model_family import (
+    LwdMropeModelFamily,
+    LwdRequestMetadata,
+)
 
 DP0 = LwdConnectionId(0, 0, 0)
 DP1 = LwdConnectionId(0, 0, 1)
@@ -145,9 +149,8 @@ def test_range_leaves_mrope_bytes_empty_and_full_prompt_is_read_only() -> None:
 
     assert built is not None
     items, _, _, _, _ = built
-    assert items[0].has_mrope
+    assert items[0].extra == LwdExtra(has_mrope=True)
     assert items[0].prefix_nonce == 11
-    assert items[0].mrope_positions == b""
     assert scheduler.lwd_mrope_positions("r1") == b"full-prompt"
 
 
@@ -202,11 +205,18 @@ def test_engine_sends_abort_to_original_dp(monkeypatch) -> None:
 
 def test_engine_request_notify_uses_scheduler_full_mrope_bytes() -> None:
     engine = object.__new__(LwdEdgeEngineCore)
-    engine.scheduler = SimpleNamespace(lwd_mrope_positions=lambda _: b"full-prompt")
+    engine.scheduler = SimpleNamespace(
+        lwd_model_family=SimpleNamespace(
+            request_metadata=lambda _: LwdRequestMetadata()
+        ),
+        lwd_mrope_positions=lambda _: b"full-prompt",
+    )
     engine._lwd_probe_chains = {}
     engine.lwd_config = SimpleNamespace(coordination=None)
     sent = []
-    engine._lwd_send_to_cloud = lambda dp_idx, msg: sent.append((dp_idx, msg))
+    engine._lwd_send_to_cloud = lambda dp_idx, msg, *, extra: sent.append(
+        (dp_idx, msg, extra)
+    )
     sampling_params = SimpleNamespace(
         **dict(LWD_SAMPLING_DEFAULTS),
         eos_token_id=99,
@@ -225,7 +235,7 @@ def test_engine_request_notify_uses_scheduler_full_mrope_bytes() -> None:
     engine._lwd_notify_request(DP0, request)
 
     assert len(sent) == 1
-    dp_idx, message = sent[0]
+    dp_idx, message, extra = sent[0]
     assert dp_idx == DP0
     assert isinstance(message, LwdRequestNotify)
-    assert message.mrope_positions == b"full-prompt"
+    assert extra.mrope_positions == b"full-prompt"

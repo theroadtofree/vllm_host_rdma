@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -51,13 +53,13 @@ class _PromptStage:
         return True
 
 
-def _view(computed: int, scheduled: int, prefill_len: int) -> LwdCloudBatchView:
+def _view(computed: int, scheduled: int, prompt_len: int) -> LwdCloudBatchView:
     return LwdCloudBatchView(
         req_ids=["r1"],
         idx_mapping_np=np.array([0]),
         num_scheduled_tokens=np.array([scheduled], dtype=np.int32),
         num_computed_tokens_np=np.array([computed], dtype=np.int32),
-        prefill_len_np=np.array([prefill_len], dtype=np.int32),
+        prompt_len_np=np.array([prompt_len], dtype=np.int32),
         query_start_loc_np=np.array([0, scheduled], dtype=np.int32),
     )
 
@@ -175,3 +177,80 @@ def test_align_consumed_does_not_skip_past_prompt() -> None:
     assembler.align_consumed(_view(6, 1, 4))
 
     assert stage.consumed == 4
+
+
+class _StreamEvent:
+    def __init__(self) -> None:
+        self.synchronized = False
+
+    def record(self, stream=None) -> None:
+        return None
+
+    def synchronize(self) -> None:
+        self.synchronized = True
+
+
+class _Stream:
+    def __init__(self) -> None:
+        self.waited_events = []
+        self.allocation_events = []
+
+    def wait_event(self, event) -> None:
+        self.waited_events.append(event)
+
+    def record_event(self):
+        event = _StreamEvent()
+        self.allocation_events.append(event)
+        return event
+
+
+def test_window_allocation_events_gate_first_h2d_and_resize() -> None:
+    stage = _PromptStage(torch.arange(1, 21, dtype=torch.bfloat16), 2)
+    assembler = LwdCloudInputAssembler(
+        device=torch.device("cuda"),
+        hidden_size=2,
+        max_num_tokens=4,
+        enable_lookahead=False,
+        prompt_stage=stage,
+    )
+    compute_stream = _Stream()
+    copy_stream = _Stream()
+    original_empty = torch.empty
+
+    def empty_on_cpu(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return original_empty(*args, **kwargs)
+
+    with (
+        patch("torch.cuda.Stream", return_value=copy_stream),
+        patch("torch.cuda.stream", return_value=nullcontext()),
+        patch("torch.cuda.current_stream", return_value=compute_stream),
+        patch("torch.cuda.Event", side_effect=_StreamEvent),
+        patch("torch.empty", side_effect=empty_on_cpu),
+    ):
+        first_embeds = torch.zeros((4, 2), dtype=torch.bfloat16)
+        assembler.stage_prompt_window(
+            _view(0, 4, 4),
+            first_embeds,
+            torch.zeros((1, 2), dtype=torch.bfloat16),
+        )
+        second_embeds = torch.zeros((6, 2), dtype=torch.bfloat16)
+        assembler.stage_prompt_window(
+            _view(4, 6, 10),
+            second_embeds,
+            torch.zeros((1, 2), dtype=torch.bfloat16),
+        )
+
+    allocated = compute_stream.allocation_events
+    assert len(allocated) == 2
+    assert copy_stream.waited_events == allocated
+    assert allocated[0].synchronized
+    assert first_embeds.tolist() == [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]
+    assert second_embeds.tolist() == [
+        [9.0, 10.0],
+        [11.0, 12.0],
+        [13.0, 14.0],
+        [15.0, 16.0],
+        [17.0, 18.0],
+        [19.0, 20.0],
+    ]

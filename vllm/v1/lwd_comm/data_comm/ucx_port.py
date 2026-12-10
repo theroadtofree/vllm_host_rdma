@@ -41,9 +41,8 @@ from typing import Any, Protocol
 from vllm.logger import init_logger
 from vllm.v1.lwd_comm.data_comm import ucx_channel as _backend
 from vllm.v1.lwd_comm.data_comm import ucx_shm as _shm
-from vllm.v1.lwd_comm.data_comm.ucx_channel import (
-    LwdUcxConfig,
-)
+from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxChannel, LwdUcxConfig
+from vllm.v1.lwd_observability import lwd_observability
 
 logger = init_logger(__name__)
 
@@ -60,8 +59,7 @@ class LwdUcxTransportPort(Protocol):
         ...
 
     def release_staging(self, blk: Any) -> None:
-        """Return a staging block (error path; the normal path returns it
-        on send completion)."""
+        """Return the acquired staging handle on completion or submission failure."""
         ...
 
     def send(
@@ -189,8 +187,16 @@ def _ctl_connect_or_spawn(ctl_sock: str) -> _pysocket.socket:
             s.sendall(b'{"cmd": "PING"}\n')
             data = s.recv(65536)
             reply = json.loads(data.split(b"\n", 1)[0]) if data else {}
-            if not reply.get("ok") or int(reply.get("proto", 0)) < 2:
+            if (
+                not reply.get("ok")
+                or int(reply.get("proto", 0)) != _shm.PROTOCOL_VERSION
+            ):
                 s.close()
+                if reply.get("sessions"):
+                    raise RuntimeError(
+                        "UCX sidecar protocol mismatch with active sessions; "
+                        "stop the existing engines and sidecar before upgrading"
+                    )
                 _kill_stale_daemon(ctl_sock)
                 return None
             return s
@@ -263,7 +269,7 @@ class _PortOp:
         "error",
         "_cb",
         "block_idx",
-        "_stg_idx",
+        "_staging",
         "_recycle_evt",
         "_recycle_t0",
         "_fin",
@@ -276,7 +282,7 @@ class _PortOp:
         self.error: BaseException | None = None
         self._cb = cb
         self.block_idx = -1  # recv block index (set on cpl; release basis)
-        self._stg_idx = -1  # send staging block index (release on done)
+        self._staging: _ShmStaging | None = None
         self._recycle_evt: Any = None
         self._recycle_t0 = 0.0
         self._fin = False
@@ -332,7 +338,6 @@ class _ShmStaging:
         "t_disp",
         "nbytes",
         "_port",
-        "_released",
     )
 
     def __init__(
@@ -350,12 +355,9 @@ class _ShmStaging:
         self.t_disp = 0.0
         self.nbytes = 0
         self._port = port
-        self._released = False
 
     def release(self) -> None:
-        if not self._released:
-            self._released = True
-            self._port.release_staging(self)
+        self._port.release_staging(self)
 
 
 class LwdUcxDaemonPort:
@@ -382,6 +384,7 @@ class LwdUcxDaemonPort:
         self._ready = threading.Event()
         self._staging_cond = threading.Condition()
         self._free_staging: list[int] = []
+        self._leased_staging: dict[int, _ShmStaging] = {}
         self._ops: dict[int, _PortOp] = {}  # op_id -> op
         self._pending_recycle: list[_PortOp] = []
         self._rel_retry: list[int] = []  # recv blocks to release again
@@ -415,7 +418,7 @@ class LwdUcxDaemonPort:
             "pool_staging": cfg.pool_staging,
             # QoS travels with the attach: the daemon owns the channel, so it
             # must inject IB_TRAFFIC_CLASS/IB_SL and mark the handshake TOS
-            # itself. Optional keys: an older daemon simply ignores them.
+            # itself. Protocol versioning prevents a mixed-version daemon.
             "traffic_class": cfg.traffic_class,
             "sl": cfg.sl,
         }
@@ -494,17 +497,21 @@ class LwdUcxDaemonPort:
             with self._staging_cond:
                 if self._free_staging:
                     idx = self._free_staging.pop()
-                    return _ShmStaging(self._require_seg(), idx, self)
+                    block = _ShmStaging(self._require_seg(), idx, self)
+                    self._leased_staging[idx] = block
+                    return block
                 if self._stopped:
                     raise RuntimeError("staging wait aborted (shutdown)")
                 self._staging_cond.wait(timeout=0.05)
 
-    def release_staging(self, blk: Any) -> None:
-        """Engine-side release entry (error path; normally done by
-        SEND_DONE)."""
+    def release_staging(self, blk: _ShmStaging) -> None:
+        """Recycle this lease once, even if the callback runs after reallocation."""
         with self._staging_cond:
+            if self._leased_staging.get(blk.index) is not blk:
+                return
+            del self._leased_staging[blk.index]
             self._free_staging.append(blk.index)
-            self._staging_cond.notify_all()
+            self._staging_cond.notify()
 
     def send(
         self, tag: int, addr: int, size: int, *, ref: Any = None, cb: Any = None
@@ -513,11 +520,16 @@ class LwdUcxDaemonPort:
             raise RuntimeError("daemon port closed")
         idx = self._staging_index_of(addr)
         op = _PortOp(tag, cb=cb)
-        op._stg_idx = idx
+        with self._staging_cond:
+            op._staging = self._leased_staging[idx]
         op_id = self._next_op_id
         self._next_op_id += 1
         self._ops[op_id] = op
-        self._cmd(_shm.CMD_SEND, tag=tag, block_idx=idx, size=size, op_id=op_id)
+        try:
+            self._cmd(_shm.CMD_SEND, tag=tag, block_idx=idx, size=size, op_id=op_id)
+        except Exception:
+            self._ops.pop(op_id, None)
+            raise
         return op
 
     def recv(self, tag: int, *, cb: Any = None) -> _PortOp:
@@ -549,6 +561,7 @@ class LwdUcxDaemonPort:
 
     def fail(self, reason: BaseException | str) -> None:
         logger.error("[ucx-port] fail: %s", reason)
+        lwd_observability.request_snapshot(f"UCX_DAEMON_FAILURE {reason}")
         if not self._stopped:
             self._cmd(_shm.CMD_FAIL)
 
@@ -622,10 +635,20 @@ class LwdUcxDaemonPort:
             if ready:
                 try:
                     if not os.read(self._wake_engine_r, 64):
+                        if self._stopped:
+                            return
                         self._stopped = True  # daemon-side session teardown (EOF)
+                        lwd_observability.request_snapshot(
+                            "UCX_DAEMON_FAILURE session EOF"
+                        )
                         return
-                except OSError:
+                except OSError as exc:
+                    if self._stopped:
+                        return
                     self._stopped = True
+                    lwd_observability.request_snapshot(
+                        f"UCX_DAEMON_FAILURE dispatch error: {exc!r}"
+                    )
                     return
             while True:
                 cpl = self._require_seg().cpl_get()
@@ -652,10 +675,11 @@ class LwdUcxDaemonPort:
             op = self._ops.pop(op_id, None)
             if op is None:
                 return
-            if op._stg_idx >= 0:
-                with self._staging_cond:
-                    self._free_staging.append(op._stg_idx)
-                    self._staging_cond.notify_all()
+            if op._staging is not None:
+                # Preserve automatic recycling for polling callers. The
+                # Ascend callback may also return this exact lease.
+                op._staging.release()
+                op._staging = None
             op._finish(size=size, err=err)
         elif kind == _shm.CPL_RECV_DONE:
             op = self._ops.pop(op_id, None)
@@ -718,7 +742,7 @@ class LwdUcxDaemonPort:
     def _try_release(self, block_idx: int) -> bool:
         """Try to return a recv block; False on failure (full ring etc.),
         retried by the caller."""
-        if block_idx < 0 or self._seg is None or self._stopped:
+        if self._seg is None or not 0 <= block_idx < self._seg.n_recv or self._stopped:
             return True  # nothing to return (treated as done)
         try:
             self._cmd(_shm.CMD_RECV_RELEASE, block_idx=block_idx)

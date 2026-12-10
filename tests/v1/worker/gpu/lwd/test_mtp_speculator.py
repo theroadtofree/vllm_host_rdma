@@ -31,6 +31,7 @@ def _batch(computed: int) -> InputBatch:
         seq_lens=torch.tensor([computed + 3]),
         num_computed_tokens_np=np.array([computed], dtype=np.int32),
         prefill_len_np=np.array([4], dtype=np.int32),
+        prompt_len_np=np.array([4], dtype=np.int32),
         has_prefill=computed < 4,
     )
 
@@ -89,4 +90,31 @@ def test_pure_decode_keeps_native_token_input_path() -> None:
     assert model_inputs["inputs_embeds"] is None
     assert input_ids is not None
     assert input_ids.data_ptr() == speculator.input_buffers.input_ids.data_ptr()
+    speculator.on_prefill_end(1)
+
+
+def test_resumed_output_tokens_keep_native_embeddings() -> None:
+    speculator = _speculator()
+    speculator.input_buffers.input_ids[:2] = torch.tensor([7, 8])
+    batch = replace(
+        _batch(computed=3),
+        num_scheduled_tokens=np.array([2], dtype=np.int32),
+        num_tokens=2,
+        num_tokens_after_padding=2,
+        query_start_loc=torch.tensor([0, 2]),
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
+        seq_lens=torch.tensor([5]),
+        prefill_len_np=np.array([5], dtype=np.int32),
+        prompt_len_np=np.array([4], dtype=np.int32),
+    )
+    speculator._lwd_draft_batch = batch
+
+    speculator.on_prefill_begin(1)
+    model_inputs = speculator._prepare_draft_model_inputs(
+        speculator.input_buffers, 2, None
+    )
+
+    inputs_embeds = model_inputs["inputs_embeds"]
+    assert inputs_embeds is not None
+    assert inputs_embeds.squeeze(-1).tolist() == [7.0, 8.0]
     speculator.on_prefill_end(1)

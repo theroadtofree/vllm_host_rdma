@@ -7,9 +7,9 @@ announcement to the routed cloud DP rank; communication stays in the engine).
 
 Stepping is the native step_with_batch_queue, adapted at construction: host
 comm sizes the queue for dynamic scale-out (max instances x 2 slots), device
-comm keeps the depth-2 native baseline; is_pooling_model=True (no native
-sample_tokens) and an executor proxy (a normally completed batch returning
-None becomes a placeholder).
+comm uses a depth-3 queue with one slot dynamically reserved for UNEMBED;
+is_pooling_model=True (no native sample_tokens) and an executor proxy (a
+normally completed batch returning None becomes a placeholder).
 
 Startup blocks until every cloud DP rank accepted the handshake and sent its
 scheduling limits, within one handshake timeout; any failure stops the
@@ -71,8 +71,10 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdCloudHeartbeat,
     LwdCloudParamsNotify,
     LwdEdgeToCloudMessage,
+    LwdExtra,
     LwdMessage,
     LwdPrefixReadyNotify,
+    LwdRangeNotify,
     LwdRefillNotify,
     LwdRequestNotify,
     lwd_decode_cloud_to_edge,
@@ -80,12 +82,12 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     lwd_encode_structured_outputs,
 )
 from vllm.v1.lwd_control.lwd_exceptions import LwdTransferFailedError
+from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.request import Request
 
-# Native batch queue depth: dispatched (embed + unembed) batches not yet
-# reaped. 2 keeps the pipeline aligned; the reference branch's 4 is
-# conservative, validate performance with 2 first.
-LWD_EDGE_BATCH_QUEUE_DEPTH = 2
+# Device comm reserves the last of three slots for UNEMBED when DOWN is
+# pending. Without DOWN, EMBED can use all three.
+LWD_EDGE_BATCH_QUEUE_DEPTH = 3
 # Host comm (UCX) scales the instance count dynamically, so the queue is
 # sized once for the maximum deployment instead of the assembly-time
 # connection count: LWD_EDGE_HOST_MAX_INSTANCES x slots. 2 slots is the
@@ -121,6 +123,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     check and native stepping."""
 
     lwd_scheduler_cls = LwdEdgeScheduler
+    lwd_role = "edge"
     scheduler: LwdEdgeScheduler
 
     def _lwd_assemble(self) -> None:
@@ -236,6 +239,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         else:
             self.batch_queue_size = LWD_EDGE_BATCH_QUEUE_DEPTH
         self.batch_queue = deque(maxlen=self.batch_queue_size)
+        self.scheduler.lwd_embed_queue_has_capacity = self._lwd_embed_queue_has_capacity
         self.step_fn = self.step_with_batch_queue
         self.model_executor = LwdEdgeExecutorProxy(self.model_executor)
         lwd_logger.info(
@@ -397,6 +401,16 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             time.monotonic() - started,
         )
 
+    def _lwd_embed_queue_has_capacity(self) -> bool:
+        if self.lwd_config.topology.is_host_comm:
+            return True
+        batch_queue = self.batch_queue
+        assert batch_queue is not None
+        remaining = self.batch_queue_size - len(batch_queue)
+        return remaining > 1 or (
+            remaining == 1 and not self.scheduler.unembed_notify_queue
+        )
+
     def _lwd_configure_prefix_cache(self) -> None:
         capabilities: set[tuple[int, int, bool, bool]] = set()
         # Snapshot: a straggler cloud's limits can land on the IO thread
@@ -440,7 +454,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             client.shutdown()
         super().shutdown()
 
-    def _lwd_decode(self, payload: bytes) -> LwdMessage:
+    def _lwd_decode(self, payload: bytes) -> tuple[LwdMessage, LwdExtra]:
         return lwd_decode_cloud_to_edge(payload)
 
     def _lwd_connection_of(self, peer: LwdPeer) -> LwdConnectionId:
@@ -456,7 +470,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             == (peer.instance_id, peer.dp_rank)
         ).connection_id
 
-    def _lwd_dispatch_message(self, peer: LwdPeer, msg: LwdMessage) -> bool:
+    def _lwd_dispatch_message(
+        self, peer: LwdPeer, msg: LwdMessage, extra: LwdExtra
+    ) -> bool:
         """Cloud limits -> record and wake the startup wait; heartbeats ->
         liveness accounts; c2e -> scheduler notify queue + WAKEUP; anything
         else is unknown. Every accepted frame also refreshes the cloud DP's
@@ -489,6 +505,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             # behind traffic (or a long cloud step) must not make a cloud
             # that is still answering requests look dead.
             self._lwd_heartbeat.note_activity(connection_id)
+            lwd_observability.count(connection_id, "DOWN", "C2E_RECEIVED")
             # One per decode step per engine on the control-plane IO thread,
             # which shares the GIL with the only scheduling thread: debug,
             # not info.
@@ -548,7 +565,11 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         lwd_logger.info("[cloud-params] %s limits verified: %s", dp_idx, local)
 
     def _lwd_send_to_cloud(
-        self, dp_idx: LwdConnectionId, message: LwdEdgeToCloudMessage
+        self,
+        dp_idx: LwdConnectionId,
+        message: LwdEdgeToCloudMessage,
+        *,
+        extra: LwdExtra | None = None,
     ) -> None:
         """Send to one cloud DP rank, retrying a full outbound queue; raises
         once the retries run out instead of losing the message. An
@@ -572,7 +593,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             return
         try:
             for attempt in range(_LWD_SEND_RETRY_STEPS):
-                if self._lwd_send(cloud, message):
+                if self._lwd_send(cloud, message, extra=extra):
+                    if isinstance(message, LwdRangeNotify):
+                        lwd_observability.count(dp_idx, "UP", "RANGE_SENT")
                     return
                 time.sleep(_LWD_SEND_RETRY_INTERVAL_S * (attempt + 1))
         except LwdPeerNotRegisteredError:
@@ -987,6 +1010,15 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             )
         )
         metadata = self.scheduler.lwd_model_family.request_metadata(request)
+        mrope_positions = self.scheduler.lwd_mrope_positions(request.request_id)
+        extra = (
+            LwdExtra(
+                image_placeholder_spans=metadata.image_placeholder_spans,
+                mrope_positions=mrope_positions,
+            )
+            if metadata.image_placeholder_spans or mrope_positions
+            else None
+        )
         self._lwd_send_to_cloud(
             dp_idx,
             LwdRequestNotify(
@@ -1005,8 +1037,6 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                     )
                 ),
                 prefix_hit_tokens=request.num_computed_tokens,
-                mrope_positions=self.scheduler.lwd_mrope_positions(request.request_id),
-                image_placeholder_spans=metadata.image_placeholder_spans,
                 structured_outputs=(
                     ""
                     if sampling_params.structured_outputs is None
@@ -1018,6 +1048,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
                 **values,
             ),
+            extra=extra,
         )
 
     def _lwd_finish_request(self, request: Request) -> None:

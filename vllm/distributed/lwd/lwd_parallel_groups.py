@@ -40,8 +40,8 @@ class LwdParallelGroupsSpec:
     ranks of every DP (MoE engines run their DP collectives there) and its
     EP groups span every cloud rank (experts sharded dp x tp, as natively).
     Each DP connection adds one edge-cloud rank pair for the data-plane
-    channels; in a single_instance topology the edge process serves every
-    connection, so its endpoint rank holds several channel pairs.
+    channels; in a one-edge lwd_cluster topology the edge process serves
+    every connection, so its endpoint rank holds several channel pairs.
 
     Built by `from_topology`; every process derives the same spec from the
     same topology, so group creation (a world collective) runs in the same
@@ -96,9 +96,9 @@ class LwdParallelGroupsSpec:
         # 2. The edge endpoint is the first rank of its instance. The cloud
         # endpoint rotates across the DP's ranks by edge id, so connections
         # from several edges do not all land on the DP leader; the endpoint
-        # then broadcasts its payload within the DP's TP group. In
-        # single_instance the edge process serves every DP connection, so its
-        # endpoint rank holds several channels by design.
+        # then broadcasts its payload within the DP's TP group. In a
+        # one-edge lwd_cluster the edge process serves every DP connection,
+        # so its endpoint rank holds several channels by design.
         connections = [
             connection
             for edge in topology.edges

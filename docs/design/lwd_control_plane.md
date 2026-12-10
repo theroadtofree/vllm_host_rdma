@@ -31,7 +31,7 @@ flowchart LR
 
 - The cloud listens and the edge connects, in every deployment scene. There is no broker.
 - Every cloud DP rank is its own EngineCore process and owns its own control plane: one ZMQ context, one IO thread, one TCP link. Cloud DP rank `i` talks to edge link `i`.
-- In a `single_instance` topology one edge process serves every DP connection: its plane holds one DEALER per link (link `i` connects to cloud DP rank `i` and registers as that link's `dp_rank`). One DEALER per link, not one DEALER with several connects: a multi-connect DEALER round-robins sends across the clouds and replies cannot be attributed to a link.
+- In a one-edge-one-cloud `lwd_cluster` topology one edge process serves every DP connection: its plane holds one DEALER per link (link `i` connects to cloud DP rank `i` and registers as that link's `dp_rank`). One DEALER per link, not one DEALER with several connects: a multi-connect DEALER round-robins sends across the clouds and replies cannot be attributed to a link.
 - The edge identity `lwd-edge{instance_id}-dp{dp_rank}-{session_id}` is unique per edge process and link, so a cloud DP rank can tell several edges apart once it serves more than one. The session id also keeps two misconfigured edges with the same instance and rank apart at the ZMQ layer: the later one is rejected in the handshake, and the working one stays connected.
 
 ## Layers
@@ -46,7 +46,7 @@ flowchart LR
 | Factory | `lwd_control_plane_factory.py` | Maps `VllmConfig.lwd_config` to the control plane of one DP rank |
 | Engine integration | `control_scheduler/lwd_base_engine.py`, `control_edge_scheduler/lwd_edge_engine.py`, `control_cloud_scheduler/lwd_cloud_engine.py` | Starting the plane, handing its events to the engine thread, sending scheduler messages |
 
-The link passes business payloads through as bytes. The only coupling between the two layers is `LWD_MESSAGE_VERSION`, which the handshake checks so that both sides speak the same message set. Only the factory reads `LwdConfig`; the layers below take endpoints and ids as arguments.
+The link passes business payloads through as bytes. Only the factory reads `LwdConfig`; the layers below take endpoints and ids as arguments.
 
 ## Frames
 
@@ -61,7 +61,7 @@ The link passes business payloads through as bytes. The only coupling between th
 
 | Direction | Message | Content |
 | --- | --- | --- |
-| edge → cloud | `LwdLinkHello` | link and message versions, instance id, DP rank, DP size, session id |
+| edge → cloud | `LwdLinkHello` | link version, instance id, DP rank, DP size, session id |
 | cloud → edge | `LwdLinkAccept` | link version, cloud instance id, DP rank, DP size, echoed session id |
 | cloud → edge | `LwdLinkReject` | reason |
 | edge → cloud | `LwdRequestNotify` | request id, prompt length, sampling fields, prompt block hashes |
@@ -70,7 +70,7 @@ The link passes business payloads through as bytes. The only coupling between th
 | cloud → edge | `LwdCloudParamsNotify` | scheduling limits the edge must match |
 | cloud → edge | `LwdC2eNotify` | per-step hidden size, token ranks, accepted counts, finish reasons, data-plane seqno |
 
-The business messages are ported from the old branch. Their fields are owned jointly with the scheduler; changes other than appending a field with a default bump `LWD_MESSAGE_VERSION`. Link messages use map encoding, so a peer on another link version still decodes the hello and receives an explicit reject.
+The business messages are ported from the old branch. Their fields are owned jointly with the scheduler. They carry an `extra` map whose fields the receiver reads by name. See the [LWD message protocol design](lwd_message_protocol.md). Link messages use map encoding, so a peer on another link version still decodes the hello and receives an explicit reject.
 
 ## Handshake
 
@@ -79,9 +79,9 @@ sequenceDiagram
     participant E as Edge IO thread (dp i)
     participant C as Cloud IO thread (dp i)
     loop every hello retry interval until answered
-        E->>C: LwdLinkHello(versions, instance_id, dp_rank, dp_size, session_id)
+        E->>C: LwdLinkHello(link_version, instance_id, dp_rank, dp_size, session_id)
     end
-    alt versions, DP rank, DP size and identity match, slot free
+    alt link version, DP rank, DP size and identity match, slot free
         C-->>E: LwdLinkAccept(cloud instance_id, echoed session_id)
         Note over E,C: both sides report on_peer_up; payloads flow
     else mismatch, or the slot is taken
@@ -118,7 +118,7 @@ plane.shutdown()
 
 - The cloud binds every interface rather than its topology address, which may not be a local interface behind NAT or in a container.
 - On the cloud, `dp_size` must equal the DP count of the instance in the topology, and `dp_rank` must be in range; otherwise `ValueError`. The edge runs one engine with vLLM data parallel size 1; a larger size is rejected fail-fast.
-- A `single_instance` edge instance has one DP connection per cloud DP rank. Multiple edge instances may register with the same cloud DP rank; each has an independent DEALER session and the cloud routes replies by that connection's identity.
+- A one-edge-one-cloud `lwd_cluster` edge instance has one DP connection per cloud DP rank. Multiple edge instances may register with the same cloud DP rank; each has an independent DEALER session and the cloud routes replies by that connection's identity.
 - In `edge_share`, one API frontend per edge attaches to the primary frontend's shared native engine group. Its two-step attachment handshake, pre-handshake startup barrier, and native `request.client_index` output routing are described in [LWD Frontend Attachment](lwd_frontend_attach.md).
 - Listener callbacks run on the IO thread and must not block. The caller decides how to hand payloads to the engine thread.
 - `send()` may only be called on the thread that called `start()`.
@@ -259,8 +259,8 @@ This change delivers the link, the handshake, the business messages, the factory
 | Follow-up | Content |
 | --- | --- |
 | Peer loss detection | Per-session application heartbeats, `on_peer_down`; a lease decides a new session: rejected while the registered one is alive (duplicate), accepted once it expires (restart) |
-| Several edges per cloud DP rank | Session table on the cloud, per-peer outbound queues and failure isolation; enables `cloud_share` |
+| Several edges per cloud DP rank | Session table on the cloud, per-peer outbound queues and failure isolation; enables `lwd_cluster` shared-cloud topologies |
 | Tests | API-level tests through the factory once configuration and schedulers settle |
 | Lifecycle | Reconnect after a cloud restart without losing payloads in flight, flushing queued payloads at shutdown, discovery, authentication |
 
-Delivered since the first round: one edge plane serves several cloud DP ranks (one DEALER per link, per-peer held payloads), enabling `single_instance` topologies with several cloud DPs. `lwd_cluster` still needs several links per edge DP rank to different edges' clouds.
+Delivered since the first round: one edge plane serves several cloud DP ranks (one DEALER per link, per-peer held payloads), enabling `lwd_cluster` topologies with one edge and several cloud DPs. The full-mesh shapes still need several links per edge DP rank to different edges' clouds.

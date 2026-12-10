@@ -17,7 +17,7 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_engine import (
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_ledger import (
     LwdCloudLedger,
 )
-from vllm.v1.lwd_control.lwd_comm.lwd_messages import LwdRequestNotify
+from vllm.v1.lwd_control.lwd_comm.lwd_messages import LwdExtra, LwdRequestNotify
 
 
 def _engine(engine_cls, *, has_coordinator: bool):
@@ -48,7 +48,7 @@ def _engine(engine_cls, *, has_coordinator: bool):
 def test_late_dp_request_wakes_peers_through_native_start_wave() -> None:
     engine, request = _engine(LwdCloudDPEngineCore, has_coordinator=True)
 
-    engine._lwd_handle_request_notify(LwdRequestNotify("r", 16))
+    engine._lwd_handle_request_notify(LwdRequestNotify("r", 16), LwdExtra())
 
     # The request notify must not strand the peer by waking only this rank.
     # Processing the native ADD below owns the DP state transition instead.
@@ -70,7 +70,7 @@ def test_late_dp_request_wakes_peers_through_native_start_wave() -> None:
 def test_request_notify_keeps_local_wake_without_coordinator() -> None:
     engine, _request = _engine(LwdCloudDPEngineCore, has_coordinator=False)
 
-    engine._lwd_handle_request_notify(LwdRequestNotify("r", 16))
+    engine._lwd_handle_request_notify(LwdRequestNotify("r", 16), LwdExtra())
 
     assert engine.engines_running is True
 
@@ -78,6 +78,6 @@ def test_request_notify_keeps_local_wake_without_coordinator() -> None:
 def test_request_notify_keeps_local_wake_for_independent_engine() -> None:
     engine, _request = _engine(LwdCloudEngineCore, has_coordinator=False)
 
-    engine._lwd_handle_request_notify(LwdRequestNotify("r", 16))
+    engine._lwd_handle_request_notify(LwdRequestNotify("r", 16), LwdExtra())
 
     assert engine.engines_running is True

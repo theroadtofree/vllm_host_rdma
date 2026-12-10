@@ -289,42 +289,58 @@ steps:
       depends_on:
       - image-build-amd
 
-- label: ":computer: (CPU) LWD Control"
+- label: ":computer: (CPU) LWD Control + Edge Models"
   key: lwd-control-cpu
   depends_on:
     - image-build-cpu
   timeout_in_minutes: 35
   source_file_dependencies:
+    - vllm/v1/lwd_comm/data_comm/
     - vllm/v1/lwd_control/control_scheduler/lwd_base_engine.py
     - vllm/v1/lwd_control/lwd_comm/lwd_control_plane.py
     - vllm/v1/lwd_control/lwd_comm/lwd_control_plane_factory.py
     - vllm/v1/lwd_control/lwd_comm/lwd_handshake.py
     - vllm/v1/lwd_control/lwd_comm/lwd_link_protocol.py
+    - vllm/v1/lwd_control/lwd_comm/lwd_messages.py
     - vllm/v1/lwd_control/control_cloud_scheduler/lwd_cloud_scheduler.py
+    - vllm/distributed/lwd/host/ucx_io.py
+    - vllm/v1/lwd_comm/lwd_pinned_staging.py
     - vllm/v1/worker/gpu/async_utils.py
     - vllm/v1/worker/gpu/lwd/
     - vllm/v1/worker/gpu/model_states/__init__.py
     - vllm/v1/worker/gpu/spec_decode/__init__.py
     - vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
     - tests/v1/lwd_control/conftest.py
+    - tests/v1/lwd_comm/
     - tests/v1/lwd_control/test_lwd_ctrl_plane_qos.py
     - tests/v1/lwd_control/test_lwd_edge_seat_billing.py
+    - tests/v1/lwd_comm/test_lwd_event_contract.py
     - tests/v1/lwd_control/test_lwd_handshake.py
+    - tests/v1/lwd_control/test_lwd_messages.py
     - tests/v1/lwd_control/test_lwd_cloud_arrival.py
     - tests/v1/worker/gpu/conftest.py
     - tests/v1/worker/gpu/lwd/
     - tests/v1/worker/gpu/test_async_utils.py
+    - vllm/model_executor/models/lwd/
+    - vllm/models/deepseek_v4/
+    - vllm/models/deepseek_v41/
+    - vllm/model_executor/models/qwen3_5.py
+    - tests/model_executor/models/lwd/
   device: cpu-small
   commands:
     - pip install -v -e ../vllm-ascend --no-build-isolation --no-deps
     - >-
       pytest -v -s
+      v1/lwd_comm/test_ucx_shm.py
       v1/lwd_control/test_lwd_ctrl_plane_qos.py
       v1/lwd_control/test_lwd_edge_seat_billing.py
       v1/lwd_control/test_lwd_handshake.py
+      v1/lwd_control/test_lwd_messages.py
       v1/lwd_control/test_lwd_cloud_arrival.py
+      v1/lwd_comm/test_lwd_event_contract.py
       v1/worker/gpu/lwd
       v1/worker/gpu/test_async_utils.py
+      model_executor/models/lwd
 
 - label: ":computer: (CPU) V1 Others"
   key: v1-others-cpu

@@ -10,7 +10,7 @@ from typing import Any
 
 import yaml
 
-SCENES = ("single_instance", "edge_share", "cloud_share", "lwd_cluster")
+SCENES = ("edge_share", "lwd_cluster")
 
 
 def _instances(value: str) -> list[tuple[int, str]]:
@@ -41,8 +41,10 @@ def _edge_instances(scene: str, value: str, cloud_count: int) -> list[tuple[int,
             )
         address = str(ip_address(value.strip()))
         return [(identity, address) for identity in range(cloud_count)]
-    if scene == "cloud_share" and "@" not in value:
-        raise ValueError("cloud_share requires --edge-machines ID@IP entries")
+    if "," in value and "@" not in value:
+        raise ValueError(
+            "Multiple edge instances require --edge-machines ID@IP entries"
+        )
     return _instances(value)
 
 
@@ -189,13 +191,17 @@ def build_topology(
     if shared:
         # Full-mesh links are derived by the schema; edge_share stays explicit.
         result["instance_links"] = links
-    if scene in ("cloud_share", "lwd_cluster"):
+    # Coordination is structural: any full-mesh topology with more than one
+    # edge or cloud instance gets it on every instance (edge_share only via
+    # an explicit gateway URL below). Per-edge consumer_id applies whenever
+    # multiple edges share the clouds.
+    if not shared and (len(edges) > 1 or len(clouds) > 1):
         consumer_id_list = (
             ["enterprise-a"] * len(edges)
             if consumer_ids is None
             else [cid.strip() for cid in consumer_ids.split(",")]
         )
-        if scene == "cloud_share" and len(consumer_id_list) != len(edges):
+        if len(consumer_id_list) != len(edges):
             raise ValueError(
                 f"--consumer-ids count ({len(consumer_id_list)}) must match "
                 f"edge instance count ({len(edges)})"
@@ -206,7 +212,7 @@ def build_topology(
                 "tenant_key_file": tenant_key_file,
                 "connect_timeout": connect_timeout,
             }
-            if scene == "cloud_share":
+            if len(edges) > 1:
                 edge["coordination"]["consumer_id"] = consumer_id_list[i]
         for cloud in clouds:
             cloud["coordination"] = {
@@ -237,7 +243,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scene", required=True, choices=SCENES)
     for name, help_text in (
-        ("edge-machines", "Edge IPs; cloud_share requires ID@IP per instance"),
+        ("edge-machines", "Edge IPs; multiple instances require ID@IP per instance"),
         ("cloud-machines", "Cloud IPs; edge_share requires ID@IP per instance"),
         ("cloud-cards", "Comma-separated ID:card_count for every cloud instance"),
     ):
@@ -267,23 +273,23 @@ def main() -> None:
     parser.add_argument(
         "--tenant-key-file",
         default="/run/secrets/edge-cloud-tenant-key",
-        help="cloud_share only: tenant key file path on edge side",
+        help="lwd_cluster: tenant key file path on edge side",
     )
     parser.add_argument(
         "--consumer-ids",
         default=None,
-        help="cloud_share only: comma-separated consumer IDs, one per edge instance",
+        help="lwd_cluster: comma-separated consumer IDs, one per edge instance",
     )
     parser.add_argument(
         "--connect-timeout",
         type=float,
         default=5.0,
-        help="cloud_share/lwd_cluster: edge->cloud coordination timeout (seconds)",
+        help="lwd_cluster: edge->cloud coordination timeout (seconds)",
     )
     parser.add_argument(
         "--listen-host",
         default="0.0.0.0",
-        help="cloud_share/lwd_cluster: cloud DP coordination listen host",
+        help="lwd_cluster: cloud DP coordination listen host",
     )
     parser.add_argument(
         "--gateway-url",

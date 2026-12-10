@@ -39,7 +39,6 @@ CONNECTION_C1 = LwdConnectionId(0, 1, 0)
 def _hello() -> LwdLinkHello:
     return LwdLinkHello(
         link_version=1,
-        message_version=1,
         instance_id=0,
         dp_rank=0,
         dp_size=1,

@@ -60,10 +60,10 @@ The old branch built a `[edge0, cloud0]` PP group with `pipeline_parallel_size=2
 
 | Scene | Status | Reason |
 | --- | --- | --- |
-| `single_instance`, 1 DP | Supported | |
-| `single_instance`, several DPs | Supported | The edge DPs share their ranks: one edge process serves every DP connection; see [lwd_multi_dp.md](lwd_multi_dp.md) |
+| `lwd_cluster`, one edge one cloud, 1 DP | Supported | |
+| `lwd_cluster`, one edge one cloud, several DPs | Supported | The edge DPs share their ranks: one edge process serves every DP connection; see [lwd_multi_dp.md](lwd_multi_dp.md) |
 | `edge_share` | Rejected | The edge instances share their ranks |
-| `cloud_share`, `lwd_cluster` | Rejected | An endpoint rank would hold the channels of several DP connections |
+| `lwd_cluster`, several edges and/or clouds | Rejected | An endpoint rank would hold the channels of several DP connections |
 
 TODO(lwd): give each DP connection its own communication domain, built from rendezvous information exchanged over the control plane, instead of one world shared by every instance. That lifts the shared-rank limit and decouples the lifecycles of the edge and the cloud.
 

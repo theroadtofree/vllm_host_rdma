@@ -27,6 +27,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.config.lwd import LwdConnectionId
 from vllm.distributed import destroy_distributed_environment, destroy_model_parallel
 from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue
 from vllm.distributed.ec_transfer.ec_connector.utils import ECOutputAggregator
@@ -43,7 +44,6 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.envs import enable_envs_cache
 from vllm.logger import configure_logging, init_logger
-from vllm.lwd_logger import lwd_logger
 from vllm.platforms import current_platform
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.utils import numa_utils
@@ -1109,10 +1109,9 @@ class WorkerProc:
             delattr(inner, "lwd_meta_ready_events")
         carriers = getattr(inner, "lwd_down_carriers", None)
         if carriers:
-            inner.lwd_down_carriers = [
-                self._lwd_harvest_connection_carrier(carrier, ready_events)
-                for carrier in carriers
-            ]
+            inner.lwd_down_carriers = self._lwd_harvest_connection_carriers(
+                carriers, ready_events
+            )
 
         if isinstance(output, AsyncModelRunnerOutput):
             try:
@@ -1140,51 +1139,93 @@ class WorkerProc:
         if (response_mq := self.worker_response_mq) is not None:
             response_mq.enqueue(result)
 
-    def _lwd_harvest_connection_carrier(self, carrier: Any, ready_events: Any) -> tuple:
-        """Harvest one multi-connection DOWN carrier behind its ready event.
+    def _lwd_harvest_connection_carriers(
+        self, carriers: Any, ready_events: Any
+    ) -> list:
+        """Harvest all device-side DOWN carriers behind one host synchronization.
 
-        Device-side input is (meta_dev, seg_lens_host, req_ids, hidden_numel,
-        seqno, connection); the returned host carrier keeps the connection
-        tag with the pinned [meta|seg_lens] buffer. Each connection owns its
-        pinned buffer so same-step carriers stay valid until the scheduler
-        consumes them.
+        Each connection keeps its own ready event and pinned buffer. D2H copies
+        are submitted sequentially on one harvest stream, and the final event
+        covers every copy in this output generation.
         """
-        if len(carrier) != 6:
-            # Already host-side; nothing to harvest.
-            return carrier
-        meta_dev, seg_lens_host, req_ids, hidden_numel, seqno, connection = carrier
-        ready_event = ready_events.get(connection) if ready_events else None
-        if ready_event is None:
-            raise RuntimeError("LWD DOWN carrier is missing its ready event")
+        harvested: list[Any] = []
+        copies: list[tuple] = []
+        for carrier in carriers:
+            if len(carrier) != 6:
+                harvested.append(carrier)
+                continue
+            meta_dev, seg_lens_host, req_ids, hidden_numel, seqno, connection = carrier
+            ready_event = ready_events.get(connection) if ready_events else None
+            if ready_event is None:
+                raise RuntimeError("LWD DOWN carrier is missing its ready event")
+            n_dev = meta_dev.numel()
+            n_seg = len(seg_lens_host) if seg_lens_host is not None else 0
+            n_meta = n_dev + n_seg
+            buffers: dict[LwdConnectionId, torch.Tensor] | None = getattr(
+                self, "_lwd_harvest_pinned_by_connection", None
+            )
+            if buffers is None:
+                self._lwd_harvest_pinned_by_connection: dict[
+                    LwdConnectionId, torch.Tensor
+                ] = {}
+                buffers = self._lwd_harvest_pinned_by_connection
+            buf = buffers.get(connection)
+            if buf is None or buf.numel() < n_meta:
+                buf = buffers[connection] = torch.empty(
+                    max(n_meta, 4096), dtype=torch.int32, pin_memory=True
+                )
+            copies.append(
+                (
+                    len(harvested),
+                    buf,
+                    meta_dev,
+                    seg_lens_host,
+                    req_ids,
+                    hidden_numel,
+                    seqno,
+                    connection,
+                    ready_event,
+                )
+            )
+            harvested.append(None)
+        if not copies:
+            return harvested
+
         stream = getattr(self, "_lwd_harvest_stream", None)
         if stream is None:
             stream = self._lwd_harvest_stream = torch.npu.Stream()
-        n_dev = meta_dev.numel()
-        n_seg = len(seg_lens_host) if seg_lens_host is not None else 0
-        n_meta = n_dev + n_seg
-        buffers: dict[Any, Any] = getattr(self, "_lwd_harvest_pinned_by_connection", {})
-        self._lwd_harvest_pinned_by_connection = buffers
-        buf = buffers.get(connection)
-        if buf is None or buf.numel() < n_meta:
-            buf = buffers[connection] = torch.empty(
-                max(n_meta, 4096), dtype=torch.int32, pin_memory=True
-            )
-        started = time.monotonic()
         with torch.npu.stream(stream):
-            stream.wait_event(ready_event)
-            buf[:n_dev].copy_(meta_dev, non_blocking=True)
+            for _, buf, meta_dev, _, _, _, _, _, ready_event in copies:
+                stream.wait_event(ready_event)
+                buf[: meta_dev.numel()].copy_(meta_dev, non_blocking=True)
             done = torch.npu.Event()
             done.record()
         done.synchronize()
-        if n_seg:
-            buf.numpy()[n_dev:n_meta] = seg_lens_host
-        lwd_logger.info(
-            "[Lwd][perf] meta-harvest connection=%s dur=%.2fms ts=%.3f",
+
+        for (
+            output_index,
+            buf,
+            meta_dev,
+            seg_lens_host,
+            req_ids,
+            hidden_numel,
+            seqno,
             connection,
-            (time.monotonic() - started) * 1000,
-            time.monotonic(),
-        )
-        return (buf[:n_meta], req_ids, hidden_numel, seqno, connection)
+            _,
+        ) in copies:
+            n_dev = meta_dev.numel()
+            n_seg = len(seg_lens_host) if seg_lens_host is not None else 0
+            n_meta = n_dev + n_seg
+            if n_seg:
+                buf.numpy()[n_dev:n_meta] = seg_lens_host
+            harvested[output_index] = (
+                buf[:n_meta],
+                req_ids,
+                hidden_numel,
+                seqno,
+                connection,
+            )
+        return harvested
 
     def handle_output(self, output: Any):
         """Handles output from the worker. If async scheduling is enabled,

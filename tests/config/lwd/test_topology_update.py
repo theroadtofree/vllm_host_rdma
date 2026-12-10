@@ -3,7 +3,7 @@
 """Increment-contract unit tests of the runtime topology update.
 
 Every accepted update must be a pure addition in its scene's shape —
-edge_share grows by instance pairs, cloud_share by edges; everything
+edge_share grows by instance pairs, lwd_cluster by edges or clouds; everything
 else is rejected with a reason that names the broken rule and the exact
 field. The engine never sees a partial update: the caller parses with
 the standard validation first, so count consistency, port uniqueness
@@ -99,7 +99,7 @@ def test_adding_two_pairs_at_once_is_accepted() -> None:
 
 def test_scene_change_is_rejected() -> None:
     new = _payload(1)
-    new["deployment"]["scene"] = "single_instance"
+    new["deployment"]["scene"] = "lwd_cluster"
     assert "scene changed" in _rejected(_payload(1), new)
 
 
@@ -227,17 +227,17 @@ def test_frontend_digest_tracks_the_frozen_blocks() -> None:
 
 
 # --------------------------------------------------------------------- #
-# cloud_share: additions are edges only, linked to the existing cloud      #
+# lwd_cluster, shared-cloud shape: additions may be edges or clouds      #
 # --------------------------------------------------------------------- #
 
 
-def _cloud_share_payload(edges: int) -> dict[str, Any]:
-    """An N-edge, one-cloud cloud_share host topology (coordination is a
-    cloud_share requirement on every instance)."""
+def _shared_cloud_payload(edges: int) -> dict[str, Any]:
+    """An N-edge, one-cloud lwd_cluster host topology (coordination is
+    required on every instance once more than one instance exists)."""
     return {
         "deployment": {
             "mode": 0,
-            "scene": "cloud_share",
+            "scene": "lwd_cluster",
             "edges_num": edges,
             "clouds_num": 1,
             "data_plane_comm": "host",
@@ -278,12 +278,12 @@ def _cloud_share_payload(edges: int) -> dict[str, Any]:
     }
 
 
-def test_cloud_share_adds_edges_to_the_existing_cloud() -> None:
-    """The cloud_share shape: a new edge only, linked to the SAME existing
+def test_shared_cloud_adds_edges_to_the_existing_cloud() -> None:
+    """The shared-cloud shape: a new edge only, linked to the SAME existing
     cloud — exactly the crossing edge_share forbids. The increment's
     connections are the new edge's zipped DP pairs against cloud 0."""
-    new = LwdTopology.from_dict(_cloud_share_payload(2))
-    verdict = diff_topology(LwdTopology.from_dict(_cloud_share_payload(1)), new)
+    new = LwdTopology.from_dict(_shared_cloud_payload(2))
+    verdict = diff_topology(LwdTopology.from_dict(_shared_cloud_payload(1)), new)
     assert not isinstance(verdict, LwdTopologyUpdateRejected)
     assert verdict.new_edge_ids == (1,)
     assert verdict.new_cloud_ids == ()
@@ -292,49 +292,5 @@ def test_cloud_share_adds_edges_to_the_existing_cloud() -> None:
     assert connection.connection_id.cloud_id == 0
 
 
-def test_cloud_share_rejects_a_new_cloud() -> None:
-    """The shared cloud's own plan never grows at runtime: a second cloud
-    is a scene-shape change (cloud_share demands one cloud), so it fails
-    the standard validation before the diff."""
-    raw = _cloud_share_payload(1)
-    raw["clouds"].append(
-        {
-            "id": 1,
-            "coordination": {"enabled": True},
-            "dp": [
-                {
-                    "dp_idx": 0,
-                    "addr": "16.32.2.3",
-                    "ctrl_port": 5551,
-                    "data_port": 5561,
-                    "coord_port": 9133,
-                    "coord_url": "http://16.32.2.3:9133",
-                }
-            ],
-        }
-    )
-    # Keep the count declarations consistent so the count-consistency
-    # validation stays out of the way and the SCENE rule answers.
-    raw["deployment"]["clouds_num"] = 2
-    with pytest.raises(ValueError, match="one cloud"):
-        LwdTopology.from_dict(raw)
-
-
-def test_cloud_share_rejects_a_scene_flip() -> None:
-    assert "scene changed" in _rejected(_cloud_share_payload(1), _payload(1))
-
-
-def test_single_instance_has_no_runtime_update_semantics() -> None:
-    """A single_instance deployment has no runtime-update semantics even
-    when both files carry the scene and the content moved (a qos change,
-    say) — restarting is the only way to change that plan. A scene FLIP
-    is a different rule, already covered by R0's scene-change rejection
-    in test_scene_change_is_rejected."""
-    single = _payload(1)
-    single["deployment"]["scene"] = "single_instance"
-    changed = deepcopy(single)
-    changed["qos"] = {
-        "data_plane": {"traffic_class": 139, "sl": 3},
-        "ctrl_plane": {"dscp": 46},
-    }
-    assert "no runtime-update semantics" in _rejected(single, changed)
+def test_shared_cloud_rejects_a_scene_flip() -> None:
+    assert "scene changed" in _rejected(_shared_cloud_payload(1), _payload(1))

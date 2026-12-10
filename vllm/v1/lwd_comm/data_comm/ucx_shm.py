@@ -21,11 +21,9 @@ Segment layout (byte offsets, block areas page-aligned):
 
 Rings are SPSC: the cmd ring is written only by engine and read only by
 daemon, the cpl ring the other way round; wake-up uses pipe bytes (two
-os.pipe pairs, fds passed over ctl along with the memfd). Indices are u32
-and wrap around, the full test is tail-head and the empty test is
-head==tail; the producer writes only tail and the consumer only head,
-which is safe on x86/arm64 given the store ordering (the usual shm queue
-convention).
+os.pipe pairs, fds passed over ctl along with the memfd). Each side
+publishes its index with a release store after accessing the slot. The
+peer's acquire load orders its next read or reuse of that slot.
 
 Linux only: memfd/mmap MAP_SHARED is *nix-specific; instantiating this on
 Windows raises (daemon mode is only deployed in Linux containers).
@@ -40,6 +38,7 @@ import os
 import platform
 import struct
 import sys
+from functools import cache
 
 # cmd slot: kind,rsv,tag,block_idx,rsv,size,op_id
 _CMD_ENTRY = struct.Struct("!IIQIIQQ")
@@ -47,7 +46,7 @@ _CMD_ENTRY = struct.Struct("!IIQIIQQ")
 _CPL_ENTRY = struct.Struct("!IIQQII")
 
 _MAGIC = 0x4C5744554358444D  # "LWDUCXDM"
-_VERSION = 1
+PROTOCOL_VERSION = 3  # shared by the control handshake and shm header
 _PAGE = 4096
 _H_SIZE = 128
 # header field offsets (magic u64 at 0; the rest u32, packed explicitly by
@@ -81,6 +80,30 @@ CPL_CLOSED = 5  # channel shut down
 
 _DEFAULT_CMD_SLOTS = 1024  # need headroom when drain lags (256 slots once overflowed)
 _DEFAULT_CPL_SLOTS = 4096
+
+# GCC/LLVM __atomic ABI for aligned 32-bit indices on x86_64 and AArch64.
+_ACQUIRE, _RELEASE = 2, 3
+
+
+@cache
+def _ring_atomics():
+    # PyDLL keeps the GIL for these short, nonblocking native instructions.
+    # Darwin exports the compiler runtime symbols through libSystem.
+    try:
+        lib = ctypes.PyDLL(None if sys.platform == "darwin" else "libatomic.so.1")
+    except OSError as exc:
+        raise RuntimeError(
+            "UCX sidecar shared-memory rings require libatomic.so.1; "
+            "install the system libatomic runtime before starting the daemon"
+        ) from exc
+    load = lib.__atomic_load_4
+    load.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    load.restype = ctypes.c_uint32
+    store = lib.__atomic_store_4
+    store.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int]
+    store.restype = None
+    return load, store
+
 
 # memfd_create syscall numbers (Linux only)
 _MEMFD_NR = {"x86_64": 319, "aarch64": 279}
@@ -141,6 +164,9 @@ class LwdUcxShmSegment:
         self.n_recv = n_recv
         self.cmd_slots = cmd_slots
         self.cpl_slots = cpl_slots
+        if not all(0 < slots <= 2**31 for slots in (cmd_slots, cpl_slots)):
+            raise ValueError("ring slot count must fit two laps in a uint32")
+        self._load_index, self._store_index = _ring_atomics()
         self.size = segment_size(block_bytes, n_staging, n_recv, cmd_slots, cpl_slots)
         if creator:
             fd = _memfd_create()
@@ -154,6 +180,7 @@ class LwdUcxShmSegment:
             self._mm = mmap.mmap(fd, self.size, mmap.MAP_SHARED)
         else:  # pragma: no cover - dev-machine smoke only
             self._mm = mmap.mmap(fd, self.size, access=mmap.ACCESS_WRITE)
+        self._base = _addr_of(self._mm, 0, 1)
         self.cmd_off = _PAGE
         self.cpl_off = self.cmd_off + cmd_slots * _CMD_ENTRY.size
         self.stg_off = (
@@ -175,13 +202,13 @@ class LwdUcxShmSegment:
                 cpl_slots,
             )
             struct.pack_into("<IIIII", self._mm, _H_CMD_HEAD, 0, 0, 0, 0, 0)
-            struct.pack_into("<III", self._mm, _H_VERSION, _VERSION, 0, 0)
+            struct.pack_into("<III", self._mm, _H_VERSION, PROTOCOL_VERSION, 0, 0)
         else:
             (magic,) = struct.unpack_from("<Q", self._mm, 0)
             if magic != _MAGIC:
                 raise RuntimeError(f"shm header magic mismatch {magic:#x}")
             (ver,) = struct.unpack_from("<I", self._mm, _H_VERSION)
-            if ver != _VERSION:
+            if ver != PROTOCOL_VERSION:
                 raise RuntimeError(f"shm layout version mismatch {ver}")
 
     # -- block access (engine view) ----------------------------------------
@@ -263,14 +290,15 @@ class LwdUcxShmSegment:
         head_field: int,
         values: tuple,
     ) -> None:
-        (tail,) = struct.unpack_from("<I", self._mm, tail_field)
-        (head,) = struct.unpack_from("<I", self._mm, head_field)
-        if tail - head >= slots:
+        (tail,) = struct.unpack_from("<I", self._mm, tail_field)  # owned by producer
+        head = self._load_index(self._base + head_field, _ACQUIRE)
+        # Two laps distinguish full from empty for any ring capacity.
+        if (tail - head) % (2 * slots) >= slots:
             raise RuntimeError(
                 "shm ring full — should not happen: depth bounded by block pools"
             )
         entry.pack_into(self._mm, ring_off + (tail % slots) * entry.size, *values)
-        struct.pack_into("<I", self._mm, tail_field, tail + 1)
+        self._store_index(self._base + tail_field, (tail + 1) % (2 * slots), _RELEASE)
 
     def _get(
         self,
@@ -280,12 +308,12 @@ class LwdUcxShmSegment:
         tail_field: int,
         head_field: int,
     ) -> tuple | None:
-        (tail,) = struct.unpack_from("<I", self._mm, tail_field)
-        (head,) = struct.unpack_from("<I", self._mm, head_field)
+        (head,) = struct.unpack_from("<I", self._mm, head_field)  # owned by consumer
+        tail = self._load_index(self._base + tail_field, _ACQUIRE)
         if head == tail:
             return None
         vals = entry.unpack_from(self._mm, ring_off + (head % slots) * entry.size)
-        struct.pack_into("<I", self._mm, head_field, head + 1)
+        self._store_index(self._base + head_field, (head + 1) % (2 * slots), _RELEASE)
         return vals
 
     def close(self) -> None:

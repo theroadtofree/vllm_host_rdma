@@ -128,29 +128,11 @@ def test_no_scheduler_mode_strings_left():
 # ------------------------------------------------------------------ #
 def test_lwd_control_uses_lwd_logger_only():
     """日志接口唯一化:lwd_control 包内零 vllm.logger 直连,全部走
-    vllm.lwd_logger(消息自动带 [lwd] 前缀,VLLM_LWD_LOG_LEVEL 独立控级);
-    本 PR 在原生文件新加的两处日志(sched dbg / has_work)同口径。"""
+    vllm.lwd_logger(消息自动带 [lwd] 前缀,VLLM_LWD_LOG_LEVEL 独立控级)。"""
     for py in (VLLM_DIR / "v1" / "lwd_control").rglob("*.py"):
         text = py.read_text()
         assert "from vllm.logger import" not in text, py
         assert "init_logger" not in text, py
-    sched = (VLLM_DIR / "v1" / "core" / "sched" / "scheduler.py").read_text()
-    assert "lwd_logger.info" in sched
-    base_engine = (
-        VLLM_DIR / "v1" / "lwd_control" / "control_scheduler" / "lwd_base_engine.py"
-    ).read_text()
-    assert "lwd_logger.info" in base_engine
-
-
-def test_has_work_override_lives_in_base_engine():
-    """has_work 状态转换日志收编基类:core.py 原生判定不动,覆写在
-    LwdBaseEngineCore(评审:通用逻辑放 lwd_base_engine)。"""
-    core = (VLLM_DIR / "v1" / "engine" / "core.py").read_text()
-    assert "_last_has_work_state" not in core
-    base_engine = (
-        VLLM_DIR / "v1" / "lwd_control" / "control_scheduler" / "lwd_base_engine.py"
-    ).read_text()
-    assert "def has_work" in base_engine
 
 
 def test_message_dispatch_skeleton_in_base_engine():

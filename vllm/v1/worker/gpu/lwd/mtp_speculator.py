@@ -128,7 +128,9 @@ class LwdCloudMTPSpeculatorMixin(MTPSpeculator):
     @staticmethod
     def _lwd_prompt_rows(input_batch: InputBatch, index: int) -> int:
         computed = int(input_batch.num_computed_tokens_np[index])
-        prompt_len = int(input_batch.prefill_len_np[index])
+        prompt_len_np = input_batch.prompt_len_np
+        assert prompt_len_np is not None
+        prompt_len = int(prompt_len_np[index])
         query_len = int(
             input_batch.query_start_loc_np[index + 1]
             - input_batch.query_start_loc_np[index]
@@ -150,7 +152,9 @@ class LwdCloudMTPSpeculatorMixin(MTPSpeculator):
             self.inputs_embeds[start : start + prompt_rows - 1].copy_(
                 remote[start + 1 : start + prompt_rows]
             )
-        if computed + prompt_rows < int(input_batch.prefill_len_np[index]):
+        prompt_len_np = input_batch.prompt_len_np
+        assert prompt_len_np is not None
+        if computed + prompt_rows < int(prompt_len_np[index]):
             self.inputs_embeds[start + prompt_rows - 1].copy_(
                 self.model_state.next_prompt_embeds[req_state_idx]
             )

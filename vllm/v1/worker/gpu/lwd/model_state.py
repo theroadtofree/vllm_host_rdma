@@ -103,11 +103,12 @@ class LwdCloudModelStateMixin(DefaultModelState):
         del scheduled_encoder_inputs
         num_tokens = input_batch.num_tokens
         safe_input_ids = input_batch.input_ids[:num_tokens].clone()
+        prompt_len_np = req_states.prompt_len.np[input_batch.idx_mapping_np]
         for index, req_id in enumerate(input_batch.req_ids):
             del req_id
             start = int(input_batch.query_start_loc_np[index])
             end = int(input_batch.query_start_loc_np[index + 1])
-            prompt_len = int(input_batch.prefill_len_np[index])
+            prompt_len = int(prompt_len_np[index])
             computed = int(input_batch.num_computed_tokens_np[index])
             prompt_rows = min(max(prompt_len - computed, 0), end - start)
             if prompt_rows > 0:
@@ -119,7 +120,7 @@ class LwdCloudModelStateMixin(DefaultModelState):
             idx_mapping_np=input_batch.idx_mapping_np,
             num_scheduled_tokens=input_batch.num_scheduled_tokens,
             num_computed_tokens_np=input_batch.num_computed_tokens_np,
-            prefill_len_np=input_batch.prefill_len_np,
+            prompt_len_np=prompt_len_np,
             query_start_loc_np=input_batch.query_start_loc_np,
         )
         self.lwd_input_assembler.stage_prompt_window(

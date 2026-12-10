@@ -33,6 +33,7 @@ from vllm.v1.lwd_control.control_scheduler.lwd_base_scheduler import (
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdAbortNotify,
+    LwdExtra,
     LwdRangeItem,
     LwdRangeNotify,
     LwdRequestNotify,
@@ -81,9 +82,14 @@ def _request(
         request_id=request_id,
         num_prompt_tokens=prompt,
         num_tokens=prompt,
+        num_tokens_with_spec=prompt,
         num_computed_tokens=computed,
         num_output_tokens=0,
+        num_output_placeholders=0,
         num_preemptions=preemptions,
+        next_decode_eligible_step=0,
+        max_tokens=20,
+        is_prefill_chunk=computed < prompt,
         block_hashes=[],
         skip_reading_prefix_cache=skip,
         lwd_resume_cap_tokens=floor,
@@ -122,6 +128,11 @@ def _scheduler(request: _Request) -> LwdCloudScheduler:
     scheduler._lwd_refill_gate = set()
     scheduler._lwd_refill_pending = {}
     scheduler._lwd_prefill_group_cursor = 0
+    scheduler.current_step = 0
+    scheduler.num_spec_tokens = 0
+    scheduler.num_sampled_tokens_per_step = 1
+    scheduler.max_model_len = 100
+    scheduler.dynamic_sd_lookup = None
     scheduler.lwd_prefix_hits = {}
     scheduler.lwd_finished_records = {}
     return scheduler
@@ -143,6 +154,55 @@ def test_decode_requests_include_all_native_waiting_queues() -> None:
         "waiting",
         "kv-holding",
     ]
+
+
+def test_decode_consumption_counts_spec_padding_of_new_decodes() -> None:
+    """The mirror must never undercount native: a 1-token decode admission
+    is padded to 1 + num_spec_tokens by native's waiting path, and the
+    missing padding shrinks the dispatch budget cap, cutting the freshly
+    dispatched prefill window and starving its tail chunk to zero across
+    consecutive steps (field form: want=2/24 got=0)."""
+    request = _request("d", prompt=10, computed=10)
+    request.num_tokens_with_spec = 11  # one row awaiting its first decode
+    scheduler = _scheduler(request)
+    scheduler.num_spec_tokens = 1
+
+    assert scheduler._lwd_compute_decode_consumption(["d"]) == 2
+
+    # Steady decode rows (already carrying a draft slot) stay as-is.
+    request.num_tokens_with_spec = 12
+    assert scheduler._lwd_compute_decode_consumption(["d"]) == 2
+
+
+def test_decode_consumption_counts_no_padding_without_spec() -> None:
+    request = _request("d", prompt=10, computed=10)
+    request.num_tokens_with_spec = 11
+    scheduler = _scheduler(request)
+    scheduler.num_spec_tokens = 0
+
+    assert scheduler._lwd_compute_decode_consumption(["d"]) == 1
+
+
+def test_decode_consumption_uses_the_step_native_is_about_to_run() -> None:
+    """The mirror runs before native's ``schedule()`` increments the step,
+    so the eligibility guard must compare against ``current_step + 1``.
+    With the V2 decode stagger (``next_decode_eligible_step = step + 1``
+    after every decode step, pp_size == 1), the stale comparison excluded
+    every active decode request every step: a 2-row-per-request budget
+    deficit that came straight off the prefill windows."""
+    request = _request("d", prompt=10, computed=10)
+    request.num_tokens_with_spec = 12
+    scheduler = _scheduler(request)
+    scheduler.num_spec_tokens = 1
+    scheduler.current_step = 50
+
+    # Steady decode: eligible exactly at the step native is about to run.
+    request.next_decode_eligible_step = 51
+    assert scheduler._lwd_compute_decode_consumption(["d"]) == 2
+
+    # Gated for the step after that: native skips it, so must the mirror.
+    request.next_decode_eligible_step = 52
+    assert scheduler._lwd_compute_decode_consumption(["d"]) == 0
 
 
 def _prefix_scheduler(
@@ -268,7 +328,6 @@ def test_w2_rejects_unarrived_rows_and_allows_native_under_scheduling() -> None:
 
     out.num_scheduled_tokens["p"] = 1
     scheduler._lwd_verify_w2(out, [window], decode_exact=1)
-    scheduler._lwd_warn_under_scheduled(out, [window])
 
 
 def test_visible_set_restores_native_preempted_at_head_order(
@@ -456,9 +515,9 @@ def test_request_build_records_full_prompt_mrope() -> None:
             dtype=torch.float32,
         )
     )
-    notify = LwdRequestNotify("p", 3, mrope_positions=b"positions")
+    notify = LwdRequestNotify("p", 3)
 
-    request = engine._lwd_build_request(notify)
+    request = engine._lwd_build_request(notify, LwdExtra(mrope_positions=b"positions"))
     assert request.num_prompt_tokens == 3
     assert request.prompt_embeds.is_meta
     assert request.lwd_mrope_positions == b"positions"
@@ -637,7 +696,7 @@ def test_drained_retirement_allows_same_id_reuse(retire_kind: str) -> None:
     assert engine._lwd_ledger.retired_req_ids == set()
     assert engine._lwd_ledger.retired_prompt_lens == {}
     _allow_request_add(engine)
-    engine._lwd_handle_request_notify(LwdRequestNotify("p", 4))
+    engine._lwd_handle_request_notify(LwdRequestNotify("p", 4), LwdExtra())
     request_type, (request, _wave) = engine.input_queue.get_nowait()
     assert request_type.name == "ADD" and request.request_id == "p"
 

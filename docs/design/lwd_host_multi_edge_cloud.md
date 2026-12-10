@@ -1,6 +1,6 @@
 # 多边多云 Host 数据面设计
 
-> **评审请求**：批准在 `data_plane_comm: host` 下支持 `cloud_share`、`lwd_cluster`、`edge_share` 的多边/多云连接模型。
+> **评审请求**：批准在 `data_plane_comm: host` 下支持 `lwd_cluster`（含共享云形态）、`edge_share` 的多边/多云连接模型。
 > **改动面**：`vllm-ascend/.../host/lwd_host_channels.py`（D1，实现 +20/−6、单测 +157）与 `.../host/lwd_host_transfer_queue.py`（+13/−2）；vllm 侧 `lwd_parallel_groups.py` 与 `v1/engine/core.py`（DP 布局校验归位）及其单测；另有本设计文档与 `lwd_host_data_plane.md` 的修正。D2 已由主线 `24c13841de` 实现，本系列不重复。
 > **主要风险**：所有 edge 的 host IO 汇聚到 cloud DP 的 TP0；host 内存随 edge 数线性增长，但 12 GiB 固定预算覆盖当前规格。
 > **怎么验**：2E1C、1E2C、cloud TP4 真机，加重复 bind / 缺边 / 错 token / 断链故障注入。
@@ -12,13 +12,13 @@
 
 ### 1.1 现状
 
-当前 `data_plane_comm: host` 的代码形状仍是单 edge 对单 cloud DP：**第二个 edge 连到同一个 cloud DP 时，cloud 侧会在同一 `data_port` 上再次构造 `LwdUcxListener`**，按代码路径会在 bind 处失败或 listener 被覆盖。直接后果是 `cloud_share` 场景无法按当前实现启动；该结论来自静态路径分析，2E1C 真机复现步骤见 §4.2。
+当前 `data_plane_comm: host` 的代码形状仍是单 edge 对单 cloud DP：**第二个 edge 连到同一个 cloud DP 时，cloud 侧会在同一 `data_port` 上再次构造 `LwdUcxListener`**，按代码路径会在 bind 处失败或 listener 被覆盖。直接后果是共享云形态（多个边连同一云 DP）无法按当前实现启动；该结论来自静态路径分析，2E1C 真机复现步骤见 §4.2。
 
 具体事实：
 
 1. **拓扑层已经允许多边/多云。**
    - `LwdTopology._validate_host_layout` 只检查 host 模式不允许的 ranks、`hccl_world_size`、edge `data_port`，以及同地址下 `data_port` 不重复（`vllm/config/lwd/topology.py:373-411`）。
-   - `cloud_share` 要求至少两个 edge、一个 cloud；`lwd_cluster` 要求至少两个 cloud（`vllm/config/lwd/topology.py:484-486`）。
+   - 共享云形态要求至少两个 edge、一个 cloud；多边多云形态要求至少两个 cloud（`vllm/config/lwd/topology.py:484-486`）。
    - `LwdTopology.connections()` 按 `instance_links` 逐 edge/cloud/DP 展开，天然返回多条连接（`vllm/config/lwd/topology.py:522-544`）。
 
 2. **host 文档与实现不一致。**
@@ -57,7 +57,7 @@
 
 ### 1.3 为什么现在做
 
-多边多云分支已经合入 host 数据面，下一步要单独向 `vllm-data-comm/main` 提 PR。如果继续只按 1E1C 交付，`cloud_share` / `lwd_cluster` 的拓扑能通过校验但在启动或首请求失败，等于把问题留给部署阶段。23.0 `host_rdma` 已经证明“一个 cloud engine 共享 listener + 多 edge token 路由”是可行形态，本设计要把这个不变量移植到当前无全局 rank 的模型上。
+多边多云分支已经合入 host 数据面，下一步要单独向 `vllm-data-comm/main` 提 PR。如果继续只按 1E1C 交付，共享云 / 多边多云形态的拓扑能通过校验但在启动或首请求失败，等于把问题留给部署阶段。23.0 `host_rdma` 已经证明“一个 cloud engine 共享 listener + 多 edge token 路由”是可行形态，本设计要把这个不变量移植到当前无全局 rank 的模型上。
 
 可复用的不变量（`host_rdma` 分支，仅作行为参照，不照搬其全局 rank registry）：
 
@@ -73,7 +73,7 @@
 
 ### 2.2 可验收判据
 
-- **G1（cloud_share）**：2E1C、D=1 的 `cloud_share` 启动成功；cloud 日志只有一次 `listener ready`，`ios` 同时包含 `e0c0/0` 与 `e1c0/0` 的 UP/DOWN；两个 edge 各自首个请求成功，cloud 侧有 2 组 hint/done MQ。
+- **G1（共享云形态）**：2E1C、D=1 的共享云拓扑启动成功；cloud 日志只有一次 `listener ready`，`ios` 同时包含 `e0c0/0` 与 `e1c0/0` 的 UP/DOWN；两个 edge 各自首个请求成功，cloud 侧有 2 组 hint/done MQ。
 - **G2（lwd_cluster）**：1E2C、D=1 的 `lwd_cluster` 启动成功；edge 日志包含 2 个 cloud 的 4 条连接 IO；两个 cloud 各自收到请求，DOWN 结果回到正确 edge。
 - **G3（cloud TP，基线 `24c13841de` 已实现，本系列回归）**：cloud TP=4、D=1 时，`_lwd_up_src_ranks` 对每条连接都等于该 DP 的 TP0 全局 rank；首个 prefill 不出现 `KeyError`；TP0 staging 后 broadcast 到 TP1-3，输出与 device 数据面基线一致。
 - **G4（内存边界）**：当前规格内（以 2E2C 为代表，`up_buffer_size=128`/`down_buffer_size=32`）`need_mb` 日志正确且低于 12 GiB；超出规格（如 E=20）时启动失败并打印 `need/limit/links`，不依赖运行期 OOM；本期不新增预算配置。
@@ -182,7 +182,7 @@ flowchart LR
 | host queue 链路解析 | `host/lwd_host_transfer_queue.py` | 按裸 `dp_idx` 查 IO（多连接下 ambiguous） | 按 `connection` 的 `(edge, cloud, dp)` 查 IO | 内部查找；token 不变 |
 | cloud endpoint rank 映射 | `lwd_cloud_worker.py` | host 下为空 | 每连接指向本 DP 的 TP0 global rank | 已由基线 `24c13841de` 落地；内部字段，不影响 device 路径 |
 | edge TP>1 | `vllm/distributed/lwd/lwd_parallel_groups.py` | 不检查 | 本期仍不检查（运行期首个 UP 缺 IO 报错） | 旧 host edge TP>1 本来就不工作 |
-| 文档 | `docs/design/lwd_host_data_plane.md` | 声称多 edge 被校验拒绝 | 改为“支持 cloud_share/lwd_cluster，约束见本文” | 仅文档 |
+| 文档 | `docs/design/lwd_host_data_plane.md` | 声称多 edge 被校验拒绝 | 改为“支持 lwd_cluster，约束见本文” | 仅文档 |
 | UHC1 token/帧/握手 | `lwd_host_channels.py` / `ucx_channel.py` | 已含 edge/cloud/dp | 不变 | 同版本可互通 |
 | `data_port` | `vllm/config/lwd/topology.py` | cloud DP 级，必须唯一 | 不变 | 多 cloud 仍按 DP 规划端口 |
 | host 内存预算 | `lwd_host_channels.py` | 固定 12 GiB | 固定 12 GiB，不新增字段 | 无配置变更 |
@@ -237,7 +237,7 @@ flowchart LR
 
 | 判据 | 证据 |
 | --- | --- |
-| G1 2E1C | `cloud_share` 拓扑启动；cloud 日志只有一行 `host listener bound for cloud=0 dp_idx=0`；`ios` 包含 `e0c0/0/UP`、`e0c0/0/DOWN`、`e1c0/0/UP`、`e1c0/0/DOWN`；两个 edge 各发一个请求并校验输出；cloud 侧 MQ 数为 2 |
+| G1 2E1C | 共享云形态拓扑启动；cloud 日志只有一行 `host listener bound for cloud=0 dp_idx=0`；`ios` 包含 `e0c0/0/UP`、`e0c0/0/DOWN`、`e1c0/0/UP`、`e1c0/0/DOWN`；两个 edge 各发一个请求并校验输出；cloud 侧 MQ 数为 2 |
 | G2 1E2C | `lwd_cluster` 拓扑启动；edge 日志 4 条 IO（2 cloud × 2 channel）；分别向 cloud0/cloud1 发请求；DOWN 回到正确 edge |
 | G3 cloud TP4 | 基线 `24c13841de` 已实现；cloud 启动后 `_lwd_up_src_ranks` 日志/调试断言：每条连接等于本 DP TP0 global rank；首个 prefill 无 `KeyError`；TP0-3 输出与 device 基线一致 |
 | G4 内存边界 | 单测 `_host_memory_need_mb` 覆盖 2E2C 与超规格 E=20；2E2C 启动日志 `need < 12 GiB`；E=20 启动失败并含 `need=... limit=...`，无部分 link 创建 |

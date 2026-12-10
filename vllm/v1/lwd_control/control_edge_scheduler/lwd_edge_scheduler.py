@@ -62,6 +62,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdC2eNotify,
     LwdCloudParamsNotify,
     LwdEdgeToCloudMessage,
+    LwdExtra,
     LwdRangeItem,
     LwdRangeNotify,
     LwdRefillNotify,
@@ -138,6 +139,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         self.lwd_on_finish: Callable[[Request], None] | None = None
         self.lwd_on_tokens: Callable[[Request], None] | None = None
         self.lwd_has_pending: Callable[[], bool] | None = None
+        self.lwd_embed_queue_has_capacity: Callable[[], bool] | None = None
         # One account per full connection: dp_idx alone is not unique when
         # this edge connects to several clouds.
         lwd_config = self.vllm_config.lwd_config
@@ -408,7 +410,13 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         )
 
     def _lwd_schedule_step(self) -> SchedulerOutput:
-        """Dispatch refills and EMBED batches before consuming cloud results."""
+        """Reserve queue capacity for UNEMBED, otherwise dispatch EMBED first."""
+        if (
+            self.unembed_notify_queue
+            and self.lwd_embed_queue_has_capacity is not None
+            and not self.lwd_embed_queue_has_capacity()
+        ):
+            return self._lwd_schedule_unembed()
         if self._lwd_pending_refills:
             return self._lwd_dispatch_refill(self._lwd_pending_refills.popleft())
         LwdControlDiag.edge_step_activity(
@@ -1077,8 +1085,8 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                     request_id=request_id,
                     offset=offset,
                     num_tokens=num_tokens,
-                    has_mrope=req_has_mrope,
                     prefix_nonce=getattr(request, "lwd_prefix_nonce", 0),
+                    extra=LwdExtra(has_mrope=req_has_mrope),
                 )
             )
             req_ids.append(request_id)

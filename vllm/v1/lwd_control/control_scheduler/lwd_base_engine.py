@@ -38,9 +38,11 @@ from vllm.v1.lwd_control.lwd_comm.lwd_control_plane_factory import (
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer, LwdRunnerKind
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
+    LwdExtra,
     LwdMessage,
     lwd_encode_message,
 )
+from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.serial_utils import MsgpackDecoder
 
 # Topology-file poll cadence (host-comm elastic scale-out): the shared
@@ -82,6 +84,10 @@ class _LwdEngineListener:
         self._engine = engine
 
     def on_peer_up(self, peer: LwdPeer) -> None:
+        if lwd_observability.enabled:
+            lwd_observability.heartbeat(
+                "control_io", progress=True, state=f"peer_up={peer}"
+            )
         # The sender belongs to the engine thread, so registration is handled
         # there; input_queue FIFO puts it before any request from `peer`.
         self._engine.input_queue.put_nowait(
@@ -89,6 +95,10 @@ class _LwdEngineListener:
         )
 
     def on_message(self, peer: LwdPeer, payload: bytes) -> None:
+        if lwd_observability.enabled:
+            lwd_observability.heartbeat(
+                "control_io", progress=True, state=f"message_from={peer}"
+            )
         try:
             self._engine._lwd_on_payload(peer, payload)
         except Exception as e:
@@ -113,13 +123,12 @@ class LwdBaseEngineCore(EngineCoreProc):
     """
 
     lwd_scheduler_cls: type
+    lwd_role: str
 
     def __init__(self, *args: Any, lwd_dp_size: int, **kwargs: Any) -> None:
         self._lwd_dp_size = lwd_dp_size
         self._lwd_control_plane: LwdControlPlane | None = None
         self._lwd_sender: LwdControlSender | None = None
-        # has_work state at the last transition log; None = not logged yet.
-        self._lwd_last_has_work_state: tuple[bool, bool, bool] | None = None
         # The topology-file watch stop event predates everything fallible:
         # shutdown reaches it after a failed assembly too.
         self._lwd_topology_watch_stop = threading.Event()
@@ -131,6 +140,23 @@ class LwdBaseEngineCore(EngineCoreProc):
         if not scheduler_config.enable_chunked_prefill and chunked_prefill_wanted:
             scheduler_config.enable_chunked_prefill = True
         self.lwd_config = vllm_config.lwd_config
+        self._lwd_observability_owner = not lwd_observability.enabled
+        if self._lwd_observability_owner:
+            dp_rank = vllm_config.parallel_config.data_parallel_index
+            connections = tuple(
+                connection
+                for connection in self.lwd_config.connections
+                if connection.connection_id.dp_idx == dp_rank
+            )
+            lwd_observability.configure(
+                self.lwd_config.topology.observability,
+                role=self.lwd_role,
+                instance_id=self.lwd_config.instance_id,
+                connections=connections,
+                startup_timeout_s=(
+                    self.lwd_config.topology.control_plane.handshake_timeout_s
+                ),
+            )
         try:
             self._lwd_assemble()
         except BaseException:
@@ -161,18 +187,17 @@ class LwdBaseEngineCore(EngineCoreProc):
 
     def _lwd_topology_watch_enabled(self) -> bool:
         """The shared side of a scene watches its plan: the edge engine in
-        edge_share (clouds are added to the running shared engine), the
-        cloud engine in cloud_share (edges are added to the running shared
-        cloud). In lwd_cluster BOTH sides watch — each edge engine detects
-        new clouds to connect to, each cloud engine detects new edges to
-        accept; each applies only the connections of its own instance
-        (see the apply hooks). Device comm never watches — the HCCL path
-        stays untouched."""
+        edge_share (clouds are added to the running shared engine); in
+        lwd_cluster BOTH sides watch — each edge engine detects new clouds
+        to connect to, each cloud engine detects new edges to accept; each
+        applies only the connections of its own instance (see the apply
+        hooks). Device comm never watches — the HCCL path stays
+        untouched."""
         scene = self.lwd_config.topology.deployment.scene
-        if scene == "lwd_cluster":
-            return self.lwd_config.topology.is_host_comm
-        watched = "edge_share" if self.lwd_config.role == "edge" else "cloud_share"
-        return self.lwd_config.topology.is_host_comm and scene == watched
+        return self.lwd_config.topology.is_host_comm and (
+            scene == "lwd_cluster"
+            or (scene == "edge_share" and self.lwd_config.role == "edge")
+        )
 
     def _lwd_start_topology_watch(self) -> None:
         """Start the mtime poll thread: it owns nothing but the stat and
@@ -303,10 +328,16 @@ class LwdBaseEngineCore(EngineCoreProc):
         )
         return plane
 
-    def _lwd_send(self, peer: LwdPeer, message: LwdMessage) -> bool:
+    def _lwd_send(
+        self,
+        peer: LwdPeer,
+        message: LwdMessage,
+        *,
+        extra: LwdExtra | None = None,
+    ) -> bool:
         """Queue `message` for `peer`; False when the outbound queue is full."""
-        assert self._lwd_sender is not None, "control plane not started"
-        return self._lwd_sender.send(peer, lwd_encode_message(message))
+        assert self._lwd_sender is not None
+        return self._lwd_sender.send(peer, lwd_encode_message(message, extra=extra))
 
     def _lwd_fail(self, reason: str) -> None:
         """Any thread: fail the engine on the engine thread, where
@@ -572,20 +603,22 @@ class LwdBaseEngineCore(EngineCoreProc):
         them; malformed payloads and unknown types are dropped here with a
         warning."""
         try:
-            msg = self._lwd_decode(payload)
+            msg, extra = self._lwd_decode(payload)
         except (msgspec.DecodeError, msgspec.ValidationError) as e:
             lwd_logger.warning("[comm] drop malformed payload from %s: %s", peer, e)
             return
-        if not self._lwd_dispatch_message(peer, msg):
+        if not self._lwd_dispatch_message(peer, msg, extra):
             lwd_logger.warning(
                 "[comm] drop unexpected frame %r from %s", type(msg), peer
             )
 
-    def _lwd_decode(self, payload: bytes) -> LwdMessage:
-        """Decode a payload sent by the peer role."""
+    def _lwd_decode(self, payload: bytes) -> tuple[LwdMessage, LwdExtra]:
+        """Decode a payload and its extra for the peer role."""
         raise NotImplementedError
 
-    def _lwd_dispatch_message(self, peer: LwdPeer, msg: LwdMessage) -> bool:
+    def _lwd_dispatch_message(
+        self, peer: LwdPeer, msg: LwdMessage, extra: LwdExtra
+    ) -> bool:
         """IO thread; must not block. True = handled, False = unknown."""
         raise NotImplementedError
 
@@ -612,29 +645,19 @@ class LwdBaseEngineCore(EngineCoreProc):
         elif request_type == EngineCoreRequestType.EXECUTOR_FAILED and isinstance(
             request, _LwdControlPlaneFailed
         ):
+            if self._lwd_observability_owner:
+                lwd_observability.snapshot("CONTROL_PLANE_FAILURE")
             raise RuntimeError(f"[LWD] control plane failed: {request.reason}")
         else:
             super()._handle_client_request(request_type, request)
-
-    def has_work(self) -> bool:
-        """Native three-source check, logging its transitions (lwd_logger,
-        level VLLM_LWD_LOG_LEVEL, silent by default)."""
-        state = (
-            self.engines_running,
-            self.scheduler.has_requests(),
-            bool(self.batch_queue),
-        )
-        if state != self._lwd_last_has_work_state:
-            lwd_logger.info(
-                "[has_work] engines_running=%s has_requests=%s batch_queue=%s",
-                *state,
-            )
-            self._lwd_last_has_work_state = state
-        return any(state)
 
     def shutdown(self) -> None:
         # Also reached after a failed assembly, before the plane exists.
         self._lwd_topology_watch_stop.set()
         if self._lwd_control_plane is not None:
             self._lwd_control_plane.shutdown()
-        super().shutdown()
+        try:
+            super().shutdown()
+        finally:
+            if getattr(self, "_lwd_observability_owner", False):
+                lwd_observability.shutdown()

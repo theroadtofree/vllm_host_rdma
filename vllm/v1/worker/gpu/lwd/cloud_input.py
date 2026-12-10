@@ -15,7 +15,7 @@ class LwdCloudBatchView(NamedTuple):
     idx_mapping_np: np.ndarray
     num_scheduled_tokens: np.ndarray
     num_computed_tokens_np: np.ndarray
-    prefill_len_np: np.ndarray
+    prompt_len_np: np.ndarray
     query_start_loc_np: np.ndarray
 
 
@@ -67,8 +67,8 @@ class LwdCloudInputAssembler:
         self.max_num_tokens = max_num_tokens
         self.enable_lookahead = enable_lookahead
         self.prompt_stage = prompt_stage
-        self._request_connection: Callable[[str], LwdConnectionId] = (
-            lambda _req_id: LwdConnectionId(0, 0, 0)
+        self._request_connection: Callable[[str], LwdConnectionId] = lambda _req_id: (
+            LwdConnectionId(0, 0, 0)
         )
         self._up_src_ranks: dict[LwdConnectionId, int] | None = None
         self._local_rank = 0
@@ -133,7 +133,7 @@ class LwdCloudInputAssembler:
             if view.idx_mapping_np[index] < 0:
                 continue
             start = int(view.num_computed_tokens_np[index])
-            prompt_len = int(view.prefill_len_np[index])
+            prompt_len = int(view.prompt_len_np[index])
             scheduled = int(view.num_scheduled_tokens[index])
             rows = min(scheduled, prompt_len - start)
             if rows > 0:
@@ -159,17 +159,24 @@ class LwdCloudInputAssembler:
         return self.hidden_size
 
     def _window_buffer(self, numel: int) -> tuple[torch.Tensor, int]:
-        if self._window_device is None:
-            capacity = max(numel, self.max_num_tokens * self._elements_per_row())
+        if self._window_device is None or self._window_device[0].numel() < numel:
+            for event in self._window_used_events:
+                if event is not None:
+                    event.synchronize()
+            capacity = (
+                max(numel, self.max_num_tokens * self._elements_per_row())
+                if self._window_device is None
+                else numel
+            )
             self._window_device = [
                 torch.empty(capacity, dtype=torch.bfloat16, device=self.device)
                 for _ in range(2)
             ]
-        if self._window_device[0].numel() < numel:
-            self._window_device = [
-                torch.empty(numel, dtype=torch.bfloat16, device=self.device)
-                for _ in range(2)
-            ]
+            if self.device.type == "cpu":
+                self._window_used_events = [None, None]
+            else:
+                allocated = torch.cuda.current_stream(self.device).record_event()
+                self._window_used_events = [allocated, allocated]
         index = self._window_flip
         self._window_flip ^= 1
         return self._window_device[index][:numel], index
@@ -238,7 +245,7 @@ class LwdCloudInputAssembler:
         indices = []
         for window in plan:
             next_row = window.start + window.rows
-            if next_row < int(view.prefill_len_np[window.req_index]):
+            if next_row < int(view.prompt_len_np[window.req_index]):
                 indices.append(int(view.idx_mapping_np[window.req_index]))
         return indices
 
@@ -254,7 +261,7 @@ class LwdCloudInputAssembler:
         for window in plan:
             req_state_idx = int(view.idx_mapping_np[window.req_index])
             next_row = window.start + window.rows
-            if next_row >= int(view.prefill_len_np[window.req_index]):
+            if next_row >= int(view.prompt_len_np[window.req_index]):
                 continue
             if next_row >= int(self.prompt_stage.recv_rows(window.req_id)):
                 raise RuntimeError(

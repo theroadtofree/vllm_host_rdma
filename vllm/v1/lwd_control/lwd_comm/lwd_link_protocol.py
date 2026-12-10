@@ -64,7 +64,6 @@ class LwdLinkHello(msgspec.Struct, tag=True, gc=False):  # type: ignore[call-arg
     """Edge -> cloud. Registers the edge; retried until answered."""
 
     link_version: int
-    message_version: int
     instance_id: int
     dp_rank: int
     dp_size: int

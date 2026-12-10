@@ -30,10 +30,15 @@ class LwdConfig:
     api: LwdAPIConfig = field(default_factory=LwdAPIConfig)
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "api",
+            LwdAPIConfig.from_instance(self.instance, self.role, self.topology),
+        )
         self.api.validate_topology(self)
 
     @classmethod
-    def from_dict(cls, raw: Any, *, api: LwdAPIConfig | None = None) -> "LwdConfig":
+    def from_dict(cls, raw: Any) -> "LwdConfig":
         if isinstance(raw, dict) and "coordination" in raw:
             raise ValueError(
                 "[LWD] coordination is retired from lwd_config; "
@@ -43,9 +48,7 @@ class LwdConfig:
             )
         entry = TypeAdapter(_LwdEntry).validate_python(raw)
         path, role, identity = entry["path"], entry["role"], entry["instance_id"]
-        return cls.from_topology(
-            path, role, identity, LwdTopology.from_file(path), api=api
-        )
+        return cls.from_topology(path, role, identity, LwdTopology.from_file(path))
 
     @classmethod
     def from_topology(
@@ -54,8 +57,6 @@ class LwdConfig:
         role: str,
         identity: int,
         topology: LwdTopology,
-        *,
-        api: LwdAPIConfig | None = None,
     ) -> "LwdConfig":
         """Build an entry around an already parsed in-memory topology."""
         instance = topology.instance(role, identity)
@@ -74,7 +75,6 @@ class LwdConfig:
             identity,
             topology,
             coordination,
-            api=api if api is not None else LwdAPIConfig(),
         )
 
     @property
@@ -83,13 +83,13 @@ class LwdConfig:
 
     @property
     def connections(self) -> tuple[LwdDPConnection, ...]:
-        if self.role == "edge" and self.topology.deployment.scene == "edge_share":
-            # All logical frontends share this one physical engine. It owns
-            # every logical edge -> cloud connection, while attach-only API
-            # processes never create a second engine or HCCL world.
-            return tuple(
-                connection
-                for edge in self.topology.edges
-                for connection in self.topology.connections("edge", edge.id)
-            )
-        return self.topology.connections(self.role, self.instance_id)
+        # A shared edge engine exists only in edge_share: its primary is
+        # edge 0 and it owns every logical edge -> cloud connection. In all
+        # other scenes each instance owns its own independent engine, so the
+        # group is just this instance. ``api`` blocks only name frontend
+        # registration endpoints and never change the grouping.
+        return tuple(
+            connection
+            for identity in self.topology.engine_members(self.role, self.instance_id)
+            for connection in self.topology.connections(self.role, identity)
+        )

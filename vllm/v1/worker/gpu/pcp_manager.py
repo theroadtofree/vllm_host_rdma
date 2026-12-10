@@ -693,6 +693,11 @@ class PCPManager:
             dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
             num_computed_tokens_np=local_start_pos_np,
             prefill_len_np=local_prefill_len_np,
+            prompt_len_np=(
+                None
+                if input_batch.prompt_len_np is None
+                else input_batch.prompt_len_np[local_to_global_batch_req_idx_np]
+            ),
             num_computed_prefill_tokens_np=local_num_computed_prefill_tokens_np,
             is_prefilling_np=local_is_prefilling_np,
             max_seq_len_np=None,

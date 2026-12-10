@@ -516,9 +516,9 @@ next() -> LwdCloudDpTarget | None
 
 | 场景 | HTTP 监听数 | 单请求候选集 | 关键约束 |
 | --- | ---: | --- | --- |
-| `single_instance` 单边单云 | D | 本云 D 个 DP | DP=1 退化为一个监听、一个 probe；关闭 coordination 时原生 nonce/READY 路径不变 |
+| `lwd_cluster` 单边单云 | D | 本云 D 个 DP | DP=1 退化为一个监听、一个 probe；关闭 coordination 时原生 nonce/READY 路径不变 |
 | `edge_share` 多实例、共享边引擎 | 所有云 `ΣD` | 每个逻辑边仅看到一对一链接云的 D 个 DP | 物理引擎可见全部地址，但请求按 `client_index → edge_id → instance_links` 过滤，不能跨逻辑边路由 |
-| `cloud_share` 云侧复用 | D | 每个边看到同一云的 D 个 DP | 不多套监听；多个边共享相同 DP listener，probe key 和 canonical request ID 防止串边 |
+| `lwd_cluster` 云侧复用（共享云形态） | D | 每个边看到同一云的 D 个 DP | 不多套监听；多个边共享相同 DP listener，probe key 和 canonical request ID 防止串边 |
 | `lwd_cluster` 多边多云 | 所有云 `ΣD` | 全互联时每个边看到全部 `ΣD` 个 DP | 两云 DP=2 即四个监听、每边四个并发候选；健康与失败按 DP 隔离 |
 
 对于所有场景：
@@ -646,7 +646,7 @@ prefix probe HTTP 请求数从当前“选中一云后的 D 次内部命令”�
 - `edge_share` 显式一对一 links 正常通过；其缺省全互联在现有一对一约束下明确报错。
 - 同机多 DP 端口冲突、跨端口类型冲突、非法 URL、缺失 DP endpoint。
 - `edge_share` 只派生一对一链接候选。
-- `cloud_share` 多边共享同一 DP endpoint，但请求身份不同。
+- `lwd_cluster` 共享云形态：多边共享同一 DP endpoint，但请求身份不同。
 - 旧字段明确报错，不静默回退。
 - 拓扑生成器产生完整且无冲突的新配置。
 
@@ -679,7 +679,7 @@ prefix probe HTTP 请求数从当前“选中一云后的 D 次内部命令”�
 | --- | --- |
 | 单边单云 DP=1/2 | 基线精度、prefix 最优命中、长序列、背压、早收、抢占 |
 | 多实例/edge_share | 多前端注册、逻辑边候选隔离、client_index 输出归组 |
-| 云侧复用/cloud_share | 同 request ID、跨边 prefix、usage 归属、混合 batch DOWN 隔离 |
+| 云侧复用/lwd_cluster 共享云形态 | 同 request ID、跨边 prefix、usage 归属、混合 batch DOWN 隔离 |
 | 多边多云/lwd_cluster | 每边四候选、跨云最优命中、单 DP 故障、慢 DP、全连接矩阵 |
 
 补充异常与长稳：

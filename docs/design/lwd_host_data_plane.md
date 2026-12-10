@@ -18,7 +18,7 @@ The default LWD data plane (see [lwd_data_plane.md](lwd_data_plane.md)) runs ins
 ```yaml
 deployment:
   mode: 0
-  scene: single_instance
+  scene: lwd_cluster
   edges_num: 1
   clouds_num: 1
   data_plane_comm: host          # device | host
@@ -38,6 +38,13 @@ qos:
   data_plane: {traffic_class: 106, sl: 5}   # optional; defaults to 138 / 4
   ctrl_plane: {dscp: 26}                    # optional; defaults to 48
 ```
+
+Frontend sharing is also declared in the topology, with an optional
+`edges[].api` block (`rpc_port` on the engine primary, `attach` on the edges
+whose frontends join it). It is accepted **only in `scene: edge_share`** on
+either data plane; other scenes reject it and run one independent engine per
+instance. See [`lwd_frontend_attach.md`](lwd_frontend_attach.md) for the
+schema and a multi-edge example.
 
 | Field | Meaning |
 | --- | --- |
@@ -101,6 +108,7 @@ With `deployment: sidecar` the listener lives in a dedicated transport daemon, o
 - the first engine process spawns it with the parent environment and sets `LD_LIBRARY_PATH` for libucp;
 - the engine attaches over a ctl unix socket (protocol version is checked on attach) and passes memfd-backed shared memory with `SCM_RIGHTS`;
 - the data path is an SPSC command ring (engine → daemon) and completion ring (daemon → engine) over that shared memory, with two pipe pairs for wake-up instead of polling;
+- engine and daemon load the system `libatomic.so.1` on Linux to publish ring entries and return slots using acquire/release indices. Upgrade the engines and their sidecars together.
 - the daemon owns every channel and listener; an engine exit detaches its sessions, and a daemon with no session for 30 s exits.
 
 `in_process` keeps the same channel code inside the engine and is the default: fewer moving parts, one process to observe.
@@ -164,7 +172,7 @@ Anything that needs libucp, RoCE hardware or an NPU requires verification on the
 
 ## Multi-edge and multi-cloud
 
-`cloud_share` (several edges share one cloud DP), `lwd_cluster` (one edge reaches every cloud) and `edge_share` are supported in host mode. Constraints:
+`edge_share` and `lwd_cluster` (the full-mesh family: one-edge-one-cloud, several edges sharing one cloud DP, or one edge reaching every cloud) are supported in host mode. Constraints:
 
 - one listener per cloud DP, shared by every edge connected to it;
 - edge `tensor_parallel_size=1`; cloud TP is unrestricted;

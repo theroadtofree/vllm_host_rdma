@@ -70,10 +70,10 @@ def _topology(
     )
 
 
-def test_single_instance_groups_each_side_and_pairs_the_first_ranks() -> None:
+def test_single_pair_groups_each_side_and_pairs_the_first_ranks() -> None:
     spec = LwdParallelGroupsSpec.from_topology(
         _topology(
-            "single_instance",
+            "lwd_cluster",
             [_instance(0, [[0, 1]], cloud=False)],
             [_instance(0, [[2, 3, 4, 5]], cloud=True)],
             [(0, 0)],
@@ -97,10 +97,10 @@ def test_single_instance_groups_each_side_and_pairs_the_first_ranks() -> None:
     assert spec.channel_endpoints_of(1) == ()
 
 
-def test_single_instance_multi_dp_serves_every_cloud_dp_from_one_edge() -> None:
+def test_single_pair_multi_dp_serves_every_cloud_dp_from_one_edge() -> None:
     spec = LwdParallelGroupsSpec.from_topology(
         _topology(
-            "single_instance",
+            "lwd_cluster",
             [_instance(0, [[0], [0]], cloud=False)],
             [_instance(0, [[1, 2], [3, 4]], cloud=True)],
             [(0, 0)],
@@ -203,7 +203,7 @@ def test_full_mesh_cluster_connects_every_edge_to_every_cloud() -> None:
 def test_rank_outside_the_world_has_no_tp_group() -> None:
     spec = LwdParallelGroupsSpec.from_topology(
         _topology(
-            "single_instance",
+            "lwd_cluster",
             [_instance(0, [[0]], cloud=False)],
             [_instance(0, [[1]], cloud=True)],
             [(0, 0)],
@@ -226,7 +226,7 @@ def _host_config(
         {
             "deployment": {
                 "mode": 0,
-                "scene": "single_instance",
+                "scene": "lwd_cluster",
                 "edges_num": 1,
                 "clouds_num": 1,
                 "data_plane_comm": "host",
@@ -275,7 +275,7 @@ def _host_config(
 def _device_config(role: str, *, dp_count: int, dp_size: int) -> Any:
     """Device layout of one edge and one cloud: shared world, per-DP ranks."""
     topology = _topology(
-        "single_instance",
+        "lwd_cluster",
         [_instance(0, [[0]] * dp_count, cloud=False)],
         [_instance(0, [[index + 1] for index in range(dp_count)], cloud=True)],
         [(0, 0)],
