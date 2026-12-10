@@ -34,6 +34,26 @@ import dataclasses
 from typing import Any
 
 from vllm.v1.lwd_comm.data_comm import ucx_channel_uct
+from vllm.v1.lwd_comm.data_comm.ucx_channel_uct import (
+    LwdHostDoneEvent,
+    LwdUcxChannel,
+    LwdUcxConfig,
+    LwdUcxListener,
+    LwdUcxOp,
+)
+
+__all__ = [
+    "LwdUcxChannel",
+    "LwdUcxConfig",
+    "LwdHostDoneEvent",
+    "LwdUcxListener",
+    "LwdUcxOp",
+    "DEFAULT_BACKEND",
+    "channel_class",
+    "listener_class",
+    "make_cfg",
+    "normalize_backend",
+]
 
 DEFAULT_BACKEND = "uct"
 
@@ -82,3 +102,8 @@ def make_cfg(backend: Any = DEFAULT_BACKEND, **fields: Any) -> Any:
     cls = _load_backend(normalize_backend(backend)).LwdUcxConfig
     names = {f.name for f in dataclasses.fields(cls)}
     return cls(**{k: v for k, v in fields.items() if k in names})
+
+# module-level convenience aliases: code that reaches through the module
+# (ucx_channel.logger, monkeypatched loggers in tests) sees the UCT
+# implementation's objects
+logger = ucx_channel_uct.logger
