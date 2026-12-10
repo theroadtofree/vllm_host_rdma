@@ -795,9 +795,15 @@ class LwdUcxChannel:
             )
             link.tcp_fd = fd  # the channel owns the fd (keepalive)
         except Exception:
-            logger.exception(
+            # transient by nature: the peer is mid-startup / mid-restart
+            # during the connect window and the supervisor retries with
+            # backoff (its every-10th warning is the operator signal).
+            # The per-attempt detail -- with traceback -- goes to the
+            # opt-in lwd log so the default error log stays clean during
+            # the normal startup overlap.
+            lwd_logger.warning(
                 "[ucx-chan][hs] %s: handshake with %s:%d failed",
-                self._name, host, port,
+                self._name, host, port, exc_info=True,
             )
             with contextlib.suppress(Exception):
                 _sock.c_close(fd)
