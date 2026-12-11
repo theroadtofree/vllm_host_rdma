@@ -257,13 +257,16 @@ def main() -> int:
     keep = []
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
-            getattr(t, "id", "") in ("_ADDR_FMT", "_ADDR_HDR")
+            getattr(t, "id", "") in (
+                "_ADDR_FMT", "_ADDR_HDR", "_CAPS_MTU_FMT", "_CAPS_MTU_SIZE"
+            )
             for t in node.targets
         ) or isinstance(node, ast.FunctionDef) and node.name in (
-            "_pack_addrs", "_unpack_addrs", "addrs_blob_len"
+            "_pack_addrs", "_unpack_addrs", "addrs_blob_len",
+            "pack_caps_mtu", "parse_caps_mtu",
         ):
             keep.append(node)
-    assert len(keep) == 5, f"helpers not found: {[n.name for n in keep]}"
+    assert len(keep) == 9, f"helpers not found: {keep!r}"
     ns = {"struct": struct}
     exec(compile(ast.Module(body=keep, type_ignores=[]), "uct_link.py", "exec"), ns)
     from types import SimpleNamespace
@@ -302,7 +305,22 @@ def main() -> int:
         for o, ln in plan[:-1]:
             assert o % 4096 == 0 and ln % 4096 == 0, (o, ln)
         assert len(plan) <= n_eps
-    print(f"STRIPE-PLAN: OK (e.g. 128MB/4eps -> {stripe_plan(134217728, 4)})")
+    # align parameter: slice lengths must be multiples of the GIVEN align
+    # (the link's real path MTU -- e.g. CX4LX/CX5 ports forced to 2048 by
+    # ib_iface.c:1626), and non-power-of-2 aligns must work too (the //
+    # rounding style assumes no power-of-2)
+    for size, n_eps, align in (
+        (100000, 4, 2048),    # forced-2048 hardware: 24576-byte slices
+        (100000, 4, 1500),    # non-power-of-2: 24000-byte slices
+        (134217728, 4, 1),    # align disabled -> exact even split
+    ):
+        plan = stripe_plan(size, n_eps, align)
+        assert sum(ln for _, ln in plan) == size, (size, align, plan)
+        for o, ln in plan[:-1]:
+            assert o % align == 0 and ln % align == 0, (o, ln, align)
+        assert len(plan) <= n_eps
+    print(f"STRIPE-PLAN: OK (e.g. 128MB/4eps -> {stripe_plan(134217728, 4)}, "
+          f"100KB/4eps@2048 -> {stripe_plan(100000, 4, 2048)})")
 
     if uct_link is not None:
         dev = bytes(range(17))
@@ -322,6 +340,15 @@ def main() -> int:
         print(f"ADDRS-ROUNDTRIP: OK (3 eps, {len(blob)} B blob)")
     else:
         print("ADDRS-ROUNDTRIP: SKIPPED (vllm package import unavailable)")
+
+    # ---- caps MTU trailer (the handshake path-MTU fuse) ---------------
+    body = b"slot-data" + uct_link.pack_caps_mtu(4096)
+    assert uct_link.parse_caps_mtu(body, len(body) - 4) == 4096
+    assert uct_link.parse_caps_mtu(body, 0) is None                    # not at trailer
+    assert uct_link.parse_caps_mtu(b"xy", 0) is None                   # too short
+    assert uct_link.parse_caps_mtu(body + b"z", len(body) - 4) is None  # trailing garbage
+    assert uct_link.parse_caps_mtu(b"", 0) is None
+    print("CAPS-MTU: OK (trailer parsed; absent/misplaced -> None)")
 
     os.environ["UCX_NET_DEVICES"] = "rocep131s0f1:1,enp131s0f1"
     lib = _FakeLib(uct)

@@ -105,13 +105,46 @@ def addrs_blob_len(blob: bytes) -> int:
     return _ADDR_HDR + dlen + ilen + n_eps * elen
 
 
-def stripe_plan(size: int, n_eps: int) -> list[tuple[int, int]]:
+# caps trailer: this side's ACTUAL wire packet size (the QP path MTU from
+# attr.cap.put_align_mtu). The MTU fuse: Ethernet has no fragmentation, so
+# a two-end path-MTU mismatch means the larger side's RDMA frames are
+# silently dropped by the smaller side's NIC -- handshake, doorbells and
+# small AMs all pass, only big striped puts blackhole, in one direction.
+# Exchanging this at handshake time turns that into a startup warning.
+_CAPS_MTU_FMT = "!I"
+_CAPS_MTU_SIZE = struct.calcsize(_CAPS_MTU_FMT)
+
+
+def pack_caps_mtu(mtu: int) -> bytes:
+    """Our caps trailer: the wire packet size the peer compares against."""
+    return struct.pack(_CAPS_MTU_FMT, mtu)
+
+
+def parse_caps_mtu(caps: bytes, off: int) -> int | None:
+    """Peer's wire packet size from the caps trailer at ``off`` (exactly
+    4 bytes from the end), or None when the trailer is absent (short
+    body / offset not at the trailer / trailing garbage)."""
+    if off + _CAPS_MTU_SIZE != len(caps):
+        return None
+    return struct.unpack_from(_CAPS_MTU_FMT, caps, off)[0]
+
+
+def stripe_plan(size: int, n_eps: int, align: int = 4096) -> list[tuple[int, int]]:
     """(offset, length) slice plan for a striped put: min(n_eps,
-    size/MIN_RMA_CHUNK) slices, 4K-aligned even slices, the last slice
-    takes the remainder. sum(lengths) == size, offsets ascending."""
+    size/MIN_RMA_CHUNK) slices, each slice length rounded down to a
+    multiple of ``align`` -- the sender's ACTUAL wire packet size (the
+    QP path MTU reported by attr.cap.put_align_mtu, which can sit below
+    the configured port MTU: ib_iface.c:1626 forces CX4LX/CX5/CX6 ports
+    to 2048), so every QP carries whole MTU packets; 4096 is also a
+    multiple of opt_zcopy_align (512, the NIC's PCIe DMA alignment), so
+    slice START addresses stay aligned given an aligned base. The last
+    slice takes the remainder. sum(lengths) == size, offsets ascending.
+    ``align <= 1`` disables rounding."""
+    if align <= 1:
+        align = 1
     n_active = max(1, min(n_eps, size // _u.MIN_RMA_CHUNK))
     if n_active > 1:
-        chunk = (size // n_active) & ~0xFFF
+        chunk = (size // n_active) // align * align
         if chunk == 0:
             n_active = 1
     if n_active == 1:
@@ -353,6 +386,12 @@ class UctLink:
         self.ep_addr_len = self._attr.ep_addr_len
         self.am_max_bcopy = self._attr.cap.am_max_bcopy
         self.put_max_zcopy = self._attr.cap.put_max_zcopy
+        # wire packet size = the QP path MTU as the transport reports it
+        # (may sit BELOW the configured port MTU: ib_iface.c:1626 forces
+        # CX4LX/CX5/CX6 ports down to 2048); stripe_plan rounds slices
+        # to a multiple of this. opt_zcopy_align (PCIe DMA alignment)
+        # divides every MTU the verbs enum can report, so it is implied.
+        self.put_align_mtu = self._attr.cap.put_align_mtu or 4096
         # ep grid: n_paths (network path diversity; the transport already
         # parsed UCX_IB_NUM_PATHS into dev_num_paths) x n_lanes (stripe
         # width per frame; UCX_MAX_RNDV_LANES, 0 -> auto from the env).
@@ -369,9 +408,11 @@ class UctLink:
         self.n_eps_eff = self.n_eps
         lwd_logger.info(
             "[uct][iface-attr] dev=%r flags=%#x cap.am_max_bcopy=%d "
-            "cap.put_max_zcopy=%d addr_len(dev/iface/ep)=%d/%d/%d "
+            "cap.put_max_zcopy=%d cap.put_align_mtu=%d "
+            "addr_len(dev/iface/ep)=%d/%d/%d "
             "dev_num_paths=%d -> n_paths=%d n_lanes=%d n_eps=%d",
             self.dev_name, flags, self.am_max_bcopy, self.put_max_zcopy,
+            self.put_align_mtu,
             self.device_addr_len, self.iface_addr_len, self.ep_addr_len,
             self._attr.dev_num_paths, self.n_paths, self.n_lanes, self.n_eps,
         )
@@ -739,7 +780,10 @@ class UctLink:
         dropped: its iov/comp memory is referenced by in-flight WRs."""
         memh = self.block_memh.get(blk_index)
         n_eps = self.n_eps_eff
-        plan = stripe_plan(size, n_eps)
+        # align = THIS link's actual wire packet size (attr.put_align_mtu):
+        # slice lengths land on whole MTU packets per QP; the old hardcoded
+        # 4K was the same idea, but read from the transport instead
+        plan = stripe_plan(size, n_eps, self.put_align_mtu)
         n_active = len(plan)
         iovs = []
         for off, ln in plan:
