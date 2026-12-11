@@ -55,3 +55,37 @@ def test_encoder_passthrough_matches_native_unpacking() -> None:
     assert new_encoder_compute_budget == 1024
     assert external_load_encoder_input == []
     assert duplicate_encoder_inputs == []
+
+
+def test_update_from_output_tolerates_a_retired_connection_watermark() -> None:
+    """Kill-first scale-in regression: the worker's UP-send books clear
+    with the data-plane retirement, but a watermark report built before it
+    can still carry a retired connection's id once — the account lookup
+    must drop it, not kill the engine (a live incident: the first request
+    after a 2e2c -> 2e1c shrink crashed the engine core with a KeyError
+    on the retired id)."""
+    from types import SimpleNamespace
+
+    from vllm.config.lwd.topology import LwdConnectionId
+    from vllm.v1.lwd_control.control_edge_scheduler.lwd_cloud_dp_account import (
+        LwdCloudDpAccount,
+    )
+
+    scheduler = object.__new__(LwdEdgeScheduler)
+    removed = LwdConnectionId(0, 1, 0)
+    live = LwdConnectionId(0, 0, 0)
+    scheduler._lwd_accounts = {live: LwdCloudDpAccount(live)}
+    scheduler._lwd_announced_refills = {(removed, 3), (live, 4), (live, 99)}
+    # The bare engine under test carries no admission metadata machinery.
+    scheduler._lwd_release_expired_admission_metadata = lambda: None
+    model_runner_output = SimpleNamespace(
+        lwd_up_send_watermarks={removed: 3, live: 4}
+    )
+
+    # No KeyError: the retired id's watermark drops, its refill announcement
+    # leaves with it, and the live account's watermark applies (prunes the
+    # announcement its watermark covers, keeps the one above it).
+    assert (
+        scheduler.update_from_output(SimpleNamespace(), model_runner_output) == {}
+    )
+    assert scheduler._lwd_announced_refills == {(live, 99)}

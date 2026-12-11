@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, NoReturn, Protocol
 
 import torch
 
+from vllm.config.lwd.topology import LwdDPConnection
 from vllm.distributed.lwd.lwd_data_plane import LwdDataPlane
 from vllm.distributed.lwd.lwd_transfer_future import LwdTransferFuture
 from vllm.distributed.lwd.lwd_types import (
@@ -29,6 +30,9 @@ from vllm.v1.core.sched.output import LwdEmbedBatch, LwdUnembedBatch
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.lwd_comm.lwd_pinned_staging import LwdPinnedStaging
 from vllm.v1.lwd_comm.lwd_up_payload import LwdUpPayloadLayout, hash_layer_count
+from vllm.v1.lwd_control.lwd_comm.lwd_data_plane_hooks import (
+    register_data_plane_remove_hook,
+)
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdRunnerKind
 from vllm.v1.lwd_control.lwd_exceptions import LwdTransferFailedError
 from vllm.v1.lwd_control.lwd_model.deepseek_v41.lwd_engram_hasher import LwdEngramHasher
@@ -87,6 +91,15 @@ class LwdEdgeExecutionMixin:
             ConnectionId, deque[tuple[int, LwdTransferFuture]]
         ] = {}
         self._lwd_up_send_watermarks: dict[ConnectionId, int] = {}
+        # Kill-first scale-in: the engine's retirement notify reaches this
+        # mixin in-process (the uniproc edge runs the runner beside the
+        # engine thread), so the UP-send books clear with the plan. Without
+        # this, every step's ModelRunnerOutput keeps reporting the retired
+        # connection's watermark and the scheduler's account lookup dies on
+        # it (a live incident: the first request after the shrink killed
+        # the engine). Device comm registers too but never receives a
+        # notify — the shrink path is host-only by its gate.
+        register_data_plane_remove_hook(self._lwd_retire_connection)
         # The cloud owns Engram tables; the edge only needs their hash layout.
         self.engram_hasher = LwdEngramHasher.from_model_config(self.model_config)
         self.up_payload_layout = LwdUpPayloadLayout(self.model_config.get_hidden_size())
@@ -230,6 +243,21 @@ class LwdEdgeExecutionMixin:
                     self._lwd_up_send_watermarks[connection] = seqno
                     self._lwd_raise_transfer_failure(connection, [seqno], exc)
                 self._lwd_up_send_watermarks[connection] = seqno
+
+    def _lwd_retire_connection(self, conn: LwdDPConnection) -> None:
+        """Kill-first scale-in (the data-plane remove hook): drop the
+        retired connection's UP-send books. The in-flight entries belong to
+        requests the silence teardown already aborted — their futures
+        settle on the shut-down channels and no LwdTransferFailedError
+        must surface for them — and without dropping the id, every
+        subsequent step's watermark report would carry a member the
+        scheduler no longer has an account for."""
+        connection = conn.connection_id
+        self._lwd_up_send_inflight.pop(connection, None)
+        self._lwd_up_send_watermarks.pop(connection, None)
+        lwd_logger.debug(
+            "[lwd-edge] UP-send books dropped for retired %s", connection
+        )
 
     def _lwd_watermarked_output(
         self, connection: ConnectionId | None = None

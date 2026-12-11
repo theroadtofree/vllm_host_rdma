@@ -550,7 +550,27 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         consume send watermarks."""
         watermarks = getattr(model_runner_output, "lwd_up_send_watermarks", {})
         for connection_id, watermark in watermarks.items():
-            self._lwd_accounts[connection_id].note_send_watermark(watermark)
+            account = self._lwd_accounts.get(connection_id)
+            if account is None:
+                # A retired connection's last report: the worker's UP-send
+                # books clear with the data-plane retirement, but a report
+                # built before it can still carry the id once, and the
+                # account is gone with the plan. Drop the watermark and the
+                # refill announcements waiting on the retired id — a
+                # KeyError here would kill the engine over a member that
+                # left it.
+                self._lwd_announced_refills = {
+                    key
+                    for key in getattr(self, "_lwd_announced_refills", set())
+                    if key[0] != connection_id
+                }
+                lwd_logger.debug(
+                    "[edge-sched] dropping watermark %d of retired %s",
+                    watermark,
+                    connection_id,
+                )
+                continue
+            account.note_send_watermark(watermark)
             self._lwd_announced_refills = {
                 key
                 for key in getattr(self, "_lwd_announced_refills", set())
