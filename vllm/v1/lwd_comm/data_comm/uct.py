@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import ctypes
 import os
-import re
+import regex as re
 import threading
 
 try:  # normal deployment: the vllm package loggers
