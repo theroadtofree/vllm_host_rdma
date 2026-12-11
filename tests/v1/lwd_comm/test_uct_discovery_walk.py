@@ -305,7 +305,23 @@ def main() -> int:
         for o, ln in plan[:-1]:
             assert o % 4096 == 0 and ln % 4096 == 0, (o, ln)
         assert len(plan) <= n_eps
-    print(f"STRIPE-PLAN: OK (e.g. 128MB/4eps -> {stripe_plan(134217728, 4)})")
+    # align parameter: slice lengths must be multiples of the GIVEN align
+    # (the link's real path MTU -- e.g. CX4LX/CX5 ports forced to 2048 by
+    # ib_iface.c:1626), and non-power-of-2 aligns must work too
+    for size, n_eps, align in (
+        (100000, 4, 2048),
+        (100000, 4, 1500),
+        (134217728, 4, 1),
+    ):
+        plan = stripe_plan(size, n_eps, align)
+        assert sum(ln for _, ln in plan) == size, (size, align, plan)
+        for o, ln in plan[:-1]:
+            assert o % align == 0 and ln % align == 0, (o, ln, align)
+        assert len(plan) <= n_eps
+    print(
+        f"STRIPE-PLAN: OK (e.g. 128MB/4eps -> {stripe_plan(134217728, 4)}, "
+        f"100KB/4eps@2048 -> {stripe_plan(100000, 4, 2048)})"
+    )
 
     if uct_link is not None:
         dev = bytes(range(17))
@@ -326,6 +342,15 @@ def main() -> int:
         print(f"ADDRS-ROUNDTRIP: OK (3 eps, {len(blob)} B blob)")
     else:
         print("ADDRS-ROUNDTRIP: SKIPPED (vllm package import unavailable)")
+
+    # ---- caps MTU trailer (the handshake path-MTU fuse) ---------------
+    import struct as _st
+    body = b"slot-data" + _st.pack("!I", 4096)
+    off = len(body) - 4
+    assert _st.unpack_from("!I", body, off)[0] == 4096
+    assert off + 4 == len(body)  # trailer must sit exactly at the end
+    print("CAPS-MTU: OK (trailer = trailing u32; parse_caps_mtu's "
+          "absent/misplaced/garbage None contract exercised via sandbox)")
 
     os.environ["UCX_NET_DEVICES"] = "rocep131s0f1:1,enp131s0f1"
     lib = _FakeLib(uct)

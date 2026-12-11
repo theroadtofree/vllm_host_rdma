@@ -81,6 +81,8 @@ from vllm.v1.lwd_comm.data_comm.uct_link import (
 from vllm.v1.lwd_comm.data_comm.uct_link import (
     UctLink,
     addrs_blob_len,
+    pack_caps_mtu,
+    parse_caps_mtu,
 )
 from vllm.v1.lwd_comm.data_comm.ucx_pool import LwdUcxBlock, LwdUcxBlockPool
 
@@ -1537,6 +1539,11 @@ class _Link:
         # connect_to_ep), then the per-slot caps table
         self.caps_blob = self._link.pack_addresses() + self._link.register_blocks(
             ch._pool.blocks
+        ) + pack_caps_mtu(
+            # MTU fuse: the peer compares this against its own path MTU
+            # and warns at handshake time -- a mismatch is a big-frame
+            # one-direction blackhole otherwise
+            self._link.put_align_mtu
         )
         self.caps_n_slots = len(ch._pool.blocks)
         self._pack_closures: list[Any] = []
@@ -1663,6 +1670,20 @@ class _Link:
             rkeys.append(self._link.unpack_rkey(rkey_blob))
         self.peer_slot_addrs = addrs
         self.peer_slot_rkeys = rkeys
+        # MTU fuse: everything above says where data lands; the trailing
+        # u32 is the peer's actual wire packet size. A mismatch means the
+        # larger side's RoCE frames are silently dropped by the smaller
+        # side's NIC (Ethernet has no fragmentation) -- handshake, small
+        # AMs and doorbells all pass, only big puts blackhole.
+        peer_mtu = parse_caps_mtu(caps, off)
+        if peer_mtu is not None and peer_mtu != self._link.put_align_mtu:
+            lwd_logger.error(
+                "[ucx-chan] %s: path MTU mismatch local=%d peer=%d -- "
+                "the larger side's RDMA frames are silently dropped by "
+                "the smaller NIC (big-frame one-direction blackhole); "
+                "align the NIC/switch MTU configuration on both ends",
+                self._ch._name, self._link.put_align_mtu, peer_mtu,
+            )
 
     # ------------------------------------------------------------------ #
     # Send wrappers (IO thread only)                                      #
