@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import threading
 
 try:  # normal deployment: the vllm package loggers
@@ -74,10 +75,11 @@ def _log_rev_once() -> None:
         # error level on purpose: the deployment log must prove which
         # revision is running without any log-level tuning
         lwd_logger.info("[uct] libuct bindings loaded: %s", _REV)
+        negate, entries = _net_devices_entries()
         lwd_logger.info(
-            "[uct] UCX_NET_DEVICES=%r -> device hint %r",
+            "[uct] UCX_NET_DEVICES=%r -> %d entry(ies) %r%s",
             os.environ.get("UCX_NET_DEVICES", ""),
-            _net_devices_hint(),
+            len(entries), entries, " (negate)" if negate else "",
         )
 
 
@@ -801,14 +803,58 @@ _DISCOVER_LOCK = threading.Lock()
 _DISCOVER_CACHE: dict[tuple[str, str], dict] = {}
 
 
-def _net_devices_hint() -> str:
-    """First UCX_NET_DEVICES entry's device part ("rocep131s0f1:1" ->
-    "rocep131s0f1"), so auto-discovery lands on the deployment's RoCE NIC
-    instead of whatever device enumerates first (a bus-mate with a dead
-    port yields "failed to find port" at iface_open)."""
+_NET_DEV_RANGE_RE = re.compile(
+    r"^([^\[\]]*)\[([0-9]+)-([0-9]+)\]([^\[\]]*)$"
+)
+
+
+def _net_devices_entries() -> tuple[bool, list[str]]:
+    """UCX_NET_DEVICES parsed with UCP's semantics (ucp_context.c:643
+    ucp_config_table / :1091 ucp_is_resource_in_device_list): an
+    allow-list -- order not meaningful, every entry is checked against
+    every resource, "^" negates, "all" allows everything, and
+    "mlx5_[0-3]:1"-style ranges expand (UCS WITH_RANGES regex,
+    parser.c:846). Deliberate deviation from UCP: entries are stripped
+    -- UCP's parser (strsep + strcmp) does NOT trim, so
+    "mlx5_1:1, enp195s0f1np1" silently disables the second entry there.
+
+    Returns (negate, entries); (False, []) means "no hint / allow all"."""
     value = os.environ.get("UCX_NET_DEVICES", "")
-    first = value.split(",")[0].strip() if value else ""
-    return first.split(":")[0].strip()
+    if not value:
+        return False, []
+    negate = value.startswith("^")
+    if negate:
+        value = value[1:]
+    entries: list[str] = []
+    for raw in value.split(","):
+        entry = raw.strip()
+        if not entry:
+            continue
+        if entry == "all":
+            return False, []
+        m = _NET_DEV_RANGE_RE.match(entry)
+        if m:
+            entries += [
+                f"{m[1]}{j}{m[4]}"
+                for j in range(int(m[2]), int(m[3]) + 1)
+            ]
+        else:
+            entries.append(entry)
+    return negate, entries
+
+
+def _entry_hits(resource_dev: str, entries: list[str]) -> int | None:
+    """Index of the first UCX_NET_DEVICES entry matching the resource,
+    UCP-style: entry == resource full name ("mlx5_1:1") or entry ==
+    resource basename ("mlx5_1" hits "mlx5_1:1" AND "mlx5_1:2").
+    Netdev entries ("enp195s0f1np1") hit nothing -- exactly like UCP,
+    where they select the socket/CM transports this data plane never
+    opens."""
+    base = resource_dev.partition(":")[0]
+    for i, entry in enumerate(entries):
+        if entry == resource_dev or entry == base:
+            return i
+    return None
 
 
 def _dev_matches(resource_dev: str, want: str) -> bool:
@@ -833,8 +879,14 @@ def uct_find_resource(dev_name: str, tl_name: str) -> dict:
     MD_RESOURCES -- passing MD_RESOURCES with a NULL array makes
     uct_component_query memcpy to NULL.
 
-    Selection order when dev_name is empty: the UCX_NET_DEVICES hint,
-    then the first resource whose tl_name matches. The result is cached
+    Selection when dev_name is empty: UCX_NET_DEVICES parsed with UCP's
+    allow-list semantics (order not meaningful, every entry checked
+    against every resource's full name and basename, "^" negates,
+    "mlx5_[0-3]:1" ranges expand); the winner is the resource hit by the
+    earliest-matching entry (enumeration order breaks ties), and a hint
+    that matches NOTHING is a hard error -- never a silent fallback to
+    the first device (the 1210 edge incident: bus-order fallback landed
+    on an IP-less NIC). The result is cached
     and serialized (see _DISCOVER_LOCK): concurrent callers get the SAME
     open md ("md_shared": True -- do not close it from the link).
 
@@ -853,13 +905,13 @@ def uct_find_resource(dev_name: str, tl_name: str) -> dict:
 
 def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
     auto = not dev_name
-    hint = _net_devices_hint()
-    want = dev_name or hint
+    negate, entries = _net_devices_entries()
     if auto:
         lwd_logger.info(
-            "[uct][discover] dev_name not configured: auto-selecting "
-            "from UCX_NET_DEVICES hint %r",
-            hint or "(none)",
+            "[uct][discover] dev_name not configured: filtering %d "
+            "UCX_NET_DEVICES entry(ies) %r (UCP allow-list semantics, "
+            "order not meaningful)",
+            len(entries), entries,
         )
     else:
         lwd_logger.info(
@@ -1032,24 +1084,72 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
             "; ".join(available[:16]) or "(none)",
         )
         raise RuntimeError(
-            f"no UCT resource matches {dev_name or want or '(auto)'}"
+            f"no UCT resource matches {dev_name or entries or '(auto)'}"
             f"/{tl_name}; available: " + "; ".join(available[:16])
         )
     winner = None
-    if want:
+    if dev_name:
         for cand in candidates:
-            if _dev_matches(cand["dev_name"], want):
+            if _dev_matches(cand["dev_name"], dev_name):
                 winner = cand
                 break
-    if winner is None:
-        winner = candidates[0]
-        if want:
+        if winner is None:
+            winner = candidates[0]
             logger.error(
                 "[uct][discover] NO %s resource matches device %r "
-                "(configured/UCX_NET_DEVICES hint); falling back to %r -- "
-                "this is the 'failed to find port' risk device",
-                tl_name, want, winner["dev_name"],
+                "(configured dev_name); falling back to %r -- this is "
+                "the 'failed to find port' risk device",
+                tl_name, dev_name, winner["dev_name"],
             )
+    elif entries:
+        # UCP allow-list filter (ucp_context.c:1091): a resource is
+        # enabled when ANY entry hits its full name or its basename
+        # (":port" stripped on the RESOURCE side); "^" inverts. Tie-break
+        # (UCP has none -- wireup scores the whole enabled set, this data
+        # plane opens ONE iface per link): the earliest-matching entry
+        # wins, enumeration order breaks ties within it.
+        shown = ("^" if negate else "") + ",".join(entries)
+        hits = [
+            (_entry_hits(cand["dev_name"], entries), cand)
+            for cand in candidates
+        ]
+        if negate:
+            survivors = [cand for hit, cand in hits if hit is None]
+        else:
+            hit_values = [hit for hit, _ in hits if hit is not None]
+            survivors = (
+                [cand for hit, cand in hits if hit == min(hit_values)]
+                if hit_values else []
+            )
+        if not survivors:
+            # fail-fast: the silent candidates[0] fallback put links on
+            # an IP-less NIC (the 1210 edge incident's second error)
+            logger.error(
+                "[uct][discover] UCX_NET_DEVICES=%r matched NO %s "
+                "resource; NOT falling back to the first device "
+                "(available: %s)",
+                shown, tl_name, "; ".join(available[:16]) or "(none)",
+            )
+            raise RuntimeError(
+                f"UCX_NET_DEVICES={shown!r} matched no {tl_name} "
+                f"resource; available: " + "; ".join(available[:16])
+            )
+        winner = survivors[0]
+        if not negate:
+            # ucp_report_unavailable equivalent (ucp_context.c:2277):
+            # entries that matched nothing are dead weight for this
+            # data plane (netdev/CM entries select transports it never
+            # opens) -- surface them instead of ignoring them silently
+            used = {hit for hit, _ in hits if hit is not None}
+            for i, entry in enumerate(entries):
+                if i not in used:
+                    lwd_logger.warning(
+                        "[uct][discover] UCX_NET_DEVICES entry %r "
+                        "matched no %s resource",
+                        entry, tl_name,
+                    )
+    else:
+        winner = candidates[0]
     lwd_logger.info(
         "[uct][discover] selected %r/%r from %d candidate(s); this "
         "dev_name is what uct_iface_open receives",

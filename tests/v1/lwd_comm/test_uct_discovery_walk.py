@@ -351,6 +351,41 @@ def main() -> int:
     assert res2 is res
     assert lib.released_component_list == 1
 
+    # ---- UCX_NET_DEVICES allow-list semantics (UCP-aligned) ---------
+    def _run(env: str):
+        uct._DISCOVER_CACHE.clear()
+        os.environ["UCX_NET_DEVICES"] = env
+        return uct.uct_find_resource("", "rc_verbs")
+
+    # order is not meaningful: netdev entry FIRST must still land on the
+    # RoCE device (the comma+space is stripped -- UCP itself would
+    # silently disable the spaced entry)
+    got = _run("enp131s0f1, rocep131s0f1:1")
+    assert got["dev_name"] == "rocep131s0f1:1", got["dev_name"]
+
+    # basename entry (no port) hits any port of that device
+    assert _run("rocep131s0f1")["dev_name"] == "rocep131s0f1:1"
+
+    # WITH_RANGES expansion: "rocep131s0f[1-2]:1" -> two entries
+    assert _run("rocep131s0f[1-2]:1")["dev_name"] == "rocep131s0f1:1"
+
+    # negate: everything EXCEPT the hinted device -> the other candidate
+    assert _run("^rocep131s0f1")["dev_name"] == "31s0f0:1"
+
+    # netdev-only hint matches nothing -> hard error, NO fallback (the
+    # 1210 incident fell back to an IP-less NIC and failed at
+    # iface_open with INVALID_ADDR)
+    try:
+        _run("enp131s0f1")
+    except RuntimeError as e:
+        assert "matched no rc_verbs resource" in str(e), e
+    else:
+        raise AssertionError("netdev-only hint must fail fast")
+
+    os.environ["UCX_NET_DEVICES"] = "rocep131s0f1:1,enp131s0f1"
+    print("NET-DEVICES-SEMANTICS: OK (order-insensitive, basename, "
+          "range, negate, netdev-only fails fast)")
+
     # every md that produced tl resources must have released its list
     assert lib.released_lists >= 2
 
