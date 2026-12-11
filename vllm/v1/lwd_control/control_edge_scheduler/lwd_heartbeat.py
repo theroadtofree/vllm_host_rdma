@@ -205,6 +205,20 @@ class LwdHeartbeatMonitor:
         """Whether one connection currently counts as alive."""
         return connection not in self.silent_routes(now)
 
+    def pending_silence(self, now: float | None = None) -> bool:
+        """Whether a sweep right now would declare something newly silent:
+        some tracked connection is past the threshold and not flagged yet.
+        The same live staleness view as ``silent_routes``, as one cheap
+        boolean the control-plane IO thread polls each tick to wake an
+        idle engine only at the moment a verdict is due."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            return any(
+                connection not in self._silent
+                and now - last > self._silent_s
+                for connection, last in self._last_activity_locked().items()
+            )
+
     def silent_clouds(self) -> frozenset[int]:
         """Cloud-grained verdict for probe targeting."""
         with self._lock:

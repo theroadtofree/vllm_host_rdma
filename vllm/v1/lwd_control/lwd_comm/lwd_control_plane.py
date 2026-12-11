@@ -100,6 +100,11 @@ class LwdControlListener(Protocol):
     def on_fatal(self, reason: str) -> None:
         """The IO thread crashed; the plane has stopped."""
 
+    def on_tick(self) -> None:
+        """One IO loop pass completed (~``_LWD_IO_POLL_TICK_MS`` cadence).
+        A periodic poll point for engine hooks; must neither block nor
+        raise."""
+
 
 @dataclass(frozen=True, kw_only=True)
 class LwdControlPlaneSpec:
@@ -429,6 +434,10 @@ class LwdControlPlane(ABC):
             self._drain_outbound(transport, outbound)
             self._drain_pending(transport, poller)
             self._on_tick(transport, time.monotonic())
+            # The engine-side periodic poll point: after the plane-role
+            # tick, so a role hook never runs behind the listener hook.
+            assert self._listener is not None
+            self._listener.on_tick()
             if lwd_observability.enabled:
                 lwd_observability.heartbeat("control_io", state="poll")
 

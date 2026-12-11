@@ -118,6 +118,15 @@ _LWD_SEND_RETRY_STEPS = 5
 _LWD_SEND_RETRY_INTERVAL_S = 0.2
 
 
+class _LwdHeartbeatSweepTick:
+    """`WAKEUP` payload: the IO-thread liveness driver says a silence
+    verdict is due on an engine that may be idle; the engine thread (the
+    single writer) runs the sweep."""
+
+
+_LWD_HEARTBEAT_SWEEP_TICK = _LwdHeartbeatSweepTick()
+
+
 class LwdEdgeEngineCore(LwdBaseEngineCore):
     """Edge PO engine: control plane to every cloud DP rank, cloud limits
     check and native stepping."""
@@ -179,6 +188,13 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             )
         )
         self._lwd_heartbeat.subscribe(self._lwd_apply_silent_clouds)
+        # The IO-thread liveness driver's outstanding-tick flag: the IO
+        # thread sets it before queueing, the engine thread clears it when
+        # the tick is handled, so at most one sweep tick waits in the
+        # input queue per due verdict (see _lwd_on_control_io_tick). Must
+        # exist before the plane starts — its IO thread calls the driver
+        # from the very first tick.
+        self._lwd_sweep_tick_queued = False
         # Adopted-cloud state must exist before the control plane starts:
         # a cloud's scheduling limits can arrive mid-assembly (the startup
         # wait below is exactly that arrival), and the params handler
@@ -725,11 +741,35 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     def _lwd_enqueue_request(self, request: Request) -> None:
         super().add_request(request)
 
+    def _lwd_on_control_io_tick(self) -> None:
+        """Control-plane IO thread, ~100ms: queue ONE sweep tick when the
+        monitor says a silence verdict is due and none is queued. The
+        step head only sweeps while the engine works, so without this
+        driver an idle edge would never judge a killed cloud — the
+        live-staleness gate still protects the first request, but the
+        verdict, its logs and the teardown would wait for traffic."""
+        if self._lwd_sweep_tick_queued or not self._lwd_heartbeat.pending_silence():
+            return
+        self._lwd_sweep_tick_queued = True
+        self.input_queue.put_nowait(
+            (EngineCoreRequestType.WAKEUP, _LWD_HEARTBEAT_SWEEP_TICK)
+        )
+
     def _handle_client_request(
         self, request_type: EngineCoreRequestType, request: Any
     ) -> None:
         control = getattr(self, "_lwd_prefix_control", None)
         if control is not None and control.handle_client_request(request_type, request):
+            return
+        if request_type == EngineCoreRequestType.WAKEUP and isinstance(
+            request, _LwdHeartbeatSweepTick
+        ):
+            # Engine thread: run the sweep the idle engine would otherwise
+            # wait a step for. The flag clears BEFORE the sweep — a
+            # rate-limited sweep leaves the verdict pending and the IO
+            # thread re-queues on its next tick.
+            self._lwd_sweep_tick_queued = False
+            self._lwd_heartbeat.sweep()
             return
         if request_type == EngineCoreRequestType.WAKEUP and isinstance(
             request, LwdRefillNotify

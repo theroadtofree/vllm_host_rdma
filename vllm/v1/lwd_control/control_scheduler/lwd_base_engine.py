@@ -110,6 +110,13 @@ class _LwdEngineListener:
         # The plane has logged the crash.
         self._engine._lwd_fail(reason)
 
+    def on_tick(self) -> None:
+        # Keep the IO thread alive; the hook must never fail the plane.
+        try:
+            self._engine._lwd_on_control_io_tick()
+        except Exception:
+            lwd_logger.exception("[comm] control-plane tick hook failed")
+
 
 class LwdBaseEngineCore(EngineCoreProc):
     """EngineCoreProc of an LWD edge or cloud.
@@ -624,6 +631,13 @@ class LwdBaseEngineCore(EngineCoreProc):
 
     def _lwd_handle_peer_registered(self, peer: LwdPeer) -> None:
         """Engine thread: `peer` completed the handshake."""
+
+    def _lwd_on_control_io_tick(self) -> None:
+        """Control-plane IO thread, ~100ms cadence: the plane's periodic
+        poll point. The base owns nothing; the edge overrides it to drive
+        the heartbeat sweep of an idle engine (verdicts, logs and teardown
+        then no longer wait for traffic)."""
+        return None
 
     # ------------------------------------------------------------------ #
     # Engine interface overrides                                         #

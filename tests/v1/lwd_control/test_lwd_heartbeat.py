@@ -58,6 +58,37 @@ def test_business_activity_is_independent_evidence() -> None:
     assert monitor.frozen_silent_routes() == frozenset()
 
 
+def test_pending_silence_is_the_live_due_view() -> None:
+    monitor = _monitor(CONNECTION)
+    # Fresh adoption: no verdict is due.
+    assert not monitor.pending_silence()
+    monitor._hello_last[CONNECTION] = time.monotonic() - 30.0
+    # Past the threshold, not yet declared: a sweep right now would act.
+    assert monitor.pending_silence()
+    assert monitor.pending_silence(now=time.monotonic())
+    # An explicit `now` at the last activity moment sees nothing due.
+    assert not monitor.pending_silence(now=monitor.last_activity(CONNECTION))
+    monitor.sweep()
+    # Declared: no longer NEWLY silent (it is silent, just not pending).
+    assert not monitor.pending_silence()
+    assert monitor.frozen_silent_routes() == frozenset({CONNECTION})
+    # One business frame releases the verdict and the pending view with it.
+    monitor.note_activity(CONNECTION)
+    assert not monitor.pending_silence()
+    assert monitor.frozen_silent_routes() == frozenset()
+
+
+def test_pending_silence_ignores_already_silent_connections() -> None:
+    monitor = _monitor(CONNECTION, DP1)
+    monitor._hello_last[CONNECTION] = time.monotonic() - 30.0
+    monitor._hello_last[DP1] = time.monotonic() - 30.0
+    monitor._last_sweep = 0.0
+    monitor.sweep()  # declares both
+    assert monitor.frozen_silent_routes() == frozenset({CONNECTION, DP1})
+    # Both flagged: nothing newly silent, nothing pending.
+    assert not monitor.pending_silence()
+
+
 def test_sweep_publishes_verdict_and_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
     notified: list = []
     monkeypatch.setattr(

@@ -45,6 +45,9 @@ class _Recorder:
     def on_fatal(self, reason: str) -> None:
         self.fatal.append(reason)
 
+    def on_tick(self) -> None:
+        return None  # the periodic poll point; nothing to drive here
+
 
 def _wait_for(predicate, timeout_s: float = _LWD_WAIT_S) -> None:
     deadline = time.monotonic() + timeout_s
