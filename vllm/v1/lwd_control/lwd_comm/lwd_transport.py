@@ -307,6 +307,32 @@ class LwdEdgeTransport(LwdControlTransport):
         self._links.append(link)
         return link
 
+    def link_at(self, index: int) -> zmq.Socket | None:
+        """The link occupying `index`, None for a retired slot. Callers
+        poll/unregister with this handle while the slot is still live."""
+        if not 0 <= index < len(self._links):
+            return None
+        return self._links[index]
+
+    def next_link_index(self) -> int:
+        """The slot the next `open_link` appends at: positions are stable
+        (a retired slot keeps its hole), so the plane's wire-visible link
+        indices never shift and are never reused."""
+        return len(self._links)
+
+    def close_link(self, index: int) -> None:
+        """Retire one link slot mid-run (a runtime topology decrement):
+        close the DEALER and leave a HOLE — the index space never
+        renumbers and a retired index is never reused, because the link
+        index is wire-visible (the cloud ROUTER routes the session by it)
+        and a shift or a silent reuse would misattribute frames. Only the
+        plane's IO thread calls this, after unregistering the socket."""
+        link = self.link_at(index)
+        if link is None:
+            return
+        self._links[index] = None
+        link.close(linger=0)
+
     @property
     def socket(self) -> zmq.Socket:
         if not self._links:
@@ -315,7 +341,34 @@ class LwdEdgeTransport(LwdControlTransport):
 
     @property
     def sockets(self) -> list[zmq.Socket]:
-        return list(self._links)
+        # Retired holes stay hidden: the poller only ever sees live links.
+        return [link for link in self._links if link is not None]
+
+    def recv_all(self) -> list[LwdInboundFrame]:
+        """Index-preserving drain: a retired slot is skipped, the surviving
+        frames keep their TRUE link indices. (The base class enumerates the
+        filtered `sockets` list, which would compact the indices after a
+        removal — and the frame's link index tells the plane which
+        connection the payload belongs to.)"""
+        frames: list[LwdInboundFrame] = []
+        for link, socket in enumerate(self._links):
+            if socket is None:
+                continue
+            while True:
+                try:
+                    parts = socket.recv_multipart(zmq.NOBLOCK)
+                except zmq.Again:
+                    break
+                frame = self._parse(parts, link)
+                if frame is None:
+                    logger.warning(
+                        "control link %s: dropped malformed message of %d parts",
+                        self.endpoint,
+                        len(parts),
+                    )
+                    continue
+                frames.append(frame)
+        return frames
 
     def _configure(self, sock: zmq.Socket) -> None:
         return None  # options set per link in open()
@@ -340,5 +393,9 @@ class LwdEdgeTransport(LwdControlTransport):
     def close(self) -> None:
         """Idempotent; pending outbound frames are discarded."""
         for link in self._links:
-            link.close(linger=0)
+            # A retired slot is a None hole (close_link): closing it would
+            # raise here and leave the IO thread's outbound socket open —
+            # ctx.term() would then block forever. Skip, they are closed.
+            if link is not None:
+                link.close(linger=0)
         self._links = []

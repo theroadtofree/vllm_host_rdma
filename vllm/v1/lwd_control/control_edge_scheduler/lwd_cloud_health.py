@@ -75,6 +75,17 @@ class LwdCloudHealthTracker:
         self._failures[target] = 0
         self._targets = lwd_rotate_targets(tuple(self._failures), self._edge_id)
 
+    def remove_target(self, target: LwdCloudDpId) -> None:
+        """Kill-first scale-in: retire one cloud DP from the rotation —
+        the mirror of add_target, one atomic tuple swap. Its failure
+        counters and cooldown leave with it, so a re-added member starts
+        clean; the liveness exclusion drops the id too (a connection the
+        engine forgot must not fail-open back into the rotation)."""
+        self._failures.pop(target, None)
+        self._cooldown_until.pop(target, None)
+        self._silent = self._silent - {target}
+        self._targets = lwd_rotate_targets(tuple(self._failures), self._edge_id)
+
     @property
     def targets(self) -> tuple[LwdCloudDpId, ...]:
         """The full rotation, cooling-down cloud DPs included (diagnostics)."""

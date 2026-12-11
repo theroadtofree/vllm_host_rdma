@@ -79,6 +79,16 @@ class LwdCloudLedger:
         for request_id in request_ids:
             self.request_seqnos.setdefault(request_id, set()).add(seqno)
 
+    def forget_connection(self, connection_id: LwdConnectionId) -> None:
+        """Retire one connection's seqno accounts (a shrink verdict whose
+        role hook retired the edge): the high-water marks and the pending
+        ranges leave, the same pops a re-registration reset does. The
+        removed edge is silent by the shrink gate, so its pending ranges
+        belong to requests the abort path already settled."""
+        self.latest_seqnos.pop(connection_id, None)
+        self.pending_seqnos.pop(connection_id, None)
+        self.failed_connections.discard(connection_id)
+
     def complete_seqno(self, connection_id: LwdConnectionId, seqno: int) -> None:
         """Release one drained seqno; retire requests it was holding alive."""
         pending_by_seqno = self.pending_seqnos.get(connection_id)

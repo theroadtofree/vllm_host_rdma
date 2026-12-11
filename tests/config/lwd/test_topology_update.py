@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Increment-contract unit tests of the runtime topology update.
 
-Every accepted update must be a pure addition in its scene's shape —
-edge_share grows by instance pairs, lwd_cluster by edges or clouds; everything
-else is rejected with a reason that names the broken rule and the exact
-field. The engine never sees a partial update: the caller parses with
-the standard validation first, so count consistency, port uniqueness
-and id contiguity failures surface at parse time, not here.
+Every accepted update moves one direction in its scene's shape — a pure
+addition (edge_share grows by instance pairs, lwd_cluster by edges or clouds)
+or a pure removal (the kill-first scale-in decrement); everything else is
+rejected with a reason that names the broken rule and the exact field. The
+engine never sees a partial update: the caller parses with the standard
+validation first, so count consistency, port uniqueness and id contiguity
+failures surface at parse time, not here.
 """
 
 from copy import deepcopy
@@ -17,6 +18,7 @@ import pytest
 from lwd_config_under_test import (
     LwdConnectionId,
     LwdTopology,
+    LwdTopologyDecrement,
     LwdTopologyIncrement,
     LwdTopologyUpdateRejected,
     diff_topology,
@@ -64,6 +66,63 @@ def _rejected(old: dict, new: dict) -> str:
     verdict = diff_topology(LwdTopology.from_dict(old), LwdTopology.from_dict(new))
     assert isinstance(verdict, LwdTopologyUpdateRejected)
     return verdict.reason
+
+
+def _decrement(old: dict, new: dict) -> LwdTopologyDecrement:
+    verdict = diff_topology(LwdTopology.from_dict(old), LwdTopology.from_dict(new))
+    assert isinstance(verdict, LwdTopologyDecrement)
+    return verdict
+
+
+def _cluster_payload(edges: int, clouds: int) -> dict[str, Any]:
+    """An E×C lwd_cluster host-comm topology. Multi-instance shapes require
+    an enabled coordination block on every instance, so it is on ALL of
+    them — a shrink to 1E1C then keeps the survivor byte-identical, which
+    is exactly what the decrement contract demands."""
+    return {
+        "deployment": {
+            "mode": 0,
+            "scene": "lwd_cluster",
+            "edges_num": edges,
+            "clouds_num": clouds,
+            "data_plane_comm": "host",
+        },
+        "feature_ctrl": {
+            "enable_early_recv": False,
+            "scramble": {"enable": False, "device_id": None, "custom_factor": None},
+        },
+        "edges": [
+            {
+                "id": e,
+                "dp": [{"dp_idx": 0, "addr": "135.150.2.2"}],
+                "coordination": {
+                    "enabled": True,
+                    "tenant_key_file": "/run/secrets/edge-cloud-tenant-key",
+                    "connect_timeout": 5.0,
+                },
+            }
+            for e in range(edges)
+        ],
+        "clouds": [
+            {
+                "id": c,
+                "dp": [
+                    {
+                        "dp_idx": 0,
+                        "addr": "16.32.10.10",
+                        "ctrl_port": 5550 + c,
+                        "data_port": 5560 + c,
+                        "coord_port": 8100 + c,
+                    }
+                ],
+                "coordination": {"enabled": True, "listen_host": "0.0.0.0"},
+            }
+            for c in range(clouds)
+        ],
+        "instance_links": [
+            {"edge": e, "cloud": c} for e in range(edges) for c in range(clouds)
+        ],
+    }
 
 
 def test_an_unchanged_file_is_a_no_op() -> None:
@@ -156,10 +215,74 @@ def test_adding_a_cloud_needs_no_existing_edge_edit() -> None:
     assert verdict.new_cloud_ids == (1,)
 
 
-def test_shrink_is_rejected() -> None:
-    # R2 walks edges before clouds, so the first missing instance names the
-    # rule deterministically.
-    assert "instance removed: edge 1" in _rejected(_payload(2), _payload(1))
+def test_removing_a_pair_yields_the_decrement() -> None:
+    """The old all-addition contract rejected shrink outright; the
+    kill-first contract accepts the removal as its own verdict — whether a
+    running engine may APPLY it is the role hook's question, not the
+    diff's."""
+    old = LwdTopology.from_dict(_payload(2))
+    verdict = diff_topology(old, LwdTopology.from_dict(_payload(1)))
+    assert isinstance(verdict, LwdTopologyDecrement)
+    assert verdict.removed_edge_ids == (1,)
+    assert verdict.removed_cloud_ids == (1,)
+    (connection,) = verdict.removed_connections
+    assert connection.connection_id == LwdConnectionId(1, 1, 0)
+    assert connection == old.connections("edge", 1)[0]
+
+
+def test_cluster_shrink_cloud_yields_the_removed_clouds_connections() -> None:
+    """2E2C -> 2E1C: every edge loses its route to cloud 1, so the decrement
+    carries both of the removed cloud's connections (sorted by link)."""
+    verdict = _decrement(_cluster_payload(2, 2), _cluster_payload(2, 1))
+    assert verdict.removed_edge_ids == ()
+    assert verdict.removed_cloud_ids == (1,)
+    assert [c.connection_id for c in verdict.removed_connections] == [
+        LwdConnectionId(0, 1, 0),
+        LwdConnectionId(1, 1, 0),
+    ]
+
+
+def test_cluster_shrink_edge_yields_the_removed_edges_connections() -> None:
+    """2E2C -> 1E2C: the removed edge's routes to every cloud retire."""
+    verdict = _decrement(_cluster_payload(2, 2), _cluster_payload(1, 2))
+    assert verdict.removed_edge_ids == (1,)
+    assert verdict.removed_cloud_ids == ()
+    assert [c.connection_id for c in verdict.removed_connections] == [
+        LwdConnectionId(1, 0, 0),
+        LwdConnectionId(1, 1, 0),
+    ]
+
+
+def test_cluster_shrink_both_roles_in_one_change() -> None:
+    """2E2C -> 1E1C: dropping both trailing ids at once is a single
+    decrement — the survivors' link (0, 0) is the only one that stays."""
+    verdict = _decrement(_cluster_payload(2, 2), _cluster_payload(1, 1))
+    assert verdict.removed_edge_ids == (1,)
+    assert verdict.removed_cloud_ids == (1,)
+    assert [c.connection_id for c in verdict.removed_connections] == [
+        LwdConnectionId(0, 1, 0),
+        LwdConnectionId(1, 0, 0),
+        LwdConnectionId(1, 1, 0),
+    ]
+
+
+def test_a_mixed_change_is_rejected() -> None:
+    """R5: additions and removals in one file change are refused — the
+    build and the retirement halves are separate machinery."""
+    assert (
+        "mixed addition and removal"
+        in _rejected(_cluster_payload(2, 2), _cluster_payload(1, 3))
+    )
+
+
+def test_a_shrink_may_not_edit_a_survivor() -> None:
+    """The removal must not smuggle edits: a surviving instance moves
+    byte-identical or the change is refused with the field."""
+    new = _cluster_payload(2, 1)
+    new["edges"][0]["dp"][0]["addr"] = "135.150.9.9"
+    assert (
+        "existing instance modified" in _rejected(_cluster_payload(2, 2), new)
+    )
 
 
 def test_link_swap_is_rejected() -> None:

@@ -23,11 +23,18 @@ from typing import Any
 import pytest
 import yaml
 
-from vllm.config.lwd import LwdTopology, LwdTopologyUpdateRejected
+from vllm.config.lwd import (
+    LwdTopology,
+    LwdTopologyDecrement,
+    LwdTopologyUpdateRejected,
+)
 from vllm.config.lwd.topology import LwdConnectionId
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_engine import (
     LwdCloudEngineCore,
+)
+from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_ledger import (
+    LwdCloudLedger,
 )
 from vllm.v1.lwd_control.control_edge_scheduler import lwd_edge_engine
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
@@ -42,15 +49,18 @@ from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
     LwdCloudControlPlane,
     LwdEdgeControlPlane,
 )
+from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
 
 
 class _RecordingPlane(LwdEdgeControlPlane):
-    """Stands in for the edge control plane: records add_link calls. A
-    subclass (with no plane construction) because the engine's apply hook
-    asserts the control-plane type before touching it."""
+    """Stands in for the edge control plane: records add_link and
+    remove_link calls. A subclass (with no plane construction) because the
+    engine's apply hooks assert the control-plane type before touching
+    it."""
 
     def __init__(self) -> None:
         self.links: list[tuple[str, LwdConnectionId, int]] = []
+        self.removed: list[LwdConnectionId] = []
 
     def add_link(
         self,
@@ -62,6 +72,11 @@ class _RecordingPlane(LwdEdgeControlPlane):
     ) -> None:
         self.links.append((endpoint, connection_id, cloud_dp_size))
 
+    def remove_link(
+        self, connection_id: LwdConnectionId, *, done: threading.Event | None = None
+    ) -> None:
+        self.removed.append(connection_id)
+
 
 class _RecordingProbeManager:
     """Stands in for the probe manager: records runtime connection
@@ -72,9 +87,13 @@ class _RecordingProbeManager:
 
     def __init__(self) -> None:
         self.registered: list[tuple[LwdConnectionId, str]] = []
+        self.unregistered: list[LwdConnectionId] = []
 
     def register_connection(self, connection_id: LwdConnectionId, url: str) -> None:
         self.registered.append((connection_id, url))
+
+    def unregister_connection(self, connection_id: LwdConnectionId) -> None:
+        self.unregistered.append(connection_id)
 
     def rotation(self) -> tuple[tuple[int, int], ...]:
         # Mirrors LwdCloudHealthTracker.targets: (cloud_id, dp_idx) pairs.
@@ -91,6 +110,7 @@ class _RecordingScheduler:
     def __init__(self) -> None:
         self.connections: list[LwdConnectionId] = []
         self.serviceable: list[LwdConnectionId] = []
+        self.removed: list[LwdConnectionId] = []
 
     def _lwd_edge_id_of(self, request: Any) -> int:
         """The tests' identity convention: the ``e<id>-`` prefix names the
@@ -104,6 +124,9 @@ class _RecordingScheduler:
 
     def lwd_add_runtime_connection(self, connection_id: LwdConnectionId) -> None:
         self.connections.append(connection_id)
+
+    def lwd_remove_connection(self, connection_id: LwdConnectionId) -> None:
+        self.removed.append(connection_id)
 
     def lwd_add_runtime_route(self, connection_id: LwdConnectionId) -> None:
         self.serviceable.append(connection_id)
@@ -230,11 +253,18 @@ def _engine(
         coordination=topology.instance("edge", instance_id).coordination,
     )
     engine._lwd_topology_file_digest = engine.lwd_config.topology.digest
+    # The reload diffs against the advancing baseline (Phase B): seeded as
+    # the startup plan, advanced by every applied verdict.
+    engine._lwd_diff_baseline = engine.lwd_config.topology
     engine._lwd_control_plane = _RecordingPlane()
     engine.scheduler = _RecordingScheduler()
     engine._lwd_runtime_connections = {}
     engine._lwd_serviceable_connections = set()
+    engine._lwd_removed_connections = set()
     engine._lwd_probe_manager = _RecordingProbeManager()
+    engine._lwd_clouds: dict[LwdConnectionId, Any] = {}
+    engine._lwd_cloud_params: dict[LwdConnectionId, Any] = {}
+    engine._lwd_coord_clients: dict[LwdConnectionId, Any] = {}
     return engine
 
 
@@ -377,6 +407,106 @@ def test_a_lwd_cluster_scale_out_needs_no_existing_edge_edit(
     assert isinstance(rejected, LwdTopologyUpdateRejected)
     assert "existing instance modified" in rejected.reason
     assert "edge 0.coordination.connect_timeout" in rejected.reason
+
+
+def test_a_shrink_of_a_live_cloud_is_refused_by_the_aliveness_gate(
+    tmp_path: Path,
+) -> None:
+    """Kill-first scale-in's gate: the yaml removal is detected as a
+    decrement, but the edge retires only an ALREADY-SILENT member — a
+    live one would race its in-flight traffic through every retirement
+    step. The refusal keeps the realized plan AND the diff baseline: a
+    restore of the original file stays a no-op, not a rebuild."""
+    topology_file = tmp_path / "topology.yaml"
+    _write(topology_file, _cluster_payload(2, 2))
+    engine = _engine(topology_file, _cluster_payload(2, 2))
+    # Both clouds adopted and heartbeating — far from the silence
+    # threshold the gate reads (live staleness view included).
+    engine._lwd_heartbeat = LwdHeartbeatMonitor(10.0, 1.0)
+    for cloud in (0, 1):
+        connection = LwdConnectionId(0, cloud, 0)
+        engine._lwd_heartbeat.note_adopted(connection)
+        engine._lwd_heartbeat.note_activity(connection)
+    # The shrunk plan: cloud 1 dropped, every survivor byte-identical.
+    _write(topology_file, _cluster_payload(2, 1))
+    refused = engine._lwd_process_topology_reload()
+    assert isinstance(refused, LwdTopologyUpdateRejected)
+    assert "instance removed" in refused.reason
+    assert "not silent yet" in refused.reason
+    # Nothing was applied: links, retirements, probe targets and registries
+    # all stay on the realized 2E2C snapshot.
+    assert engine._lwd_control_plane.links == []
+    assert engine._lwd_control_plane.removed == []
+    assert engine._lwd_probe_manager.registered == []
+    assert engine._lwd_removed_connections == set()
+    # The refused verdict is still recorded (digest dedupe): the same
+    # content stays silent on a fresh mtime.
+    _write(topology_file, _cluster_payload(2, 1))
+    assert engine._lwd_process_topology_reload() is None
+    # The refusal kept the diff baseline at the startup 2E2C: restoring the
+    # original plan is a no-op (an advanced baseline would have turned the
+    # restored cloud 1 into a rebuild increment).
+    _write(topology_file, _cluster_payload(2, 2))
+    assert engine._lwd_process_topology_reload() is None
+
+
+def test_a_silent_cloud_is_retired_and_the_baseline_advances(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """The applied path (Phase B): with cloud 1 silent past the threshold
+    — the kill-first contract's precondition — the shrink retires every
+    half in order (scheduler books, engine registries, probe target,
+    liveness accounts, data plane, control-plane link LAST), advances the
+    diff baseline to the candidate, and a later regrow re-adds the member
+    as a fresh increment: the shrink/regrow cycle closes."""
+    retired_data_plane: list[LwdConnectionId] = []
+    monkeypatch.setattr(
+        lwd_edge_engine,
+        "notify_data_plane_removed",
+        lambda connection: retired_data_plane.append(connection.connection_id),
+    )
+    topology_file = tmp_path / "topology.yaml"
+    _write(topology_file, _cluster_payload(2, 2))
+    engine = _engine(topology_file, _cluster_payload(2, 2))
+    engine._lwd_heartbeat = LwdHeartbeatMonitor(10.0, 1.0)
+    for cloud in (0, 1):
+        engine._lwd_heartbeat.note_adopted(LwdConnectionId(0, cloud, 0))
+    engine._lwd_heartbeat.note_activity(LwdConnectionId(0, 0, 0))
+    # Cloud 1: adopted, then dead for 30 s — silent in every view.
+    engine._lwd_heartbeat._hello_last[LwdConnectionId(0, 1, 0)] = (
+        time.monotonic() - 30.0
+    )
+    engine._lwd_clouds[LwdConnectionId(0, 1, 0)] = None
+
+    _write(topology_file, _cluster_payload(2, 1))
+    verdict = engine._lwd_process_topology_reload()
+    assert isinstance(verdict, LwdTopologyDecrement)
+    assert verdict.removed_cloud_ids == (1,)
+    # Every retirement half fired, exactly once for edge 0's connection.
+    assert engine.scheduler.removed == [LwdConnectionId(0, 1, 0)]
+    assert engine._lwd_probe_manager.unregistered == [LwdConnectionId(0, 1, 0)]
+    assert retired_data_plane == [LwdConnectionId(0, 1, 0)]
+    assert engine._lwd_control_plane.removed == [LwdConnectionId(0, 1, 0)]
+    # The liveness accounts left with the member: the silence verdict that
+    # excluded it is gone too, and the drop-guard knows the member left.
+    assert engine._lwd_heartbeat.frozen_silent_routes() == frozenset()
+    assert engine._lwd_heartbeat.last_activity(LwdConnectionId(0, 1, 0)) == 0.0
+    assert LwdConnectionId(0, 1, 0) in engine._lwd_removed_connections
+    assert LwdConnectionId(0, 1, 0) not in engine._lwd_clouds
+    # The baseline advanced to the candidate: the digest fast path dedupes
+    # the same shrunk file, and a REGROWN plan diffs as a fresh addition
+    # of cloud 1 — the cycle the pinned startup baseline could not see.
+    assert (
+        engine._lwd_diff_baseline.digest
+        == LwdTopology.from_dict(_cluster_payload(2, 1)).digest
+    )
+    _write(topology_file, _cluster_payload(2, 1))
+    assert engine._lwd_process_topology_reload() is None
+    _write(topology_file, _cluster_payload(2, 2))
+    regrown = engine._lwd_process_topology_reload()
+    assert regrown is not None and not isinstance(regrown, LwdTopologyUpdateRejected)
+    assert regrown.new_cloud_ids == (1,)
+    assert len(engine._lwd_control_plane.links) == 1  # the re-added link
 
 
 def test_applying_the_same_increment_twice_adds_each_link_once(
@@ -675,9 +805,13 @@ def test_the_cloud_engine_admits_edges_and_builds_the_data_plane(
         parallel_config=SimpleNamespace(data_parallel_index=0)
     )
     engine._lwd_topology_file_digest = engine.lwd_config.topology.digest
+    engine._lwd_diff_baseline = engine.lwd_config.topology
     engine._lwd_control_plane = _RecordingCloudPlane()
     engine._lwd_hint_mqs = {}
     engine._lwd_done_mqs = {}
+    # The increment hook's refused-halves retry set (empty: no runtime
+    # members under test here).
+    engine._lwd_runtime_connections = {}
     engine.model_executor = SimpleNamespace(collective_rpc=fake_collective_rpc)
     wired: list = []
 
@@ -992,3 +1126,133 @@ def test_runtime_mq_existing_connection_is_not_rewired_or_cleaned(
     assert done_mq.shutdown_calls == 0
     assert harness.hint_mqs == []
     assert harness.done_mqs == []
+
+
+def _shrink_cloud_engine(topology_file: Path) -> Any:
+    """A bare cloud engine for the shrink tests: the decrement hook's
+    dependencies seeded the same way the increment test does (registration
+    books, ledger, retry set, empty MQ registries so the plugin import
+    never runs), plus the beat fan-out set the gate reads."""
+    engine: Any = object.__new__(LwdCloudEngineCore)
+    engine.lwd_config = SimpleNamespace(
+        path=str(topology_file),
+        topology=LwdTopology.from_dict(yaml.safe_load(topology_file.read_text())),
+        instance_id=0,
+    )
+    engine.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_index=0)
+    )
+    engine._lwd_topology_file_digest = engine.lwd_config.topology.digest
+    engine._lwd_diff_baseline = engine.lwd_config.topology
+    engine._lwd_control_plane = _ShrinkRecordingCloudPlane()
+    engine._lwd_hint_mqs = {}
+    engine._lwd_done_mqs = {}
+    engine._lwd_runtime_connections = {}
+    engine._lwd_seen_connections = set()
+    engine._lwd_edges = {LwdPeer(0, 0)}
+    engine._lwd_ledger = LwdCloudLedger(SimpleNamespace())
+    engine.model_executor = SimpleNamespace(collective_rpc=_shrink_recording_rpc)
+    return engine
+
+
+class _ShrinkRecordingCloudPlane(LwdCloudControlPlane):
+    """Stands in for the cloud control plane: records allowlist changes."""
+
+    def __init__(self) -> None:
+        self.allowed: list[int] = []
+        self.disallowed: list[int] = []
+
+    def allow_edge(self, edge_id: int) -> None:
+        self.allowed.append(edge_id)
+
+    def disallow_edge(self, edge_id: int) -> bool:
+        self.disallowed.append(edge_id)
+        return True
+
+
+_retired_rpcs: list = []
+
+
+def _shrink_recording_rpc(name: str, args: Any = None) -> list[Any]:
+    if name == "lwd_retire_runtime_connection":
+        _retired_rpcs.append(args[0].connection_id)
+        return [True, None]
+    raise AssertionError(f"unexpected rpc under test: {name}")
+
+
+def test_a_registered_edge_blocks_the_shrink_and_keeps_the_baseline(
+    tmp_path: Path,
+) -> None:
+    """The cloud half's gate is REGISTRATION (its liveness for edges): a
+    killed edge's ROUTER session unregisters within ~one beat, a live one
+    refuses the shrink — retiring under it would race its in-flight
+    traffic. The refusal keeps the realized plan and the diff baseline."""
+    topology_file = tmp_path / "cloud_topology.yaml"
+    _shared_cloud_write(topology_file, 2)
+    engine = _shrink_cloud_engine(topology_file)
+    # Edge 1 is STILL REGISTERED (the beat fan-out holds it): the shrink
+    # must refuse and touch nothing.
+    engine._lwd_edges.add(LwdPeer(1, 0))
+    _retired_rpcs.clear()
+
+    _shared_cloud_write(topology_file, 1)
+    refused = engine._lwd_process_topology_reload()
+    assert isinstance(refused, LwdTopologyUpdateRejected)
+    assert "instance removed" in refused.reason
+    assert "still registered" in refused.reason
+    assert engine._lwd_control_plane.disallowed == []
+    assert _retired_rpcs == []
+    # The refusal kept the baseline: restoring the original plan is a
+    # no-op, not a rebuild.
+    _shared_cloud_write(topology_file, 2)
+    assert engine._lwd_process_topology_reload() is None
+
+
+def test_a_killed_edge_is_retired_by_the_cloud_and_the_cycle_closes(
+    tmp_path: Path,
+) -> None:
+    """The applied path: with edge 1 killed (unregistered — only edge 0's
+    peer remains in the beat fan-out), the shrink retires every half —
+    the seqno accounts, the registration books, the serve pair (via the
+    worker RPC) — and shrinks the handshake allowlist, so a restarted
+    member's HELLO bounces (the removal is permanent). The baseline
+    advances and a later regrow re-admits the edge as a fresh increment."""
+    topology_file = tmp_path / "cloud_topology.yaml"
+    _shared_cloud_write(topology_file, 2)
+    engine = _shrink_cloud_engine(topology_file)
+    engine._lwd_seen_connections = {
+        LwdConnectionId(0, 0, 0),
+        LwdConnectionId(1, 0, 0),
+    }
+    # The dead edge's stream accounts, the same ones a re-registration
+    # reset pops.
+    engine._lwd_ledger.latest_seqnos[LwdConnectionId(1, 0, 0)] = 7
+    engine._lwd_ledger.pending_seqnos[LwdConnectionId(1, 0, 0)] = {7: {"req-1"}}
+    engine._lwd_ledger.failed_connections.add(LwdConnectionId(1, 0, 0))
+    _retired_rpcs.clear()
+
+    _shared_cloud_write(topology_file, 1)
+    verdict = engine._lwd_process_topology_reload()
+    assert isinstance(verdict, LwdTopologyDecrement)
+    assert verdict.removed_edge_ids == (1,)
+    assert engine._lwd_control_plane.disallowed == [1]
+    # The seqno accounts and the registration books left with the member.
+    assert LwdConnectionId(1, 0, 0) not in engine._lwd_ledger.latest_seqnos
+    assert LwdConnectionId(1, 0, 0) not in engine._lwd_ledger.pending_seqnos
+    assert not engine._lwd_ledger.failed_connections
+    assert LwdConnectionId(1, 0, 0) not in engine._lwd_seen_connections
+    assert LwdPeer(1, 0) not in engine._lwd_edges
+    # The serve-pair retirement went to the workers (the removal twin of
+    # the build RPC).
+    assert _retired_rpcs == [LwdConnectionId(1, 0, 0)]
+    # The baseline advanced to the candidate: the same shrunk file dedupes,
+    # and a regrown plan re-admits the edge as a fresh increment.
+    shrunk = LwdTopology.from_dict(yaml.safe_load(topology_file.read_text()))
+    assert engine._lwd_diff_baseline.digest == shrunk.digest
+    _shared_cloud_write(topology_file, 1)
+    assert engine._lwd_process_topology_reload() is None
+    _shared_cloud_write(topology_file, 2)
+    regrown = engine._lwd_process_topology_reload()
+    assert regrown is not None and not isinstance(regrown, LwdTopologyUpdateRejected)
+    assert regrown.new_edge_ids == (1,)
+    assert engine._lwd_control_plane.allowed == [1]

@@ -142,6 +142,25 @@ class LwdCloudHandshake:
             return
         self._expected_edge_ids = self._expected_edge_ids | frozenset((edge_id,))
 
+    def disallow_edge(self, edge_id: int) -> bool:
+        """Shrink the allowlist by one edge id (kill-first scale-in, the
+        mirror of allow_edge): a retired edge's next HELLO bounces with the
+        existing not-connected rejection — the removal is permanent.
+
+        Copy-on-write like the addition; idempotent. Returns False when
+        the id would be the LAST one removed: an empty allowlist means
+        "disabled, every id allowed", so emptying it would silently OPEN
+        the gate instead of closing it. A surviving cloud always keeps at
+        least one edge in a valid layout, so a False here names a plan
+        the layout validation should have refused; the id stays."""
+        if edge_id not in self._expected_edge_ids:
+            return True
+        remaining = self._expected_edge_ids - frozenset((edge_id,))
+        if self._expected_edge_ids and not remaining:
+            return False
+        self._expected_edge_ids = remaining
+        return True
+
     def peer_of(self, identity: bytes) -> LwdPeer | None:
         session = self._sessions_by_identity.get(identity)
         return session.peer if session is not None else None

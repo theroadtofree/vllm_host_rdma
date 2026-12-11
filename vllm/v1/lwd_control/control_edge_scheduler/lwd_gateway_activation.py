@@ -153,6 +153,12 @@ class LwdGatewayActivationManager:
         if connection_id not in self._targets:
             self._targets = (*self._targets, connection_id)
 
+    def unregister_connection(self, connection_id: LwdConnectionId) -> None:
+        """Kill-first scale-in: drop a retired connection from the visible
+        target set — the mirror of register_connection (the gateway must
+        not keep offering a removed Cloud)."""
+        self._targets = tuple(t for t in self._targets if t != connection_id)
+
     def rotation(self) -> tuple[tuple[int, int], ...]:
         """Visible Cloud-DP ids (diagnostics, mirrors the direct manager)."""
         return tuple((target.cloud_id, target.dp_idx) for target in self._targets)

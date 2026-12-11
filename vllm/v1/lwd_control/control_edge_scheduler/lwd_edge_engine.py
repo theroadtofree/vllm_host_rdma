@@ -23,7 +23,7 @@ import time
 from collections import deque
 from typing import Any
 
-from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
+from vllm.config.lwd import LwdConnectionId, LwdTopologyDecrement, LwdTopologyIncrement
 from vllm.config.lwd.topology import LwdDPConnection
 from vllm.lwd_logger import lwd_logger
 from vllm.utils.network_utils import make_zmq_path
@@ -62,6 +62,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
 from vllm.v1.lwd_control.lwd_comm.lwd_control_plane_factory import lwd_ctrl_tos
 from vllm.v1.lwd_control.lwd_comm.lwd_data_plane_hooks import (
     notify_data_plane_added,
+    notify_data_plane_removed,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
@@ -140,6 +141,13 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # (cloud_id, dp_idx): the engine thread puts, the control-plane IO
         # thread only gets — a keyed read cannot observe a half-applied add.
         self._lwd_runtime_connections: dict[tuple[int, int], LwdDPConnection] = {}
+        # Connections retired by an applied shrink verdict (kill-first
+        # scale-in): full LwdConnectionId set, both planned and
+        # runtime-added members. The dispatch drop-guard and the
+        # connection resolution consult it; the control-plane link is
+        # gone with the retirement, so an entry here means the member
+        # left the plan for good.
+        self._lwd_removed_connections: set[LwdConnectionId] = set()
         # Only connections whose data-plane links are ready open for service.
         # A refused build keeps the connection control-plane only; the next
         # detected increment retries that half.
@@ -289,10 +297,18 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         data plane (UCX links), which on success opens the connection for
         service. Idempotent per connection: serviceable connections replay
         silently; a connection whose data-plane build was refused retries
-        only that half on the next detected increment."""
+        that half on the next detected change."""
         plane = self._lwd_control_plane
         assert isinstance(plane, LwdEdgeControlPlane)
         scene = self.lwd_config.topology.deployment.scene
+        # Baseline-advance companion: the diff baseline now advances with
+        # every applied change, so a re-detected verdict no longer
+        # re-carries a connection whose data-plane build was refused.
+        # Retry those halves explicitly on every detected change instead —
+        # the same trigger the old never-advancing baseline provided.
+        for key, refused in tuple(self._lwd_runtime_connections.items()):
+            if key not in self._lwd_serviceable_connections:
+                self._lwd_open_runtime_connection_for_service(refused)
         for connection in increment.new_connections:
             # In lwd_cluster each edge engine serves only its own
             # instance's connections (other engines watch the same file
@@ -417,6 +433,97 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             time.monotonic() - started,
         )
 
+    def _lwd_apply_topology_decrement(
+        self, decrement: LwdTopologyDecrement
+    ) -> str | None:
+        """Kill-first scale-in, the edge half: retire every connection to
+        a REMOVED CLOUD this engine serves. Liveness already did the
+        reversible work at the silence verdict (data-plane teardown,
+        routing/probe exclusion, in-flight abort); this chain makes the
+        removal PERMANENT, and every step assumes the aliveness gate
+        passed — no in-flight traffic anywhere below. The order matters:
+        the control-plane link retires LAST, because until its handshake
+        is gone a restarted member could still re-register. Idempotent per
+        connection; returns the refusal reason, or None once every
+        removal retired (the base then advances the diff baseline)."""
+        plane = self._lwd_control_plane
+        assert isinstance(plane, LwdEdgeControlPlane)
+        scene = self.lwd_config.topology.deployment.scene
+        mine: list[LwdDPConnection] = []
+        for connection in decrement.removed_connections:
+            # The same ownership filter as the increment hook: in
+            # lwd_cluster each edge engine serves only its own instance's
+            # connections; in edge_share the shared engine owns every
+            # logical edge. Only CLOUD removals retire here — the removed
+            # EDGE side of a decrement belongs to engines that are gone.
+            if (
+                scene == "lwd_cluster"
+                and connection.connection_id.edge_id != self.lwd_config.instance_id
+            ):
+                continue
+            if connection.connection_id.cloud_id not in decrement.removed_cloud_ids:
+                continue
+            mine.append(connection)
+        # The gate: every removal must already be silent (live staleness
+        # view included). A live member would race its own in-flight
+        # traffic through every step below — refuse and let the operator
+        # kill first, then replace the file again.
+        alive = sorted(
+            {
+                connection.connection_id.cloud_id
+                for connection in mine
+                if connection.connection_id not in self._lwd_heartbeat.silent_routes()
+            }
+        )
+        if alive:
+            return (
+                f"instance removed: cloud(s) {alive} not silent yet "
+                f"(kill the member first, wait ~{LWD_HELLO_SILENT_S:.0f}s, "
+                "then replace the file again); serving continues on the "
+                "realized plan"
+            )
+        for connection in mine:
+            cid = connection.connection_id
+            key = (cid.cloud_id, cid.dp_idx)
+            # (a) Scheduler books first: no new request may route, score
+            # or seat on the retiring connection once its account is gone.
+            self.scheduler.lwd_remove_connection(cid)
+            # (b) Engine registries: the adopted peer, its limits and its
+            # coordination client (planned and runtime-added members
+            # alike — the runtime pops are no-ops for planned ones).
+            self._lwd_clouds.pop(cid, None)
+            self._lwd_cloud_params.pop(cid, None)
+            client = self._lwd_coord_clients.pop(cid, None)
+            if client is not None:
+                client.shutdown()
+            self._lwd_runtime_connections.pop(key, None)
+            self._lwd_serviceable_connections.discard(key)
+            # (c) Probe targeting BEFORE the heartbeat forget: the health
+            # rotation fails open on an empty silence exclusion, so the
+            # dead target must leave the rotation first, or it would be
+            # re-admitted between these two steps.
+            self._lwd_probe_manager.unregister_connection(cid)
+            # (d) Liveness accounts: the silence verdict's cached ids
+            # leave every subscriber with the fresh verdict `forget`
+            # emits — the exclusion must not outlive the connection.
+            self._lwd_heartbeat.forget(cid)
+            # (e) The data plane, permanently: the silence verdict already
+            # tore the links down for a returning peer; this unregisters
+            # the IOs and stops the reconnect supervisor — a removed
+            # member is not awaited, and the retry noise ends here.
+            notify_data_plane_removed(connection)
+            # (f) The control plane, last: with the handshake gone the
+            # periodic HELLO stops and a restarted member cannot
+            # re-register — the removal is permanent from here on.
+            plane.remove_link(cid)
+            self._lwd_removed_connections.add(cid)
+            lwd_logger.error(
+                "[LWD] connection %s retired (cloud removed from the plan; "
+                "registries purged, data plane shut down, HELLO stopped)",
+                cid,
+            )
+        return None
+
     def _lwd_embed_queue_has_capacity(self) -> bool:
         if self.lwd_config.topology.is_host_comm:
             return True
@@ -486,6 +593,18 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             == (peer.instance_id, peer.dp_rank)
         ).connection_id
 
+    def _lwd_peer_removed(self, peer: LwdPeer) -> bool:
+        """True when every connection to this (cloud, dp) was retired by
+        an applied shrink verdict. Keyed by the peer's (cloud, dp) pair,
+        not the full connection id: the planned-set fallback in
+        `_lwd_connection_of` would otherwise resolve a retired member —
+        the set is the one place that knows the member left the plan."""
+        return any(
+            connection_id.cloud_id == peer.instance_id
+            and connection_id.dp_idx == peer.dp_rank
+            for connection_id in self._lwd_removed_connections
+        )
+
     def _lwd_dispatch_message(
         self, peer: LwdPeer, msg: LwdMessage, extra: LwdExtra
     ) -> bool:
@@ -495,6 +614,18 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         activity evidence in the heartbeat monitor, so a cloud that is
         answering requests is never judged dead because its heartbeat was
         delayed."""
+        if self._lwd_removed_connections and self._lwd_peer_removed(peer):
+            # A frame from a member the shrink verdict retired: the
+            # control-plane link is gone, so this is a closed-socket
+            # straggler at worst. Drop it — the member left the plan for
+            # good, and none of the ledgers below exist for it anymore.
+            lwd_logger.warning(
+                "[edge] drop frame %r from retired cloud %s (removed from "
+                "the plan)",
+                type(msg).__name__,
+                peer,
+            )
+            return True
         if isinstance(msg, LwdCloudHeartbeat):
             self._lwd_heartbeat.note_activity(
                 self._lwd_connection_of(peer), heartbeat_boot_id=msg.boot_id

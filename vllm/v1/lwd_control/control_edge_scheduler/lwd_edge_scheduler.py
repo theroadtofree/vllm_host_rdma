@@ -229,6 +229,23 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             self._lwd_accounts[connection_id] = LwdCloudDpAccount(connection_id)
         self._lwd_aborted_req_ids.setdefault(connection_id, [])
 
+    def lwd_remove_connection(self, connection_id: LwdConnectionId) -> None:
+        """Retire one connection's bookkeeping (a shrink verdict): the
+        mirror of the seeding pair around it — the DP account and the
+        abort list drop, and the connection leaves the routing candidates
+        (narrowing `max_num_running_reqs` with the tuple). The remaining
+        connections' tuple positions may shift; those positions are
+        round-robin seats, not identities. Idempotent; the shrink gate has
+        the connection silent, so no request still routes through it."""
+        self._lwd_accounts.pop(connection_id, None)
+        self._lwd_aborted_req_ids.pop(connection_id, None)
+        if connection_id in self._lwd_connections:
+            self._lwd_connections = tuple(
+                candidate
+                for candidate in self._lwd_connections
+                if candidate != connection_id
+            )
+
     def lwd_update_silent_routes(self, silent: frozenset[LwdConnectionId]) -> None:
         """Engine thread: the liveness sweep's frozen verdict (a cloud DP
         went silent, or its heartbeat resumed). One atomic frozenset swap;

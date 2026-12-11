@@ -22,8 +22,20 @@
   shared store. The operator adds new instances (with their
   `addr/ctrl_port/data_port`) to the file; the engine re-reads it at
   runtime. No separate database, no registration protocol.
-* **v1 does not cover shrink**: scale-in keeps its existing semantics
-  (kill + heartbeat silence + linked teardown + gate freeze).
+* **Shrink is its own verdict, applied in phases (kill-first)**: a pure
+  removal is detected as `LwdTopologyDecrement` — tail-only by the id
+  contiguity validation, survivors byte-identical, one direction per
+  change, the link set moves by exactly the removed instances' links.
+  **Phase A** (landed) wires detection; **Phase B** (landed) retires the
+  EDGE half — a silent removed cloud loses its scheduler books, probe
+  target, liveness accounts, data-plane links (supervisor stopped, retry
+  noise ends) and control-plane link (the HELLO stops; a restarted member
+  cannot re-register); **Phase C** (landed) retires the CLOUD half — an
+  unregistered removed edge loses its seqno accounts, registration books,
+  hint/done MQs and serve pair, and leaves the handshake allowlist, so a
+  restarted member's HELLO bounces. Both gates are the kill-first
+  precondition (silent / unregistered); every applied verdict advances
+  the diff baseline, so the shrink/regrow cycle closes on both roles.
 
 ## 2. Trigger (decided 2026-11-18: mtime polling)
 
@@ -416,13 +428,13 @@ messages.
 | --- | --- | --- |
 | R0 | the scene stays the same. `edge_share` and `lwd_cluster` — the one full-mesh family covering one-edge-one-cloud, shared-cloud (N edges × 1 cloud) and many-by-many — both have runtime-update semantics; a scene flip is refused with `scene changed: X -> Y; restart the engine to change its plan` | a one-edge-one-cloud file is shape-valid under BOTH scenes, so the scene must be compared explicitly |
 | R1 | global blocks frozen: `deployment` (minus `edges_num`/`clouds_num`, which follow the added instances), `feature_ctrl`, `control_plane`. **`qos` is exempt by deployment guarantee, not by code** (2026-11-18 review decision) | they size the realized pools (`up_buffer_size`), seed channel scrambling (`feature_ctrl.scramble`) and configure the control plane — none can be applied retroactively |
-| R2 | every realized instance survives byte-identical — dp list and coordination block included, with **no exemption**. The old `control_url_map` exemption is retired: that field is rejected at parse time, and a new cloud carries its own `coord_url` / `coord_port`, so adding it requires no edit to an existing edge | pins every realized connection; rules out shrink and mid-flight renumbering |
+| R2 | every realized instance survives byte-identical — dp list and coordination block included, with **no exemption**. The old `control_url_map` exemption is retired: that field is rejected at parse time, and a new cloud carries its own `coord_url` / `coord_port`, so adding it requires no edit to an existing edge | pins every realized connection and rules out mid-flight renumbering; a shrink has its own half (R5) with the same byte-identical demand on the survivors |
 | R3 | links are addition-only | a swap of realized links is a change |
 | R4 | the addition shape is the scene's: **edge_share** adds whole instance pairs (2026-11-18 review decision) and a new link may not cross old and new instances (one-to-one); **lwd_cluster** adds either role — edge and/or cloud — from any starting shape (one-edge-one-cloud grows to 2E1C or 1E2C alike) and relies on standard full-mesh validation | each scene's "who joins the running process" differs; edge_share needs the pointed no-cross check, the full-mesh family needs none beyond standard validation |
+| R5 | one direction per change: additions and removals never mix (`mixed addition and removal in one change`); a removal is tail-only (id contiguity makes it so by construction), its survivors byte-identical, and the link set moves by exactly the removed instances' links (`link removed without its instance` guards the tail) | the build and the retirement halves are separate machinery — a mixed verdict would have to reason about both; a removal must not smuggle edits to a survivor |
 
-Ids are append-only by construction: layout validation requires instance
-ids unique and contiguous from 0, so a valid addition can only append the
-next id.
+Ids move one direction at a time: a valid addition can only append the
+next id, a valid removal can only drop a trailing id.
 
 ## 9. Interface
 
@@ -437,11 +449,19 @@ class LwdTopologyIncrement:
     new_topology: LwdTopology                      # candidate; not installed as the diff baseline
 
 @dataclass(frozen=True)
+class LwdTopologyDecrement:
+    removed_edge_ids: tuple[int, ...]              # tail-only by id contiguity
+    removed_cloud_ids: tuple[int, ...]
+    removed_connections: tuple[LwdDPConnection, ...]  # the retirement input
+    new_topology: LwdTopology                     # the baseline advances to it only after the role hook retires
+
+@dataclass(frozen=True)
 class LwdTopologyUpdateRejected:
     reason: str  # names the rule and the exact field
 
 def diff_topology(old: LwdTopology, new: LwdTopology
-                  ) -> LwdTopologyIncrement | LwdTopologyUpdateRejected: ...
+                  ) -> LwdTopologyIncrement | LwdTopologyDecrement
+                  | LwdTopologyUpdateRejected: ...
 ```
 
 Empty `new_connections` on an accepted verdict = no-op (the file was
@@ -471,9 +491,12 @@ global block changed: deployment.api_bind_base_port: 61000 -> 62000
 global block changed: feature_ctrl.enable_early_recv: False -> True
 existing instance modified: cloud 0.dp[0].ctrl_port: 5550 -> 5599
 existing instance modified: edge 0.coordination.connect_timeout: 5.0 -> 6.0
-instance removed: edge 1 (shrink is not supported; ...)
+mixed addition and removal in one change: +edge(s) [], +cloud(s) [2], -edge(s) [1], -cloud(s) []; change one direction at a time
+link added while instances were removed: edge 0 - cloud 2
+link removed without its instance: edge 0 - cloud 0
 link removed: edge 0 - cloud 0
 new link crosses old and new instances: edge 2 - cloud 0
+instance removed: edge(s) [], cloud(s) [1] refused by role=edge (the shrink retirement is not implemented for this role yet); serving continues on the realized plan
 ```
 
 ## 12. Tests

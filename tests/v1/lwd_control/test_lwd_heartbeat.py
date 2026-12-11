@@ -89,6 +89,35 @@ def test_pending_silence_ignores_already_silent_connections() -> None:
     assert not monitor.pending_silence()
 
 
+def test_forget_retires_the_accounts_and_emits_a_fresh_verdict() -> None:
+    """The shrink verdict's account retirement: every ledger entry for the
+    connection leaves (the silence flag included), and one fresh verdict
+    drops the id from every subscriber's cached set — the exclusion must
+    not outlive the connection it excluded."""
+    monitor = _monitor(CONNECTION)
+    monitor._hello_last[CONNECTION] = time.monotonic() - 30.0
+    monitor._last_sweep = 0.0
+    monitor.sweep()
+    assert monitor.frozen_silent_routes() == frozenset({CONNECTION})
+    verdicts: list = []
+    monitor.subscribe(verdicts.append)
+
+    monitor.forget(CONNECTION)
+    # Every account is gone; the queries answer as if it never existed.
+    assert monitor.frozen_silent_routes() == frozenset()
+    assert monitor.silent_routes() == frozenset()
+    assert monitor.boot_id(CONNECTION) is None
+    assert monitor.last_activity(CONNECTION) == 0.0
+    assert monitor.silent_clouds() == frozenset()
+    assert not monitor.pending_silence()
+    # The fresh verdict told every subscriber the id is gone.
+    assert verdicts[-1].silent_routes == frozenset()
+    assert verdicts[-1].silent_clouds == frozenset()
+    # Idempotent: forgetting again emits but changes nothing.
+    monitor.forget(CONNECTION)
+    assert monitor.last_activity(CONNECTION) == 0.0
+
+
 def test_sweep_publishes_verdict_and_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
     notified: list = []
     monkeypatch.setattr(

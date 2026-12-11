@@ -134,6 +134,16 @@ class LwdEdgeProbeManager:
         self._targets.setdefault(connection_id, url.rstrip("/"))
         self._health.add_target((connection_id.cloud_id, connection_id.dp_idx))
 
+    def unregister_connection(self, connection_id: LwdConnectionId) -> None:
+        """Kill-first scale-in: retire a connection's probe targeting — the
+        URL map and the health-rotation membership leave together, so a
+        removed member can neither be probed nor produce a routing
+        preference. Must run BEFORE the heartbeat forget: between the two,
+        the rotation's silence exclusion loses its verdict source and
+        fails open, re-admitting the dead target."""
+        self._targets.pop(connection_id, None)
+        self._health.remove_target((connection_id.cloud_id, connection_id.dp_idx))
+
     @property
     def enabled(self) -> bool:
         coordination = self._vllm_config.lwd_config.coordination

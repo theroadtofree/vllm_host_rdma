@@ -100,6 +100,22 @@ class LwdHeartbeatMonitor:
             self._adopted.add(connection)
             self._hello_last.setdefault(connection, time.monotonic())
 
+    def forget(self, connection: LwdConnectionId) -> None:
+        """Retire one connection's liveness accounts (a shrink verdict whose
+        role hook retired the member). The shrink gate already checked the
+        connection silent, and with the control-plane link gone no frame
+        can ever refresh it again — the accounts would only leak. Emits one
+        fresh verdict so every subscriber's cached set drops the
+        connection: the silence exclusion alone must not linger after the
+        id is gone (the health rotation fails open on an empty exclusion)."""
+        with self._lock:
+            self._hello_last.pop(connection, None)
+            self._business_last.pop(connection, None)
+            self._boot.pop(connection, None)
+            self._adopted.discard(connection)
+            self._silent.discard(connection)
+        self._emit()
+
     def note_activity(
         self,
         connection: LwdConnectionId,
