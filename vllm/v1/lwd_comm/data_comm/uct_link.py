@@ -200,11 +200,11 @@ class UctLink:
         self._worker: Any = None
         self._iface: Any = None
         self._ep: Any = None  # AM/control ep == _eps[0]
-        self._eps: list[Any] = []  # eps: n_paths x n_lanes grid
+        self._eps: list[Any] = []  # eps: min(lane cap, dev_num_paths)
         self._ep_addrs: list[Any] = []
         self.n_paths = 1  # network path diversity (dev_num_paths)
-        self.n_lanes = 1  # stripe width per frame (UCX_MAX_RNDV_LANES)
-        self.n_eps = 1  # created ep count == n_paths * n_lanes
+        self.n_lanes = 1  # UCP lane count = min(cap, paths)
+        self.n_eps = 1  # created ep count == n_lanes (lane i rides path i)
         self.n_eps_eff = 1  # after connect: min(local, peer)
         self._attr: Any = None
         self._dev_addr: Any = None
@@ -392,19 +392,22 @@ class UctLink:
         # to a multiple of this. opt_zcopy_align (PCIe DMA alignment)
         # divides every MTU the verbs enum can report, so it is implied.
         self.put_align_mtu = self._attr.cap.put_align_mtu or 4096
-        # ep grid: n_paths (network path diversity; the transport already
-        # parsed UCX_IB_NUM_PATHS into dev_num_paths) x n_lanes (stripe
-        # width per frame; UCX_MAX_RNDV_LANES, 0 -> auto from the env).
-        # ep[i] carries path_index = i % n_paths, so striping a frame
-        # across all eps yields BOTH QP-level parallelism (lanes) and
-        # flow-label network spread (paths) -- UCP's 2-lane x 2-path grid.
-        # Bound: UCP_MAX_LANES_LEGACY (ucp_types.h:43), UCP's classic
-        # per-ep QP cap.
+        # ep set: UCP lane semantics (wireup/select.c:1885-1975) -- the
+        # lane pool per device is capped by its path count, lane i rides
+        # path i, and a path never carries a second lane. The cap is
+        # UCX_MAX_RNDV_LANES (rndv_lanes_hint) and the path count is
+        # UCX_IB_NUM_PATHS (already parsed into dev_num_paths), so the
+        # set is one-dimensional: min(cap, paths) eps -- the exact
+        # topology UCP builds for the same env (PATHS=2 + LANES=2 ->
+        # 2 QPs on paths 0,1). Bound: UCP_MAX_LANES_LEGACY
+        # (ucp_types.h:43), UCP's classic per-ep lane cap.
         self.n_paths = max(1, min(n_paths or self._attr.dev_num_paths or 1, 4))
-        self.n_lanes = max(
-            1, min(n_lanes or _u.rndv_lanes_hint(), 16 // self.n_paths)
-        )
-        self.n_eps = max(1, min(self.n_paths * self.n_lanes, 16))
+        self.n_lanes = max(1, min(
+            n_lanes or _u.rndv_lanes_hint(),
+            self.n_paths,
+            16,  # UCP_MAX_LANES_LEGACY
+        ))
+        self.n_eps = self.n_lanes
         self.n_eps_eff = self.n_eps
         lwd_logger.info(
             "[uct][iface-attr] dev=%r flags=%#x cap.am_max_bcopy=%d "
@@ -437,17 +440,18 @@ class UctLink:
             )
         lwd_logger.info("[uct][am-handler] dev=%r id=%d OK", self.dev_name, _AM_ID)
 
-        # create the ep grid: one ep per (lane, path) cell; each carries
-        # path_index = i % n_paths, which rc_verbs bakes into the GRH flow
-        # label so the network hashes the QPs onto different LAG/ECMP
-        # members (wireup_ep.c:511-517 -- UCP's UCX_IB_NUM_PATHS scheme)
+        # create the eps: lane i rides path i (UCP's dev_count scheme,
+        # wireup/select.c:1926) -- n_eps <= n_paths always, so the index
+        # IS the path. rc_verbs bakes path_index into the RoCEv2 flow
+        # label / UDP source port (ib_iface.c:1050-1056), so the network
+        # hashes the QPs onto different LAG/ECMP members
         for i in range(self.n_eps):
             ep_params = _u._EpParams()
             ep_params.field_mask = (
                 UCT_EP_PARAM_FIELD_IFACE | UCT_EP_PARAM_FIELD_PATH_INDEX
             )
             ep_params.iface = self._iface
-            ep_params.path_index = i % self.n_paths
+            ep_params.path_index = i
             ep = ctypes.c_void_p()
             rc = u.uct_ep_create(ctypes.byref(ep_params), ctypes.byref(ep))
             if rc != _u._UCS_OK:
@@ -472,9 +476,10 @@ class UctLink:
             self._ep_addrs.append(ep_addr)
         self._ep = self._eps[0]
         lwd_logger.info(
-            "[uct][ep-create] dev=%r created %d ep(s) = %d path(s) x %d "
-            "lane(s); AM/control rides ep[0], put stripes across all",
-            self.dev_name, self.n_eps, self.n_paths, self.n_lanes,
+            "[uct][ep-create] dev=%r created %d ep(s) = min(UCX_MAX_RNDV_LANES, "
+            "dev_num_paths=%d); ep i rides path i; AM/control rides ep[0], "
+            "put stripes across all",
+            self.dev_name, self.n_eps, self._attr.dev_num_paths,
         )
 
         self._dev_addr = ctypes.create_string_buffer(self.device_addr_len)

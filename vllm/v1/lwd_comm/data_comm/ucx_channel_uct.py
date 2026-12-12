@@ -1182,10 +1182,10 @@ class LwdUcxChannel:
             if not link.progress():
                 time.sleep(0.0002)
         self._slot_last[slot] = tag
-        # stripe the frame across the (lanes x paths) ep grid; the slot
-        # rotates the starting ep so concurrent slots start on different
-        # QPs; the receiving side is stripe-agnostic (doorbell reports the
-        # whole frame)
+        # stripe the frame across the ep set (UCP lane semantics: lane i
+        # rides path i); the slot rotates the starting ep so concurrent
+        # slots start on different QPs; the receiving side is
+        # stripe-agnostic (doorbell reports the whole frame)
         link.put_zcopy_send(
             tag, addr, size, blk.index, link.peer_slot_addrs[slot],
             link.peer_slot_rkeys[slot], op, spread=slot,
@@ -1487,18 +1487,18 @@ class _Link:
 
     @property
     def n_eps(self) -> int:
-        """Connected ep count of the (lanes x paths) grid, after peer
+        """Connected ep count (UCP lane semantics), after peer
         negotiation; put stripes spread across these eps."""
         return self._link.n_eps_eff
 
     @property
     def n_lanes(self) -> int:
-        """Stripe width per frame (UCX_MAX_RNDV_LANES-derived)."""
+        """Lane count = min(UCX_MAX_RNDV_LANES, dev_num_paths)."""
         return self._link.n_lanes
 
     @property
     def n_paths(self) -> int:
-        """Network path diversity baked into the ep grid."""
+        """Network path diversity (UCX_IB_NUM_PATHS / dev_num_paths)."""
         return self._link.n_paths
 
     def publish_target(self, tag: int, addr: int, cap: int) -> bool:
@@ -1622,8 +1622,8 @@ class _Link:
                        spread: int = 0, targeted: bool = False) -> None:
         """Large frame: RDMA WRITE into the peer's slot (or its
         pre-published consumer buffer when ``targeted``), striped across
-        the link's (lanes x paths) ep grid. The op completes when every
-        stripe slice has landed, and the doorbell is sent then."""
+        the link's ep set (lane i rides path i). The op completes when
+        every stripe slice has landed, and the doorbell is sent then."""
         ch = self._ch
 
         def _done() -> None:
