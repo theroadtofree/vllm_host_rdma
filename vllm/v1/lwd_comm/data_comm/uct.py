@@ -26,8 +26,9 @@ from __future__ import annotations
 
 import ctypes
 import os
-import regex as re
 import threading
+
+import regex as re
 
 try:  # normal deployment: the vllm package loggers
     from vllm.logger import init_logger
@@ -79,7 +80,9 @@ def _log_rev_once() -> None:
         lwd_logger.info(
             "[uct] UCX_NET_DEVICES=%r -> %d entry(ies) %r%s",
             os.environ.get("UCX_NET_DEVICES", ""),
-            len(entries), entries, " (negate)" if negate else "",
+            len(entries),
+            entries,
+            " (negate)" if negate else "",
         )
 
 
@@ -256,28 +259,28 @@ class _IfaceParams(ctypes.Structure):
     lands at 184 -- NOT sequentially after the 16-byte device branch."""
 
     _fields_ = [
-        ("field_mask", ctypes.c_uint64),        # 0
-        ("cpu_mask", _CpuSet),                  # 8 (128 bytes)
-        ("open_mode", ctypes.c_uint64),         # 136
-        ("tl_name", ctypes.c_char_p),           # 144 mode.device.tl_name
-        ("dev_name", ctypes.c_char_p),          # 152 mode.device.dev_name
-        ("_mode_tail", ctypes.c_uint8 * 24),    # 160..184 rest of union
-        ("stats_root", ctypes.c_void_p),        # 184
-        ("rx_headroom", ctypes.c_size_t),       # 192
-        ("err_handler_arg", ctypes.c_void_p),   # 200
-        ("err_handler", ctypes.c_void_p),       # 208
+        ("field_mask", ctypes.c_uint64),  # 0
+        ("cpu_mask", _CpuSet),  # 8 (128 bytes)
+        ("open_mode", ctypes.c_uint64),  # 136
+        ("tl_name", ctypes.c_char_p),  # 144 mode.device.tl_name
+        ("dev_name", ctypes.c_char_p),  # 152 mode.device.dev_name
+        ("_mode_tail", ctypes.c_uint8 * 24),  # 160..184 rest of union
+        ("stats_root", ctypes.c_void_p),  # 184
+        ("rx_headroom", ctypes.c_size_t),  # 192
+        ("err_handler_arg", ctypes.c_void_p),  # 200
+        ("err_handler", ctypes.c_void_p),  # 208
         ("err_handler_flags", ctypes.c_uint32),  # 216
-        ("_pad0", ctypes.c_uint32),             # 220
-        ("eager_arg", ctypes.c_void_p),         # 224
-        ("eager_cb", ctypes.c_void_p),          # 232
-        ("rndv_arg", ctypes.c_void_p),          # 240
-        ("rndv_cb", ctypes.c_void_p),           # 248
-        ("async_event_arg", ctypes.c_void_p),   # 256
-        ("async_event_cb", ctypes.c_void_p),    # 264
+        ("_pad0", ctypes.c_uint32),  # 220
+        ("eager_arg", ctypes.c_void_p),  # 224
+        ("eager_cb", ctypes.c_void_p),  # 232
+        ("rndv_arg", ctypes.c_void_p),  # 240
+        ("rndv_cb", ctypes.c_void_p),  # 248
+        ("async_event_arg", ctypes.c_void_p),  # 256
+        ("async_event_cb", ctypes.c_void_p),  # 264
         ("keepalive_interval", ctypes.c_int64),  # 272
-        ("am_alignment", ctypes.c_size_t),      # 280
-        ("am_align_offset", ctypes.c_size_t),   # 288
-        ("features", ctypes.c_uint64),          # 296
+        ("am_alignment", ctypes.c_size_t),  # 280
+        ("am_align_offset", ctypes.c_size_t),  # 288
+        ("features", ctypes.c_uint64),  # 296
     ]
 
 
@@ -286,22 +289,22 @@ class _EpParams(ctypes.Structure):
     field_mask/iface/dev_addr/iface_addr (offsets 0/8/24/32)."""
 
     _fields_ = [
-        ("field_mask", ctypes.c_uint64),        # 0
-        ("iface", ctypes.c_void_p),             # 8
-        ("user_data", ctypes.c_void_p),         # 16
-        ("dev_addr", ctypes.c_void_p),          # 24
-        ("iface_addr", ctypes.c_void_p),        # 32
-        ("sockaddr", ctypes.c_void_p),          # 40
+        ("field_mask", ctypes.c_uint64),  # 0
+        ("iface", ctypes.c_void_p),  # 8
+        ("user_data", ctypes.c_void_p),  # 16
+        ("dev_addr", ctypes.c_void_p),  # 24
+        ("iface_addr", ctypes.c_void_p),  # 32
+        ("sockaddr", ctypes.c_void_p),  # 40
         ("sockaddr_cb_flags", ctypes.c_uint32),  # 48
-        ("_pad", ctypes.c_uint32),              # 52
+        ("_pad", ctypes.c_uint32),  # 52
         ("sockaddr_pack_cb", ctypes.c_void_p),  # 56
-        ("cm", ctypes.c_void_p),                # 64
-        ("conn_request", ctypes.c_void_p),      # 72
+        ("cm", ctypes.c_void_p),  # 64
+        ("conn_request", ctypes.c_void_p),  # 72
         ("sockaddr_cb_client", ctypes.c_void_p),  # 80
         ("sockaddr_cb_server", ctypes.c_void_p),  # 88
-        ("disconnect_cb", ctypes.c_void_p),     # 96
-        ("path_index", ctypes.c_uint32),        # 104
-        ("_pad2", ctypes.c_uint32),             # 108
+        ("disconnect_cb", ctypes.c_void_p),  # 96
+        ("path_index", ctypes.c_uint32),  # 104
+        ("_pad2", ctypes.c_uint32),  # 108
     ]
 
 
@@ -355,8 +358,8 @@ class _IfaceAttrCap(ctypes.Structure):
         ("atomic32_fop_flags", ctypes.c_uint64),
         ("atomic64_op_flags", ctypes.c_uint64),
         ("atomic64_fop_flags", ctypes.c_uint64),
-        ("flags", ctypes.c_uint64),           # 296
-        ("event_flags", ctypes.c_uint64),     # 304
+        ("flags", ctypes.c_uint64),  # 296
+        ("event_flags", ctypes.c_uint64),  # 304
     ]
 
 
@@ -366,19 +369,19 @@ class _IfaceAttr(ctypes.Structure):
 
     _fields_ = [
         ("cap", _IfaceAttrCap),
-        ("device_addr_len", ctypes.c_size_t),    # 312
-        ("iface_addr_len", ctypes.c_size_t),     # 320
-        ("ep_addr_len", ctypes.c_size_t),        # 328
-        ("max_conn_priv", ctypes.c_size_t),      # 336
+        ("device_addr_len", ctypes.c_size_t),  # 312
+        ("iface_addr_len", ctypes.c_size_t),  # 320
+        ("ep_addr_len", ctypes.c_size_t),  # 328
+        ("max_conn_priv", ctypes.c_size_t),  # 336
         ("listen_sockaddr", ctypes.c_uint8 * 128),  # 344 sockaddr_storage
-        ("overhead", ctypes.c_double),           # 472
-        ("bandwidth", ctypes.c_double * 2),      # 480
-        ("latency", ctypes.c_double * 2),        # 496
-        ("priority", ctypes.c_uint8),            # 512
+        ("overhead", ctypes.c_double),  # 472
+        ("bandwidth", ctypes.c_double * 2),  # 480
+        ("latency", ctypes.c_double * 2),  # 496
+        ("priority", ctypes.c_uint8),  # 512
         ("_pad", ctypes.c_uint8 * 7),
-        ("max_num_eps", ctypes.c_size_t),        # 520
-        ("dev_num_paths", ctypes.c_uint32),      # 528
-        ("ctl_device", ctypes.c_int32),          # 532
+        ("max_num_eps", ctypes.c_size_t),  # 520
+        ("dev_num_paths", ctypes.c_uint32),  # 528
+        ("ctl_device", ctypes.c_int32),  # 532
     ]
 
 
@@ -394,7 +397,7 @@ class _MdAttr(ctypes.Structure):
         ("detect_mem_types", ctypes.c_uint64),
         ("alloc_mem_types", ctypes.c_uint64),
         ("access_mem_types", ctypes.c_uint64),
-        ("reg_cost", ctypes.c_double * 2),   # ucs_linear_func_t
+        ("reg_cost", ctypes.c_double * 2),  # ucs_linear_func_t
         ("component_name", ctypes.c_char * 16),
         ("rkey_packed_size", ctypes.c_size_t),
         ("local_cpus", _CpuSet),
@@ -448,7 +451,8 @@ _AmCallback = ctypes.CFUNCTYPE(
     ctypes.c_uint,  # flags
 )  # uct_am_callback_t
 _CompletionCb = ctypes.CFUNCTYPE(
-    None, ctypes.c_void_p  # uct_completion_t*
+    None,
+    ctypes.c_void_p,  # uct_completion_t*
 )  # uct_completion_callback_t
 _ErrHandler = ctypes.CFUNCTYPE(
     ctypes.c_int,  # ucs_status_t return
@@ -476,9 +480,7 @@ def _bind_uct() -> None:
         ctypes.POINTER(ctypes.c_uint32),
     ]
     u.uct_query_components.restype = ctypes.c_int
-    u.uct_release_component_list.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p)
-    ]
+    u.uct_release_component_list.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
     u.uct_component_query.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(_ComponentAttr),
@@ -512,9 +514,7 @@ def _bind_uct() -> None:
         ctypes.POINTER(ctypes.c_uint32),
     ]
     u.uct_md_query_tl_resources.restype = ctypes.c_int
-    u.uct_release_tl_resource_list.argtypes = [
-        ctypes.POINTER(_TlResourceDesc)
-    ]
+    u.uct_release_tl_resource_list.argtypes = [ctypes.POINTER(_TlResourceDesc)]
     u.uct_release_tl_resource_list.restype = None
     # worker
     u.uct_worker_create.argtypes = [
@@ -746,8 +746,9 @@ def _iface_progress(iface: int) -> int:
     return fn(ctypes.c_void_p(iface))
 
 
-def _ep_put_zcopy(ep: int, iov: int, iovcnt: int, remote_addr: int,
-                  rkey: int, comp: int) -> int:
+def _ep_put_zcopy(
+    ep: int, iov: int, iovcnt: int, remote_addr: int, rkey: int, comp: int
+) -> int:
     iface = ctypes.c_void_p.from_address(ep).value
     ptr = ctypes.c_void_p.from_address(iface + _OPS_PUT_ZCOPY_OFF).value
     fn = _PutZcopyFn(ptr)
@@ -765,17 +766,38 @@ def _ep_am_bcopy(ep: int, am_id: int, pack_cb: int, arg: int, flags: int) -> int
     iface = ctypes.c_void_p.from_address(ep).value
     ptr = ctypes.c_void_p.from_address(iface + _OPS_AM_BCOPY_OFF).value
     fn = _AmBcopyFn(ptr)
-    return fn(ctypes.c_void_p(ep), am_id, ctypes.c_void_p(pack_cb),
-              ctypes.c_void_p(arg), flags)
+    return fn(
+        ctypes.c_void_p(ep),
+        am_id,
+        ctypes.c_void_p(pack_cb),
+        ctypes.c_void_p(arg),
+        flags,
+    )
 
 
-def _ep_am_zcopy(ep: int, am_id: int, header: int, header_len: int,
-                 iov: int, iovcnt: int, flags: int, comp: int) -> int:
+def _ep_am_zcopy(
+    ep: int,
+    am_id: int,
+    header: int,
+    header_len: int,
+    iov: int,
+    iovcnt: int,
+    flags: int,
+    comp: int,
+) -> int:
     iface = ctypes.c_void_p.from_address(ep).value
     ptr = ctypes.c_void_p.from_address(iface + _OPS_AM_ZCOPY_OFF).value
     fn = _AmZcopyFn(ptr)
-    return fn(ctypes.c_void_p(ep), am_id, ctypes.c_void_p(header), header_len,
-              ctypes.c_void_p(iov), iovcnt, flags, ctypes.c_void_p(comp))
+    return fn(
+        ctypes.c_void_p(ep),
+        am_id,
+        ctypes.c_void_p(header),
+        header_len,
+        ctypes.c_void_p(iov),
+        iovcnt,
+        flags,
+        ctypes.c_void_p(comp),
+    )
 
 
 # --------------------------------------------------------------------- #
@@ -803,9 +825,7 @@ _DISCOVER_LOCK = threading.Lock()
 _DISCOVER_CACHE: dict[tuple[str, str], dict] = {}
 
 
-_NET_DEV_RANGE_RE = re.compile(
-    r"^([^\[\]]*)\[([0-9]+)-([0-9]+)\]([^\[\]]*)$"
-)
+_NET_DEV_RANGE_RE = re.compile(r"^([^\[\]]*)\[([0-9]+)-([0-9]+)\]([^\[\]]*)$")
 
 
 def _net_devices_entries() -> tuple[bool, list[str]]:
@@ -834,10 +854,7 @@ def _net_devices_entries() -> tuple[bool, list[str]]:
             return False, []
         m = _NET_DEV_RANGE_RE.match(entry)
         if m:
-            entries += [
-                f"{m[1]}{j}{m[4]}"
-                for j in range(int(m[2]), int(m[3]) + 1)
-            ]
+            entries += [f"{m[1]}{j}{m[4]}" for j in range(int(m[2]), int(m[3]) + 1)]
         else:
             entries.append(entry)
     return negate, entries
@@ -852,7 +869,7 @@ def _entry_hits(resource_dev: str, entries: list[str]) -> int | None:
     opens."""
     base = resource_dev.partition(":")[0]
     for i, entry in enumerate(entries):
-        if entry == resource_dev or entry == base:
+        if entry in (resource_dev, base):
             return i
     return None
 
@@ -911,19 +928,19 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
             "[uct][discover] dev_name not configured: filtering %d "
             "UCX_NET_DEVICES entry(ies) %r (UCP allow-list semantics, "
             "order not meaningful)",
-            len(entries), entries,
+            len(entries),
+            entries,
         )
     else:
         lwd_logger.info(
-            "[uct][discover] dev_name configured: %r", dev_name,
+            "[uct][discover] dev_name configured: %r",
+            dev_name,
         )
     u = _require_uct()
     _log_rev_once()
     components = ctypes.POINTER(ctypes.c_void_p)()
     n_components = ctypes.c_uint32(0)
-    rc = u.uct_query_components(
-        ctypes.byref(components), ctypes.byref(n_components)
-    )
+    rc = u.uct_query_components(ctypes.byref(components), ctypes.byref(n_components))
     if rc != _UCS_OK or not components or n_components.value <= 0:
         raise RuntimeError("uct_query_components returned no components")
     lwd_logger.info(
@@ -951,7 +968,8 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                 lwd_logger.warning(
                     "[uct][discover] component[%d] phase1 (NAME|COUNT) "
                     "query failed: %s (partial name %r)",
-                    ci, status_name(rc1),
+                    ci,
+                    status_name(rc1),
                     attr.name.decode(errors="replace"),
                 )
                 continue
@@ -959,13 +977,16 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
             if count == 0:
                 lwd_logger.info(
                     "[uct][discover] component[%d] %s: 0 md resources",
-                    ci, attr.name.decode(errors="replace"),
+                    ci,
+                    attr.name.decode(errors="replace"),
                 )
                 continue
             comp_name = attr.name.decode(errors="replace")
             lwd_logger.info(
                 "[uct][discover] component[%d] %s: %d md resource(s)",
-                ci, comp_name, count,
+                ci,
+                comp_name,
+                count,
             )
             # phase 2: allocate the array (+8 slack entries against a
             # resource-count change between the two calls), then query
@@ -973,20 +994,24 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
             md_array = (_MdResourceDesc * (count + 8))()
             attr.md_resources = ctypes.cast(md_array, ctypes.c_void_p)
             attr.field_mask = (
-                _COMPONENT_ATTR_FIELD_MD_COUNT
-                | _COMPONENT_ATTR_FIELD_MD_RESOURCES
+                _COMPONENT_ATTR_FIELD_MD_COUNT | _COMPONENT_ATTR_FIELD_MD_RESOURCES
             )
             rc = u.uct_component_query(comp, ctypes.byref(attr))
             if rc != _UCS_OK:
                 lwd_logger.warning(
                     "[uct][discover] component[%d] %s phase2 query failed: %s",
-                    ci, comp_name, status_name(rc),
+                    ci,
+                    comp_name,
+                    status_name(rc),
                 )
                 continue
             if attr.md_resource_count != count:
                 lwd_logger.warning(
                     "[uct] component[%d] %s md count changed %d -> %d",
-                    ci, comp_name, count, attr.md_resource_count,
+                    ci,
+                    comp_name,
+                    count,
+                    attr.md_resource_count,
                 )
                 count = min(count, attr.md_resource_count)
             for mi in range(count):
@@ -995,13 +1020,13 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                 # md name (uct_hello_world.c:343-345)
                 lwd_logger.info(
                     "[uct][discover] component[%d] %s: opening md %r",
-                    ci, comp_name, md_name.decode(errors="replace"),
+                    ci,
+                    comp_name,
+                    md_name.decode(errors="replace"),
                 )
                 md_config = ctypes.c_void_p()
                 if (
-                    u.uct_md_config_read(
-                        comp, None, None, ctypes.byref(md_config)
-                    )
+                    u.uct_md_config_read(comp, None, None, ctypes.byref(md_config))
                     != _UCS_OK
                 ):
                     lwd_logger.warning(
@@ -1010,16 +1035,15 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                     )
                     continue
                 md = ctypes.c_void_p()
-                rc = u.uct_md_open(
-                    comp, md_name, md_config, ctypes.byref(md)
-                )
+                rc = u.uct_md_open(comp, md_name, md_config, ctypes.byref(md))
                 # the config is consumed by open: release right after
                 # (uct_hello_world.c:353)
                 u.uct_config_release(md_config)
                 if rc != _UCS_OK or not md.value:
                     lwd_logger.warning(
                         "[uct][discover] md %r: uct_md_open failed: %s",
-                        md_name.decode(errors="replace"), status_name(rc),
+                        md_name.decode(errors="replace"),
+                        status_name(rc),
                     )
                     continue
                 md_kept = False
@@ -1030,9 +1054,12 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                         rkey_packed_size = md_attr.rkey_packed_size
                     tls = ctypes.POINTER(_TlResourceDesc)()
                     n_tls = ctypes.c_uint32(0)
-                    if u.uct_md_query_tl_resources(
-                        md, ctypes.byref(tls), ctypes.byref(n_tls)
-                    ) != _UCS_OK:
+                    if (
+                        u.uct_md_query_tl_resources(
+                            md, ctypes.byref(tls), ctypes.byref(n_tls)
+                        )
+                        != _UCS_OK
+                    ):
                         continue
                     try:
                         for ti in range(n_tls.value):
@@ -1041,19 +1068,23 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                             r_dev = r.dev_name.decode()
                             lwd_logger.info(
                                 "[uct][discover] md %r: tl resource %r/%r",
-                                md_name.decode(errors="replace"), r_dev, r_tl,
+                                md_name.decode(errors="replace"),
+                                r_dev,
+                                r_tl,
                             )
                             available.append(f"{r_dev}/{r_tl}")
                             if r_tl != tl_name:
                                 continue
-                            candidates.append({
-                                "component": ctypes.c_void_p(comp),
-                                "md": md,
-                                "tl_name": r_tl,
-                                "dev_name": r_dev,
-                                "rkey_packed_size": rkey_packed_size,
-                                "md_shared": True,
-                            })
+                            candidates.append(
+                                {
+                                    "component": ctypes.c_void_p(comp),
+                                    "md": md,
+                                    "tl_name": r_tl,
+                                    "dev_name": r_dev,
+                                    "rkey_packed_size": rkey_packed_size,
+                                    "md_shared": True,
+                                }
+                            )
                             md_kept = True
                     finally:
                         u.uct_release_tl_resource_list(tls)
@@ -1067,9 +1098,7 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
         # any failure inside the walk (including ctypes argument errors
         # and undefined names) must be self-describing in the log: the
         # channel supervisor retries silently otherwise
-        logger.exception(
-            "[uct][discover] discovery walk raised -- full traceback"
-        )
+        logger.exception("[uct][discover] discovery walk raised -- full traceback")
         raise
     finally:
         # the components themselves are library-global singletons; this
@@ -1078,9 +1107,9 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
         u.uct_release_component_list(components)
     if not candidates:
         logger.error(
-            "[uct][discover] NO %s resource: %d component(s) tried, "
-            "resources seen: %s",
-            tl_name, n_components.value,
+            "[uct][discover] NO %s resource: %d component(s) tried, resources seen: %s",
+            tl_name,
+            n_components.value,
             "; ".join(available[:16]) or "(none)",
         )
         raise RuntimeError(
@@ -1099,7 +1128,9 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                 "[uct][discover] NO %s resource matches device %r "
                 "(configured dev_name); falling back to %r -- this is "
                 "the 'failed to find port' risk device",
-                tl_name, dev_name, winner["dev_name"],
+                tl_name,
+                dev_name,
+                winner["dev_name"],
             )
     elif entries:
         # UCP allow-list filter (ucp_context.c:1091): a resource is
@@ -1109,17 +1140,15 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
         # plane opens ONE iface per link): the earliest-matching entry
         # wins, enumeration order breaks ties within it.
         shown = ("^" if negate else "") + ",".join(entries)
-        hits = [
-            (_entry_hits(cand["dev_name"], entries), cand)
-            for cand in candidates
-        ]
+        hits = [(_entry_hits(cand["dev_name"], entries), cand) for cand in candidates]
         if negate:
             survivors = [cand for hit, cand in hits if hit is None]
         else:
             hit_values = [hit for hit, _ in hits if hit is not None]
             survivors = (
                 [cand for hit, cand in hits if hit == min(hit_values)]
-                if hit_values else []
+                if hit_values
+                else []
             )
         if not survivors:
             # fail-fast: the silent candidates[0] fallback put links on
@@ -1128,7 +1157,9 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                 "[uct][discover] UCX_NET_DEVICES=%r matched NO %s "
                 "resource; NOT falling back to the first device "
                 "(available: %s)",
-                shown, tl_name, "; ".join(available[:16]) or "(none)",
+                shown,
+                tl_name,
+                "; ".join(available[:16]) or "(none)",
             )
             raise RuntimeError(
                 f"UCX_NET_DEVICES={shown!r} matched no {tl_name} "
@@ -1146,14 +1177,17 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                     lwd_logger.warning(
                         "[uct][discover] UCX_NET_DEVICES entry %r "
                         "matched no %s resource",
-                        entry, tl_name,
+                        entry,
+                        tl_name,
                     )
     else:
         winner = candidates[0]
     lwd_logger.info(
         "[uct][discover] selected %r/%r from %d candidate(s); this "
         "dev_name is what uct_iface_open receives",
-        winner["dev_name"], winner["tl_name"], len(candidates),
+        winner["dev_name"],
+        winner["tl_name"],
+        len(candidates),
     )
     for cand in candidates:
         if cand is not winner:
