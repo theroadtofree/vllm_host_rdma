@@ -100,6 +100,29 @@ class LwdHeartbeatMonitor:
             self._adopted.add(connection)
             self._hello_last.setdefault(connection, time.monotonic())
 
+    def note_planned(self, connection: LwdConnectionId) -> None:
+        """Seed a PLANNED connection's activity account past the silence
+        threshold (partial startup: the plan contains members that never
+        launched). The next sweep — the idle driver queues one within one
+        IO tick — declares it silent, so routing and probes exclude a
+        cloud that never spoke exactly like one that died: the router's
+        silent exclusion and the health rotation only see accounts, and
+        without this seed a never-adopted connection stays a candidate
+        forever (a live incident: a 2e2c plan with one cloud absent sent
+        every other request to it). The extra second past the threshold
+        makes the very first view (the gate's live staleness) count it,
+        not only the first sweep. The late cloud's first real frame
+        publishes the recovery verdict and it joins the rotation on its
+        own (来一个收一个). Idempotent: real activity — a beat that
+        arrived mid-assembly — wins over the seeding."""
+        with self._lock:
+            if connection in self._hello_last or connection in self._business_last:
+                return
+            self._adopted.add(connection)
+            self._hello_last[connection] = (
+                time.monotonic() - self._silent_s - 1.0
+            )
+
     def forget(self, connection: LwdConnectionId) -> None:
         """Retire one connection's liveness accounts (a shrink verdict whose
         role hook retired the member). The shrink gate already checked the

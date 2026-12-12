@@ -203,6 +203,19 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # exist before the plane starts — its IO thread calls the driver
         # from the very first tick.
         self._lwd_sweep_tick_queued = False
+        # Partial startup: seed every PLANNED connection's liveness
+        # account one silence threshold in the past. A member that never
+        # launched is then declared silent by the first sweep, so the
+        # router's silent exclusion and the probe rotation exclude it
+        # exactly like a killed one — both only see accounts, and a
+        # never-adopted connection would otherwise stay a routing/probe
+        # candidate forever (a live incident: a 2e2c plan with one cloud
+        # absent sent every other request to it and the probe activation
+        # failure aborted it). A late cloud's first frame publishes the
+        # recovery verdict and it joins on its own; a beat that arrived
+        # mid-assembly wins over the seeding (note_planned is idempotent).
+        for connection in self.lwd_config.connections:
+            self._lwd_heartbeat.note_planned(connection.connection_id)
         # Adopted-cloud state must exist before the control plane starts:
         # a cloud's scheduling limits can arrive mid-assembly (the startup
         # wait below is exactly that arrival), and the params handler
