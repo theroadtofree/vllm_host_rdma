@@ -153,6 +153,7 @@ def stripe_plan(size: int, n_eps: int, align: int = 4096) -> list[tuple[int, int
     plan.append((chunk * (n_active - 1), size - chunk * (n_active - 1)))
     return plan
 
+
 # generous bound for a packed rkey (rc_verbs rkeys are small); the exact
 # size comes from md_attr.rkey_packed_size at link construction
 _RKEY_MAX = 64
@@ -200,11 +201,11 @@ class UctLink:
         self._worker: Any = None
         self._iface: Any = None
         self._ep: Any = None  # AM/control ep == _eps[0]
-        self._eps: list[Any] = []  # eps: n_paths x n_lanes grid
+        self._eps: list[Any] = []  # eps: min(lane cap, dev_num_paths)
         self._ep_addrs: list[Any] = []
         self.n_paths = 1  # network path diversity (dev_num_paths)
-        self.n_lanes = 1  # stripe width per frame (UCX_MAX_RNDV_LANES)
-        self.n_eps = 1  # created ep count == n_paths * n_lanes
+        self.n_lanes = 1  # UCP lane count = min(cap, paths)
+        self.n_eps = 1  # created ep count == n_lanes (lane i rides path i)
         self.n_eps_eff = 1  # after connect: min(local, peer)
         self._attr: Any = None
         self._dev_addr: Any = None
@@ -278,9 +279,7 @@ class UctLink:
         )
         if rc != _u._UCS_OK:
             self.close()
-            raise RuntimeError(
-                f"uct_md_iface_config_read failed {_u.status_name(rc)}"
-            )
+            raise RuntimeError(f"uct_md_iface_config_read failed {_u.status_name(rc)}")
         try:
             if qos is not None:
                 for key, value in qos.items():
@@ -290,7 +289,9 @@ class UctLink:
                     if rc != _u._UCS_OK:
                         logger.warning(
                             "uct_config_modify(%s=%s) failed %s",
-                            key, value, _u.status_name(rc),
+                            key,
+                            value,
+                            _u.status_name(rc),
                         )
 
             params = _u._IfaceParams()
@@ -335,7 +336,9 @@ class UctLink:
                     "[uct][iface-open] dev=%r tl=%r FAILED: %s "
                     "(a preceding UCX 'failed to find port' line means the "
                     "dev_name's port is not usable on this NIC)",
-                    self.dev_name, tl_name, _u.status_name(rc),
+                    self.dev_name,
+                    tl_name,
+                    _u.status_name(rc),
                 )
                 raise RuntimeError(
                     f"uct_iface_open({self.dev_name}/{self.tl_name}) failed "
@@ -343,7 +346,8 @@ class UctLink:
                 )
             lwd_logger.info(
                 "[uct][iface-open] dev=%r tl=%r OK",
-                self.dev_name, tl_name,
+                self.dev_name,
+                tl_name,
             )
         finally:
             # UCP releases the config right after uct_iface_open
@@ -357,9 +361,7 @@ class UctLink:
         )
         if rc != _u._UCS_OK:
             self.close()
-            raise RuntimeError(
-                f"uct_iface_progress_enable failed {_u.status_name(rc)}"
-            )
+            raise RuntimeError(f"uct_iface_progress_enable failed {_u.status_name(rc)}")
 
         # query attributes (address lengths, caps) and sanity-check the
         # flags this transport must provide
@@ -392,29 +394,43 @@ class UctLink:
         # to a multiple of this. opt_zcopy_align (PCIe DMA alignment)
         # divides every MTU the verbs enum can report, so it is implied.
         self.put_align_mtu = self._attr.cap.put_align_mtu or 4096
-        # ep grid: n_paths (network path diversity; the transport already
-        # parsed UCX_IB_NUM_PATHS into dev_num_paths) x n_lanes (stripe
-        # width per frame; UCX_MAX_RNDV_LANES, 0 -> auto from the env).
-        # ep[i] carries path_index = i % n_paths, so striping a frame
-        # across all eps yields BOTH QP-level parallelism (lanes) and
-        # flow-label network spread (paths) -- UCP's 2-lane x 2-path grid.
-        # Bound: UCP_MAX_LANES_LEGACY (ucp_types.h:43), UCP's classic
-        # per-ep QP cap.
+        # ep set: UCP lane semantics (wireup/select.c:1885-1975) -- the
+        # lane pool per device is capped by its path count, lane i rides
+        # path i, and a path never carries a second lane. The cap is
+        # UCX_MAX_RNDV_LANES (rndv_lanes_hint) and the path count is
+        # UCX_IB_NUM_PATHS (already parsed into dev_num_paths), so the
+        # set is one-dimensional: min(cap, paths) eps -- the exact
+        # topology UCP builds for the same env (PATHS=2 + LANES=2 ->
+        # 2 QPs on paths 0,1). Bound: UCP_MAX_LANES_LEGACY
+        # (ucp_types.h:43), UCP's classic per-ep lane cap.
         self.n_paths = max(1, min(n_paths or self._attr.dev_num_paths or 1, 4))
         self.n_lanes = max(
-            1, min(n_lanes or _u.rndv_lanes_hint(), 16 // self.n_paths)
+            1,
+            min(
+                n_lanes or _u.rndv_lanes_hint(),
+                self.n_paths,
+                16,  # UCP_MAX_LANES_LEGACY
+            ),
         )
-        self.n_eps = max(1, min(self.n_paths * self.n_lanes, 16))
+        self.n_eps = self.n_lanes
         self.n_eps_eff = self.n_eps
         lwd_logger.info(
             "[uct][iface-attr] dev=%r flags=%#x cap.am_max_bcopy=%d "
             "cap.put_max_zcopy=%d cap.put_align_mtu=%d "
             "addr_len(dev/iface/ep)=%d/%d/%d "
             "dev_num_paths=%d -> n_paths=%d n_lanes=%d n_eps=%d",
-            self.dev_name, flags, self.am_max_bcopy, self.put_max_zcopy,
+            self.dev_name,
+            flags,
+            self.am_max_bcopy,
+            self.put_max_zcopy,
             self.put_align_mtu,
-            self.device_addr_len, self.iface_addr_len, self.ep_addr_len,
-            self._attr.dev_num_paths, self.n_paths, self.n_lanes, self.n_eps,
+            self.device_addr_len,
+            self.iface_addr_len,
+            self.ep_addr_len,
+            self._attr.dev_num_paths,
+            self.n_paths,
+            self.n_lanes,
+            self.n_eps,
         )
 
         # register the AM receive handler (fires inside progress)
@@ -430,31 +446,34 @@ class UctLink:
             self.close()
             logger.error(
                 "[uct][am-handler] dev=%r id=%d FAILED: %s",
-                self.dev_name, _AM_ID, _u.status_name(rc),
+                self.dev_name,
+                _AM_ID,
+                _u.status_name(rc),
             )
-            raise RuntimeError(
-                f"uct_iface_set_am_handler failed {_u.status_name(rc)}"
-            )
+            raise RuntimeError(f"uct_iface_set_am_handler failed {_u.status_name(rc)}")
         lwd_logger.info("[uct][am-handler] dev=%r id=%d OK", self.dev_name, _AM_ID)
 
-        # create the ep grid: one ep per (lane, path) cell; each carries
-        # path_index = i % n_paths, which rc_verbs bakes into the GRH flow
-        # label so the network hashes the QPs onto different LAG/ECMP
-        # members (wireup_ep.c:511-517 -- UCP's UCX_IB_NUM_PATHS scheme)
+        # create the eps: lane i rides path i (UCP's dev_count scheme,
+        # wireup/select.c:1926) -- n_eps <= n_paths always, so the index
+        # IS the path. rc_verbs bakes path_index into the RoCEv2 flow
+        # label / UDP source port (ib_iface.c:1050-1056), so the network
+        # hashes the QPs onto different LAG/ECMP members
         for i in range(self.n_eps):
             ep_params = _u._EpParams()
             ep_params.field_mask = (
                 UCT_EP_PARAM_FIELD_IFACE | UCT_EP_PARAM_FIELD_PATH_INDEX
             )
             ep_params.iface = self._iface
-            ep_params.path_index = i % self.n_paths
+            ep_params.path_index = i
             ep = ctypes.c_void_p()
             rc = u.uct_ep_create(ctypes.byref(ep_params), ctypes.byref(ep))
             if rc != _u._UCS_OK:
                 self.close()
                 logger.error(
                     "[uct][ep-create] dev=%r ep=%d FAILED: %s",
-                    self.dev_name, i, _u.status_name(rc),
+                    self.dev_name,
+                    i,
+                    _u.status_name(rc),
                 )
                 raise RuntimeError(f"uct_ep_create failed {_u.status_name(rc)}")
             self._eps.append(ep)
@@ -464,17 +483,20 @@ class UctLink:
                 self.close()
                 logger.error(
                     "[uct][addr] dev=%r ep=%d ep_get_address FAILED: %s",
-                    self.dev_name, i, _u.status_name(rc),
+                    self.dev_name,
+                    i,
+                    _u.status_name(rc),
                 )
-                raise RuntimeError(
-                    f"uct_ep_get_address failed {_u.status_name(rc)}"
-                )
+                raise RuntimeError(f"uct_ep_get_address failed {_u.status_name(rc)}")
             self._ep_addrs.append(ep_addr)
         self._ep = self._eps[0]
         lwd_logger.info(
-            "[uct][ep-create] dev=%r created %d ep(s) = %d path(s) x %d "
-            "lane(s); AM/control rides ep[0], put stripes across all",
-            self.dev_name, self.n_eps, self.n_paths, self.n_lanes,
+            "[uct][ep-create] dev=%r created %d ep(s) = min(UCX_MAX_RNDV_LANES, "
+            "dev_num_paths=%d); ep i rides path i; AM/control rides ep[0], "
+            "put stripes across all",
+            self.dev_name,
+            self.n_eps,
+            self._attr.dev_num_paths,
         )
 
         self._dev_addr = ctypes.create_string_buffer(self.device_addr_len)
@@ -497,13 +519,13 @@ class UctLink:
             )
             if rc != _u._UCS_OK:
                 self.close()
-                raise RuntimeError(
-                    f"uct_iface_get_address failed {_u.status_name(rc)}"
-                )
+                raise RuntimeError(f"uct_iface_get_address failed {_u.status_name(rc)}")
         lwd_logger.info(
             "[uct][addr] dev=%r addresses captured (dev %d B, %d x ep %d B) "
             "-- UctLink construction complete",
-            self.dev_name, self.device_addr_len, self.n_eps,
+            self.dev_name,
+            self.device_addr_len,
+            self.n_eps,
             self.ep_addr_len,
         )
         self._closable = True
@@ -531,8 +553,7 @@ class UctLink:
         n = min(len(self._eps), len(peer_eps))
         if n < 1:
             raise ConnectionError(
-                f"peer exchanged {len(peer_eps)} ep address(es) on "
-                f"{self.dev_name}"
+                f"peer exchanged {len(peer_eps)} ep address(es) on {self.dev_name}"
             )
         dev_buf = ctypes.create_string_buffer(dev, len(dev))
         for i in range(n):
@@ -545,22 +566,25 @@ class UctLink:
             if rc != _u._UCS_OK:
                 logger.error(
                     "[uct][connect] dev=%r path=%d connect_to_ep FAILED: %s",
-                    self.dev_name, i, _u.status_name(rc),
+                    self.dev_name,
+                    i,
+                    _u.status_name(rc),
                 )
-                raise RuntimeError(
-                    f"uct_ep_connect_to_ep failed {_u.status_name(rc)}"
-                )
+                raise RuntimeError(f"uct_ep_connect_to_ep failed {_u.status_name(rc)}")
             lwd_logger.info(
-                "[uct][connect] dev=%r ep=%d/%d connect_to_ep OK "
-                "(RC QP transitioned)",
-                self.dev_name, i, n - 1,
+                "[uct][connect] dev=%r ep=%d/%d connect_to_ep OK (RC QP transitioned)",
+                self.dev_name,
+                i,
+                n - 1,
             )
         self.n_eps_eff = n
         if n != self.n_eps:
             lwd_logger.warning(
                 "[uct][connect] dev=%r ep count negotiated %d -> %d "
                 "(local/peer mismatch; extras idle)",
-                self.dev_name, self.n_eps, n,
+                self.dev_name,
+                self.n_eps,
+                n,
             )
 
     # ------------------------------------------------------------------ #
@@ -589,16 +613,16 @@ class UctLink:
             if rc != _u._UCS_OK:
                 logger.error(
                     "[uct][mem-reg] dev=%r block %d (%d bytes) FAILED: %s",
-                    self.dev_name, blk.index, len(blk.buf), _u.status_name(rc),
+                    self.dev_name,
+                    blk.index,
+                    len(blk.buf),
+                    _u.status_name(rc),
                 )
                 raise RuntimeError(
-                    f"uct_md_mem_reg failed for block {blk.index}: "
-                    f"{_u.status_name(rc)}"
+                    f"uct_md_mem_reg failed for block {blk.index}: {_u.status_name(rc)}"
                 )
             rkey_buf = ctypes.create_string_buffer(self._rkey_packed_size)
-            rc = u.uct_md_mkey_pack(
-                self._md, memh, ctypes.addressof(rkey_buf)
-            )
+            rc = u.uct_md_mkey_pack(self._md, memh, ctypes.addressof(rkey_buf))
             if rc != _u._UCS_OK:
                 raise RuntimeError(
                     f"uct_md_mkey_pack failed for block {blk.index}: "
@@ -613,8 +637,11 @@ class UctLink:
         lwd_logger.info(
             "[uct][mem-reg] dev=%r registered %d block(s) x %d bytes "
             "(rkey_packed_size=%d, caps %d bytes)",
-            self.dev_name, n_ok, len(blocks[0].buf) if blocks else 0,
-            self._rkey_packed_size, len(caps),
+            self.dev_name,
+            n_ok,
+            len(blocks[0].buf) if blocks else 0,
+            self._rkey_packed_size,
+            len(caps),
         )
         return caps
 
@@ -660,19 +687,22 @@ class UctLink:
             lwd_logger.warning(
                 "[uct][tgt-reg] dev=%r buffer %#x+%d FAILED: %s "
                 "(receiver falls back to slot delivery)",
-                self.dev_name, addr, length, _u.status_name(rc),
+                self.dev_name,
+                addr,
+                length,
+                _u.status_name(rc),
             )
             return None
         rkey_buf = ctypes.create_string_buffer(self._rkey_packed_size)
-        rc = u.uct_md_mkey_pack(
-            self._md, memh, ctypes.addressof(rkey_buf)
-        )
+        rc = u.uct_md_mkey_pack(self._md, memh, ctypes.addressof(rkey_buf))
         if rc != _u._UCS_OK:
             with contextlib.suppress(Exception):
                 u.uct_md_mem_dereg(self._md, memh)
             lwd_logger.warning(
                 "[uct][tgt-reg] dev=%r buffer %#x mkey_pack FAILED: %s",
-                self.dev_name, addr, _u.status_name(rc),
+                self.dev_name,
+                addr,
+                _u.status_name(rc),
             )
             return None
         blob = bytes(rkey_buf.raw)
@@ -680,7 +710,10 @@ class UctLink:
         lwd_logger.info(
             "[uct][tgt-reg] dev=%r consumer buffer %#x+%d registered "
             "(rkey %d B, cache %d)",
-            self.dev_name, addr, length, self._rkey_packed_size,
+            self.dev_name,
+            addr,
+            length,
+            self._rkey_packed_size,
             len(self._target_regs),
         )
         return blob
@@ -718,12 +751,9 @@ class UctLink:
         finally:
             self._pack_closures.pop()
         if n < 0:
-            raise RuntimeError(
-                f"uct_ep_am_bcopy failed {_u.status_name(int(n))}"
-            )
+            raise RuntimeError(f"uct_ep_am_bcopy failed {_u.status_name(int(n))}")
 
-    def am_zcopy(self, tag: int, addr: int, size: int, blk_index: int,
-                 on_done) -> None:
+    def am_zcopy(self, tag: int, addr: int, size: int, blk_index: int, on_done) -> None:
         """Send an eager frame from a registered block (no copy): the tag
         travels as the 8-byte AM header buffer, the block is the zcopy
         payload. ``on_done`` (callable, IO thread) fires when UCT reports
@@ -752,13 +782,17 @@ class UctLink:
         )
         if rc != _u._UCS_OK and rc != _u._UCS_INPROGRESS:
             self._drop_comp(holder)
-            raise RuntimeError(
-                f"uct_ep_am_zcopy failed {_u.status_name(rc)}"
-            )
+            raise RuntimeError(f"uct_ep_am_zcopy failed {_u.status_name(rc)}")
 
     def put_zcopy_striped(
-        self, addr: int, size: int, blk_index: int, remote_addr: int,
-        rkey: int, on_done, spread: int = 0
+        self,
+        addr: int,
+        size: int,
+        blk_index: int,
+        remote_addr: int,
+        rkey: int,
+        on_done,
+        spread: int = 0,
     ) -> None:
         """Large frame: one-sided RDMA WRITE into the peer's published
         slot, STRIPED across the ep grid (UCP's multi-lane scheme).
@@ -812,8 +846,7 @@ class UctLink:
                 # the holder; the never-zero count parks it until the
                 # link teardown clears pending comps
                 raise RuntimeError(
-                    f"uct_ep_put_zcopy slice {j}/{n_active} failed "
-                    f"{_u.status_name(rc)}"
+                    f"uct_ep_put_zcopy slice {j}/{n_active} failed {_u.status_name(rc)}"
                 )
 
     # ------------------------------------------------------------------ #
@@ -903,11 +936,7 @@ class UctLink:
         if getattr(self, "_async", None) and self._async.value:
             _u.async_context_destroy(self._async)
         self._async = None
-        if (
-            getattr(self, "_md", None)
-            and self._md.value
-            and not self._md_shared
-        ):
+        if getattr(self, "_md", None) and self._md.value and not self._md_shared:
             with contextlib.suppress(Exception):
                 u.uct_md_close(self._md)
         self._md = None

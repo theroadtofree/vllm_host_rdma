@@ -87,11 +87,10 @@ LWD_SUBMIT_WAIT_READY_S = 5.0
 
 # (edge_id, cloud_id, dp_idx, channel, op) -> LwdBaseUcxChannelIo
 _UCX_IOS: dict[tuple[int, int, int, LwdChannelType, str], LwdBaseUcxChannelIo] = {}
-# (cloud_id, dp_idx) -> the cloud DP's shared listener (handshake entry only;
-# data flows over RoCE). There is no stop(): the accept thread is a daemon and
+# (backend, cloud_id, dp_idx) -> the cloud DP's shared listener (handshake
+# entry only; data flows over RoCE). Backend-keyed so uct and ucp listeners
+# never share a port. There is no stop(): the accept thread is a daemon and
 # dies with the process.
-# (backend, cloud_id, dp_idx) -> shared listener; backend-keyed so
-# uct/ucp listeners never share a port
 _UCX_LISTENERS: dict[tuple[str, int, int], LwdUcxListener] = {}
 _UCX_CHANNELS_INITIALIZED = False
 
@@ -723,8 +722,16 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
         return True  # Already built (an idempotent replay).
     listener: LwdUcxListener | None = None
     if plan.role == "cloud" and not plan.sidecar:
+        # Same backend-keyed entry _ensure_cloud_listener wrote at init:
+        # the runtime pair must land on the DP's already-bound socket, not
+        # a fresh bind (the (cloud_id, dp_idx) 2-tuple of the pre-uct/ucp
+        # split never matches and would refuse every scale-out link).
         listener = _UCX_LISTENERS.get(
-            (conn.connection_id.cloud_id, conn.connection_id.dp_idx)
+            (
+                plan.backend,
+                conn.connection_id.cloud_id,
+                conn.connection_id.dp_idx,
+            )
         )
         if listener is None:
             logger.error(

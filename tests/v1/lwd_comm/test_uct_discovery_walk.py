@@ -256,13 +256,22 @@ def main() -> int:
         if (
             isinstance(node, ast.Assign)
             and any(
-                getattr(t, "id", "") in ("_ADDR_FMT", "_ADDR_HDR") for t in node.targets
+                getattr(t, "id", "")
+                in ("_ADDR_FMT", "_ADDR_HDR", "_CAPS_MTU_FMT", "_CAPS_MTU_SIZE")
+                for t in node.targets
             )
             or isinstance(node, ast.FunctionDef)
-            and node.name in ("_pack_addrs", "_unpack_addrs", "addrs_blob_len")
+            and node.name
+            in (
+                "_pack_addrs",
+                "_unpack_addrs",
+                "addrs_blob_len",
+                "pack_caps_mtu",
+                "parse_caps_mtu",
+            )
         ):
             keep.append(node)
-    assert len(keep) == 5, f"helpers not found: {[n.name for n in keep]}"
+    assert len(keep) == 9, f"helpers not found: {keep!r}"
     ns = {"struct": struct}
     exec(compile(ast.Module(body=keep, type_ignores=[]), "uct_link.py", "exec"), ns)
     from types import SimpleNamespace
@@ -307,11 +316,12 @@ def main() -> int:
         assert len(plan) <= n_eps
     # align parameter: slice lengths must be multiples of the GIVEN align
     # (the link's real path MTU -- e.g. CX4LX/CX5 ports forced to 2048 by
-    # ib_iface.c:1626), and non-power-of-2 aligns must work too
+    # ib_iface.c:1626), and non-power-of-2 aligns must work too (the //
+    # rounding style assumes no power-of-2)
     for size, n_eps, align in (
-        (100000, 4, 2048),
-        (100000, 4, 1500),
-        (134217728, 4, 1),
+        (100000, 4, 2048),  # forced-2048 hardware: 24576-byte slices
+        (100000, 4, 1500),  # non-power-of-2: 24000-byte slices
+        (134217728, 4, 1),  # align disabled -> exact even split
     ):
         plan = stripe_plan(size, n_eps, align)
         assert sum(ln for _, ln in plan) == size, (size, align, plan)
@@ -344,13 +354,15 @@ def main() -> int:
         print("ADDRS-ROUNDTRIP: SKIPPED (vllm package import unavailable)")
 
     # ---- caps MTU trailer (the handshake path-MTU fuse) ---------------
-    import struct as _st
-    body = b"slot-data" + _st.pack("!I", 4096)
-    off = len(body) - 4
-    assert _st.unpack_from("!I", body, off)[0] == 4096
-    assert off + 4 == len(body)  # trailer must sit exactly at the end
-    print("CAPS-MTU: OK (trailer = trailing u32; parse_caps_mtu's "
-          "absent/misplaced/garbage None contract exercised via sandbox)")
+    body = b"slot-data" + uct_link.pack_caps_mtu(4096)
+    assert uct_link.parse_caps_mtu(body, len(body) - 4) == 4096
+    assert uct_link.parse_caps_mtu(body, 0) is None  # not at trailer
+    assert uct_link.parse_caps_mtu(b"xy", 0) is None  # too short
+    assert (
+        uct_link.parse_caps_mtu(body + b"z", len(body) - 4) is None
+    )  # trailing garbage
+    assert uct_link.parse_caps_mtu(b"", 0) is None
+    print("CAPS-MTU: OK (trailer parsed; absent/misplaced -> None)")
 
     os.environ["UCX_NET_DEVICES"] = "rocep131s0f1:1,enp131s0f1"
     lib = _FakeLib(uct)

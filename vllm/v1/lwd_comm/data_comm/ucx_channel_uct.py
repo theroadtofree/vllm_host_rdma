@@ -1265,10 +1265,10 @@ class LwdUcxChannel:
             if not link.progress():
                 time.sleep(0.0002)
         self._slot_last[slot] = tag
-        # stripe the frame across the (lanes x paths) ep grid; the slot
-        # rotates the starting ep so concurrent slots start on different
-        # QPs; the receiving side is stripe-agnostic (doorbell reports the
-        # whole frame)
+        # stripe the frame across the ep set (UCP lane semantics: lane i
+        # rides path i); the slot rotates the starting ep so concurrent
+        # slots start on different QPs; the receiving side is
+        # stripe-agnostic (doorbell reports the whole frame)
         link.put_zcopy_send(
             tag,
             addr,
@@ -1536,14 +1536,15 @@ class _Link:
         )
         # the UHC3 handshake body: our UCT addresses first (the peer
         # parses the 12-byte length prefix to split it off and call
-        # connect_to_ep), then the per-slot caps table
-        self.caps_blob = self._link.pack_addresses() + self._link.register_blocks(
-            ch._pool.blocks
-        ) + pack_caps_mtu(
+        # connect_to_ep), then the per-slot caps table, then the MTU
+        # fuse trailer (our actual wire packet size)
+        self.caps_blob = (
+            self._link.pack_addresses()
+            + self._link.register_blocks(ch._pool.blocks)
             # MTU fuse: the peer compares this against its own path MTU
             # and warns at handshake time -- a mismatch is a big-frame
             # one-direction blackhole otherwise
-            self._link.put_align_mtu
+            + pack_caps_mtu(self._link.put_align_mtu)
         )
         self.caps_n_slots = len(ch._pool.blocks)
         self._pack_closures: list[Any] = []
@@ -1573,18 +1574,18 @@ class _Link:
 
     @property
     def n_eps(self) -> int:
-        """Connected ep count of the (lanes x paths) grid, after peer
+        """Connected ep count (UCP lane semantics), after peer
         negotiation; put stripes spread across these eps."""
         return self._link.n_eps_eff
 
     @property
     def n_lanes(self) -> int:
-        """Stripe width per frame (UCX_MAX_RNDV_LANES-derived)."""
+        """Lane count = min(UCX_MAX_RNDV_LANES, dev_num_paths)."""
         return self._link.n_lanes
 
     @property
     def n_paths(self) -> int:
-        """Network path diversity baked into the ep grid."""
+        """Network path diversity (UCX_IB_NUM_PATHS / dev_num_paths)."""
         return self._link.n_paths
 
     def publish_target(self, tag: int, addr: int, cap: int) -> bool:
@@ -1682,7 +1683,9 @@ class _Link:
                 "the larger side's RDMA frames are silently dropped by "
                 "the smaller NIC (big-frame one-direction blackhole); "
                 "align the NIC/switch MTU configuration on both ends",
-                self._ch._name, self._link.put_align_mtu, peer_mtu,
+                self._ch._name,
+                self._link.put_align_mtu,
+                peer_mtu,
             )
 
     # ------------------------------------------------------------------ #
@@ -1722,8 +1725,8 @@ class _Link:
     ) -> None:
         """Large frame: RDMA WRITE into the peer's slot (or its
         pre-published consumer buffer when ``targeted``), striped across
-        the link's (lanes x paths) ep grid. The op completes when every
-        stripe slice has landed, and the doorbell is sent then."""
+        the link's ep set (lane i rides path i). The op completes when
+        every stripe slice has landed, and the doorbell is sent then."""
         ch = self._ch
 
         def _done() -> None:

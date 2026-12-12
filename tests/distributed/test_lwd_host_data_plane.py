@@ -227,3 +227,62 @@ def test_sidecar_runtime_cloud_build_needs_no_engine_listener(
     assert lwd_host_channels._ALLOCATED_MB == 8
     assert lwd_host_channels.lwd_add_runtime_connection(connection) is True
     assert len(created) == 2
+
+
+def test_runtime_cloud_build_reuses_the_shared_listener(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An embedded cloud scale-out pair lands on the init-bound listener.
+
+    The registry is backend-keyed ((backend, cloud_id, dp_idx)); a lookup
+    with the pre-uct/ucp (cloud_id, dp_idx) 2-tuple never matches and
+    refuses every runtime link with "no shared listener" (the edge then
+    retries its handshake into the listener's "unknown token")."""
+    connection = LwdDPConnection(
+        LwdConnectionId(1, 0, 0),
+        LwdDP(dp_idx=0, addr="10.0.0.2"),
+        LwdDP(dp_idx=0, addr="10.1.0.1", data_port=5560),
+    )
+    plan = lwd_host_channels.LwdHostLinkPlan(
+        role="cloud",
+        device="npu",
+        up_block_mb=1,
+        down_block_mb=1,
+        qos=LwdQosDataPlane(),
+        sidecar=False,
+        backend="uct",
+    )
+    listener = SimpleNamespace(port=5560)
+    monkeypatch.setattr(lwd_host_channels, "_CACHED_PLAN", plan)
+    monkeypatch.setattr(lwd_host_channels, "_UCX_CHANNELS_INITIALIZED", True)
+    monkeypatch.setattr(lwd_host_channels, "_UCX_IOS", {})
+    monkeypatch.setattr(lwd_host_channels, "_UCX_LISTENERS", {("uct", 0, 0): listener})
+    monkeypatch.setattr(lwd_host_channels, "_ALLOCATED_MB", 0)
+    monkeypatch.setattr(
+        lwd_host_channels,
+        "get_current_vllm_config",
+        lambda: pytest.fail("runtime-add must not require the current vLLM config"),
+    )
+    monkeypatch.setattr(torch, "Stream", lambda device, priority: device)
+
+    class _Io:
+        def __init__(self, channel, stream, config) -> None:  # noqa: ANN001
+            self.channel = channel
+            self.stream = stream
+            self.config = config
+            created.append(self)
+
+        def on_peer_restart(self, callback) -> None:  # noqa: ANN001
+            pass
+
+    created: list[_Io] = []
+    monkeypatch.setattr(lwd_host_channels, "LwdBaseUcxChannelIo", _Io)
+
+    assert lwd_host_channels.lwd_add_runtime_connection(connection) is True
+    assert len(created) == 2
+    assert all(io.config.listener is listener for io in created)
+    assert [io.config.op for io in created] == ["recv", "send"]
+    assert [io.config.serve for io in created] == [True, True]
+    assert lwd_host_channels._ALLOCATED_MB == 8
+    assert lwd_host_channels.lwd_add_runtime_connection(connection) is True
+    assert len(created) == 2
