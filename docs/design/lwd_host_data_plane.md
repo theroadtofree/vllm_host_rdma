@@ -54,6 +54,7 @@ schema and a multi-edge example.
 | `deployment.data_plane_host.down_buffer_size` | DOWN block in MB, used as configured (default 32) |
 | `deployment.data_plane_host.deployment` | `in_process` = transport inside each engine; `sidecar` = one transport daemon per host |
 | `deployment.data_plane_host.wire_mask_ratio` | EXPOSE_WIRE sampling dial of the cloud wire wait: 0 (default) = expose every in-flight receive (full upper bound), 0.9 = 9 of 10 overlapped as native, 1.0 = fully native. Validated to `[0, 1]` at parse |
+| `LWD_HOST_TRANSPORT` (env, not yaml) | Host wire backend: `ucx` (default; the UCP family) or `sock` (plain-TCP reimplementation, `sock_channel.py`/`sock_io.py`, no UCX). The two backends cannot interoperate (different handshake magic) — BOTH peers must select the same value; `sock` supports embedded deployment only |
 | `dp[].data_port` | Cloud-only, required on every cloud DP in host mode; the edge never listens |
 | `deployment.hccl_world_size`, `dp[].ranks` | Must be omitted in host mode |
 
