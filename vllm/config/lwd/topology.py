@@ -122,6 +122,17 @@ class LwdHostDataPlane:
     device`` must omit this whole block, and the wait itself never runs
     on the device plane (wire and H2D are fused there)."""
 
+    mptcp_extra_ports: LwdCount = 0
+    """MPTCP multi-stream dial (sock backend, serve side only): count of
+    extra consecutive listening ports (data_port+1 .. +N) the cloud binds
+    as subflow landing listeners. 0 (default) keeps the single-port
+    behaviour. Effectless without the container-side path-manager config
+    (cloud: ``ip mptcp endpoint add <ip> port <data_port+k> signal`` for
+    each port; edge: ``ip mptcp limits set subflows N``) and without
+    MPTCP sockets -- the sock backend creates them MPTCP-first. Only the
+    cloud reads the value; the edge parses and validates it for the
+    both-peers-identical contract."""
+
 
 @dataclass(frozen=True, config=ConfigDict(extra="forbid"))
 class LwdDeployment:

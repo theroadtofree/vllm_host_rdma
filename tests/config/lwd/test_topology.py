@@ -383,6 +383,24 @@ def test_host_plane_wire_mask_ratio_defaults_parses_and_validates() -> None:
             LwdTopology.from_dict(raw)
 
 
+def test_host_plane_mptcp_extra_ports_defaults_and_rejects_negatives() -> None:
+    """The MPTCP subflow-port dial defaults to 0 (single port) and keeps
+    negative counts out at parse time."""
+    topology = LwdTopology.from_dict(host_payload())
+    assert topology.deployment.data_plane_host is not None
+    assert topology.deployment.data_plane_host.mptcp_extra_ports == 0
+
+    raw = host_payload()
+    raw["deployment"]["data_plane_host"]["mptcp_extra_ports"] = 2
+    topology = LwdTopology.from_dict(raw)
+    assert topology.deployment.data_plane_host.mptcp_extra_ports == 2
+
+    raw = host_payload()
+    raw["deployment"]["data_plane_host"]["mptcp_extra_ports"] = -1
+    with pytest.raises(ValueError, match="mptcp_extra_ports"):
+        LwdTopology.from_dict(raw)
+
+
 def test_omitted_links_derive_deterministic_full_mesh_and_digest() -> None:
     implicit = LwdTopology.from_dict(cloud_reuse(1))
     explicit_raw = cloud_reuse(1)

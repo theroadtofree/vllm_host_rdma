@@ -54,9 +54,31 @@ schema and a multi-edge example.
 | `deployment.data_plane_host.down_buffer_size` | DOWN block in MB, used as configured (default 32) |
 | `deployment.data_plane_host.deployment` | `in_process` = transport inside each engine; `sidecar` = one transport daemon per host |
 | `deployment.data_plane_host.wire_mask_ratio` | EXPOSE_WIRE sampling dial of the cloud wire wait: 0 (default) = expose every in-flight receive (full upper bound), 0.9 = 9 of 10 overlapped as native, 1.0 = fully native. Validated to `[0, 1]` at parse |
+| `deployment.data_plane_host.mptcp_extra_ports` | MPTCP multi-stream dial (sock backend, cloud only): extra consecutive listening ports (`data_port+1 .. +N`) for MP_JOIN subflows to land on. 0 (default) = single port. Pair with the container-side path-manager config below |
 | `LWD_HOST_TRANSPORT` (env, not yaml) | Host wire backend: `ucx` (default; the UCP family) or `sock` (plain-TCP reimplementation, `sock_channel.py`/`sock_io.py`, no UCX). The two backends cannot interoperate (different handshake magic) — BOTH peers must select the same value; `sock` supports embedded deployment only. The sock backend creates its wire sockets **MPTCP-first** (`IPPROTO_MPTCP`), falling back to plain TCP on kernels without it (one log line names the active mode); MPTCP alone is not multi-stream — subflows need path-manager endpoint config on both hosts |
 | `dp[].data_port` | Cloud-only, required on every cloud DP in host mode; the edge never listens |
 | `deployment.hccl_world_size`, `dp[].ranks` | Must be omitted in host mode |
+
+### MPTCP multi-stream runbook (sock backend)
+
+The MPTCP path-manager tables are **per network namespace**: with the services
+in containers, every command below runs INSIDE the container (`docker exec`
+or `nsenter -t <pid> -n`), never on the host. Both peers already speak MPTCP
+(the sock backend creates its sockets `IPPROTO_MPTCP`-first); one subflow
+exists by default, and a second one needs a distinct destination port:
+
+1. yaml: `deployment.data_plane_host.mptcp_extra_ports: 2` — the cloud binds
+   `data_port+1 .. data_port+2` as subflow landing listeners (MP_JOINs are
+   kernel-consumed; application-level strays are rejected by token routing).
+2. cloud container, one announcement per extra port:
+   `ip mptcp endpoint add <cloud_ip> port <data_port+k> signal`
+3. edge container: `ip mptcp limits set subflows 4`
+4. reconnect (restart the edge service); verify with
+   `nstat -az | grep MPTcpExt` (AddAddr / JoinSynRx / JoinAckRx grow) and a
+   capture showing the second TCP flow to `data_port+1`.
+
+Expect ~one flow of aggregate bandwidth on a single NIC (coupled congestion
+control); the durable wins are redundancy and seamless failover.
 
 `LwdTopology.validate_layout` dispatches to `_validate_host_layout`, which fails startup when ranks or `hccl_world_size` are present, when an edge declares `data_port`, when a cloud DP lacks it, or when one address repeats a `data_port`. The DP layout follows the role on both data planes: the engine dispatch requires `data_parallel_size == 1` for the edge (one process serves every DP connection) and `data_parallel_size == len(instance.dp)` for the cloud, and the control plane re-checks it with the launched DP size. Host mode does not support tensor parallelism on the edge: only edge TP rank 0 holds the host links and there is no cross-TP aggregation path, so a TP>1 edge fails at its first UP submit with a missing-IO error. Cloud tensor parallelism is unaffected.
 
