@@ -62,6 +62,22 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     generator = await handler.create_chat_completion(request, raw_request)
 
     if isinstance(generator, ErrorResponse):
+        # Benchmark clients (e.g. aisbench) report such requests as
+        # "has no output"; log server-side with the request id so client
+        # warnings can be correlated with server logs.
+        request_id = (
+            raw_request.state.request_metadata.request_id
+            if hasattr(raw_request.state, "request_metadata")
+            else None
+        )
+        logger.error(
+            "Request %s has no output: error response returned to client "
+            "(status=%d, type=%s, message=%s)",
+            request_id,
+            generator.error.code,
+            generator.error.type,
+            generator.error.message,
+        )
         return JSONResponse(
             content=generator.model_dump(), status_code=generator.error.code
         )

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import time
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import ClassVar, Generic, TypeVar
@@ -209,6 +209,38 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
                 request_id,
             )
             raise GenerationError("Internal server error")
+
+    def _log_no_output(
+        self,
+        request_id: str,
+        *,
+        is_streaming: bool,
+        num_prompt_tokens: int | None,
+        num_output_tokens: int,
+        output_text_length: int,
+        finish_reasons: Sequence[str | None],
+    ) -> None:
+        """Log an error when a request completes without any output.
+
+        Benchmark clients (e.g. aisbench) report such requests as "has no
+        output, please check the server response". Log the same condition
+        server-side with the request id so client warnings can be correlated
+        with server logs. A request is flagged when the engine produced no
+        output tokens or every choice decoded to an empty string.
+        """
+        if num_output_tokens > 0 and output_text_length > 0:
+            return
+        logger.error(
+            "Request %s has no output (streaming=%s, prompt_tokens=%s, "
+            "output_tokens=%d, output_text_length=%d, finish_reasons=%s). "
+            "Please check the server response and engine logs.",
+            request_id,
+            is_streaming,
+            num_prompt_tokens,
+            num_output_tokens,
+            output_text_length,
+            list(finish_reasons),
+        )
 
     def _convert_generation_error_to_streaming_response(
         self, e: GenerationError

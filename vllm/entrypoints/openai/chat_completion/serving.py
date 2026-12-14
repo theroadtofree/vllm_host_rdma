@@ -474,6 +474,8 @@ class OpenAIServingChat(GenerateBaseServing):
         num_cached_tokens = None
         num_cache_creation_tokens = None
         tools_streamed = [False] * num_choices
+        # For no-output detection
+        output_finish_reasons: list[str | None] = []
 
         if isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam):
             tool_choice_function_name = request.tool_choice.function.name
@@ -621,6 +623,8 @@ class OpenAIServingChat(GenerateBaseServing):
 
                 for output in res.outputs:
                     i = output.index
+                    if output.finish_reason is not None:
+                        output_finish_reasons.append(output.finish_reason)
                     parser = parsers[i]
                     if finish_reason_sent[i]:
                         continue
@@ -882,6 +886,22 @@ class OpenAIServingChat(GenerateBaseServing):
                 else None,
             )
 
+            # max output tokens of 0 requests no generation
+            max_output_tokens = (
+                request.max_completion_tokens
+                if request.max_completion_tokens is not None
+                else request.max_tokens
+            )
+            if max_output_tokens != 0:
+                self._log_no_output(
+                    request_id,
+                    is_streaming=True,
+                    num_prompt_tokens=num_prompt_tokens,
+                    num_output_tokens=num_completion_tokens,
+                    output_text_length=sum(len(t) for t in previous_texts),
+                    finish_reasons=output_finish_reasons,
+                )
+
             # Log complete streaming response if output logging is enabled
             if self.enable_log_outputs and self.request_logger:
                 # Log the complete response for each choice
@@ -939,6 +959,9 @@ class OpenAIServingChat(GenerateBaseServing):
 
         choices: list[ChatCompletionResponseChoice] = []
         total_reasoning_tokens = 0
+        # For no-output detection (raw generated text, before parser split)
+        output_texts: list[str] = []
+        output_finish_reasons: list[str | None] = []
 
         role = self.get_chat_request_role(request)
         tool_parser_cls = (
@@ -948,6 +971,8 @@ class OpenAIServingChat(GenerateBaseServing):
             # check for error finish reason and raise GenerationError
             # finish_reason='error' indicates a retryable request-level internal error
             self._raise_if_error(output.finish_reason, request_id)
+            output_texts.append(output.text)
+            output_finish_reasons.append(output.finish_reason)
             token_ids = output.token_ids
             out_logprobs = output.logprobs
 
@@ -1141,6 +1166,22 @@ class OpenAIServingChat(GenerateBaseServing):
         )
 
         request_metadata.final_usage_info = usage
+
+        # max output tokens of 0 requests no generation
+        max_output_tokens = (
+            request.max_completion_tokens
+            if request.max_completion_tokens is not None
+            else request.max_tokens
+        )
+        if max_output_tokens != 0:
+            self._log_no_output(
+                request_id,
+                is_streaming=False,
+                num_prompt_tokens=num_prompt_tokens,
+                num_output_tokens=num_generated_tokens,
+                output_text_length=sum(len(text) for text in output_texts),
+                finish_reasons=output_finish_reasons,
+            )
 
         per_request_metrics: PerRequestMetrics | None = None
         # Per-request metrics (timing + spec-decode acceptance) describe a single

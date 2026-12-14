@@ -297,6 +297,10 @@ class OpenAIServingCompletion(GenerateBaseServing):
         num_prompt_tokens = [0] * num_prompts
         num_cached_tokens = None
         first_iteration = True
+        # For no-output detection (raw generated text, before echo handling)
+        total_output_tokens = 0
+        total_output_text_len = 0
+        output_finish_reasons: list[str | None] = []
 
         stream_options = request.stream_options
         include_usage, include_continuous_usage = should_include_usage(
@@ -328,6 +332,11 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
                 for output in res.outputs:
                     i = output.index + prompt_idx * num_choices
+
+                    total_output_tokens += len(output.token_ids)
+                    total_output_text_len += len(output.text)
+                    if output.finish_reason is not None:
+                        output_finish_reasons.append(output.finish_reason)
 
                     # Useful when request.return_token_ids is True
                     # Returning prompt token IDs shares the same logic
@@ -442,6 +451,18 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
             total_prompt_tokens = sum(num_prompt_tokens)
             total_completion_tokens = sum(previous_num_tokens)
+
+            # max_tokens == 0 requests the prompt only (no generation expected)
+            if request.max_tokens != 0:
+                self._log_no_output(
+                    request_id,
+                    is_streaming=True,
+                    num_prompt_tokens=total_prompt_tokens,
+                    num_output_tokens=total_output_tokens,
+                    output_text_length=total_output_text_len,
+                    finish_reasons=output_finish_reasons,
+                )
+
             final_usage_info = UsageInfo(
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,
@@ -516,6 +537,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
         kv_transfer_params = None
         ec_transfer_params = None
         last_final_res = None
+        # Raw generated text/finish reasons (before echo) for no-output detection
+        output_texts: list[str] = []
+        output_finish_reasons: list[str | None] = []
         for final_res in final_res_batch:
             last_final_res = final_res
             prompt_token_ids = final_res.prompt_token_ids
@@ -528,6 +552,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
             for output in final_res.outputs:
                 self._raise_if_error(output.finish_reason, request_id)
+                output_texts.append(output.text)
+                output_finish_reasons.append(output.finish_reason)
 
                 assert request.max_tokens is not None
                 if request.echo:
@@ -596,6 +622,17 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 num_generated_tokens += len(output.token_ids)
 
             num_prompt_tokens += len(prompt_token_ids)
+
+        # max_tokens == 0 requests the prompt only (no generation expected)
+        if request.max_tokens != 0:
+            self._log_no_output(
+                request_id,
+                is_streaming=False,
+                num_prompt_tokens=num_prompt_tokens,
+                num_output_tokens=num_generated_tokens,
+                output_text_length=sum(len(text) for text in output_texts),
+                finish_reasons=output_finish_reasons,
+            )
 
         usage = UsageInfo(
             prompt_tokens=num_prompt_tokens,
