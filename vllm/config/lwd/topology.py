@@ -112,6 +112,16 @@ class LwdHostDataPlane:
     listeners and engines attach through the ctl socket + shm. Both peers
     of a link must match."""
 
+    wire_mask_ratio: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    """EXPOSE_WIRE sampling dial of the host data plane: the masked share
+    of in-flight UP receives on the cloud endpoint worker's wire wait.
+    0 (default) exposes every receive (the full upper bound); 0.9 leaves
+    9 of every 10 receives overlapped exactly as in native operation and
+    exposes the tenth; 1.0 degenerates to fully native. Consumed by the
+    cloud side only. Host-comm-only by construction: ``data_plane_comm:
+    device`` must omit this whole block, and the wait itself never runs
+    on the device plane (wire and H2D are fused there)."""
+
 
 @dataclass(frozen=True, config=ConfigDict(extra="forbid"))
 class LwdDeployment:

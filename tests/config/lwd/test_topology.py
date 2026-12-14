@@ -363,6 +363,26 @@ def test_device_layout_requires_ranks_and_world_size(fault: str, match: str) -> 
         LwdTopology.from_dict(raw)
 
 
+def test_host_plane_wire_mask_ratio_defaults_parses_and_validates() -> None:
+    """The EXPOSE_WIRE dial lives in the host-only block: default 0, parsed
+    values accepted, out-of-range values fail at parse (config time, not
+    step time)."""
+    topology = LwdTopology.from_dict(host_payload())
+    assert topology.deployment.data_plane_host is not None
+    assert topology.deployment.data_plane_host.wire_mask_ratio == 0.0
+
+    raw = host_payload()
+    raw["deployment"]["data_plane_host"]["wire_mask_ratio"] = 0.9
+    topology = LwdTopology.from_dict(raw)
+    assert topology.deployment.data_plane_host.wire_mask_ratio == 0.9
+
+    for bad in (1.5, -0.1):
+        raw = host_payload()
+        raw["deployment"]["data_plane_host"]["wire_mask_ratio"] = bad
+        with pytest.raises(ValueError, match="wire_mask_ratio"):
+            LwdTopology.from_dict(raw)
+
+
 def test_omitted_links_derive_deterministic_full_mesh_and_digest() -> None:
     implicit = LwdTopology.from_dict(cloud_reuse(1))
     explicit_raw = cloud_reuse(1)

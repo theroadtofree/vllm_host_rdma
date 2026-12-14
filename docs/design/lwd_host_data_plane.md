@@ -26,6 +26,7 @@ deployment:
     up_buffer_size: 128          # MB; omit to derive it from the model
     down_buffer_size: 32         # MB
     deployment: in_process       # in_process | sidecar
+    wire_mask_ratio: 0.0         # EXPOSE_WIRE dial: 0 = expose all, 0.9 = mask 9 of 10, 1.0 = fully native
 edges:
   - id: 0
     dp:
@@ -52,6 +53,7 @@ schema and a multi-edge example.
 | `deployment.data_plane_host.up_buffer_size` | UP block in MB. Omitted (`null`) = derived from `hidden_size`, hash layers and `max_num_batched_tokens`, rounded up to 32 MiB |
 | `deployment.data_plane_host.down_buffer_size` | DOWN block in MB, used as configured (default 32) |
 | `deployment.data_plane_host.deployment` | `in_process` = transport inside each engine; `sidecar` = one transport daemon per host |
+| `deployment.data_plane_host.wire_mask_ratio` | EXPOSE_WIRE sampling dial of the cloud wire wait: 0 (default) = expose every in-flight receive (full upper bound), 0.9 = 9 of 10 overlapped as native, 1.0 = fully native. Validated to `[0, 1]` at parse |
 | `dp[].data_port` | Cloud-only, required on every cloud DP in host mode; the edge never listens |
 | `deployment.hccl_world_size`, `dp[].ranks` | Must be omitted in host mode |
 

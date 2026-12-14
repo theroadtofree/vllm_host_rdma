@@ -112,10 +112,11 @@ class LwdControlDiag:
         out; any value other than "0"/"1" raises -- a typo must fail
         loudly, or an operator would believe the default-on exposure is
         disabled while production keeps waiting.  Companion dial
-        VLLM_ASCEND_LWD_WIRE_MASK_RATIO (read on the vllm-ascend side,
-        default 0) samples the masked share per receive: 0.9 leaves 9
-        of every 10 receives overlapped as in native operation and
-        exposes the tenth.  Upper-bound A/B against the wire-trace lines
+        ``deployment.data_plane_host.wire_mask_ratio`` (topology YAML,
+        default 0, host-comm-only by construction) samples the masked
+        share per receive: 0.9 leaves 9 of every 10 receives overlapped
+        as in native operation and exposes the tenth.  Upper-bound A/B
+        against the wire-trace lines
         (VLLM_LWD_LOG_LEVEL=info); host transport only (the device plane
         no-ops with a one-time notice)."""
         value = os.getenv(_LWD_ENV_PREFIX + "EXPOSE_WIRE", "1")
