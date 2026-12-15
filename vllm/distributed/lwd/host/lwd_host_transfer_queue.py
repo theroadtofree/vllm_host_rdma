@@ -26,6 +26,7 @@ future — so ``done()``/``wait()`` semantics are identical to HCCL.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import replace
 from typing import Any
 
@@ -193,7 +194,17 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
                 lwd_get_payload_scrambler().descramble(tensor, seed=_seed)
 
         future = into or LwdTransferFuture(req, [], None)
-        io.submit_recv(req.seqno, req, buffer, aux_buffer, future, post_h2d=post_h2d)
+        wire_event = threading.Event()
+        future.set_wire_event(wire_event)
+        io.submit_recv(
+            req.seqno,
+            req,
+            buffer,
+            aux_buffer,
+            future,
+            post_h2d=post_h2d,
+            wire_event=wire_event,
+        )
         future._mark_posted()
         return future
 

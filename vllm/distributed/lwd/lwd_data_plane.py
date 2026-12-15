@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -113,6 +114,31 @@ class LwdDataPlane:
                     )
                 return
         queue.skip_seqno(seqno)
+
+    def inflight_wire_events(
+        self, channel_type: LwdChannelType
+    ) -> list[tuple[ConnectionId, int | None, threading.Event]]:
+        with self._lock:
+            queues = [
+                queue
+                for key, queue in self._queues.items()
+                if key[1] is channel_type and key[2] == "recv"
+            ]
+        items: list[tuple[ConnectionId, int | None, threading.Event]] = []
+        for queue in queues:
+            for seqno, event in queue.inflight_wire_events():
+                items.append((queue.connection, seqno, event))
+        return items
+
+    def wait_up_wire(self) -> None:
+        items = self.inflight_wire_events(LwdChannelType.UP)
+        if not items:
+            return
+        deadline = time.monotonic() + 10.0
+        for _, _, event in items:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not event.wait(remaining):
+                break
 
     def reset_channel_seqno(
         self,

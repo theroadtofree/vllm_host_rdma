@@ -53,6 +53,7 @@ class LwdTransferFuture:
         self._aux_tensor = aux_tensor
         self._keepalive = keepalive
         self._staged_event = staged_event
+        self._wire_event: threading.Event | None = None
         self._status = LwdTransferStatus.PENDING
         self._error: BaseException | None = None
         self._lock = threading.Lock()
@@ -139,6 +140,15 @@ class LwdTransferFuture:
     @property
     def request(self) -> LwdTransferRequest:
         return self._request
+
+    def set_wire_event(self, event: threading.Event) -> None:
+        """Attach the host-plane receive's wire-completion event
+        (queue-submit time; a deferred future receives it when posted)."""
+        self._wire_event = event
+
+    @property
+    def wire_event(self) -> threading.Event | None:
+        return self._wire_event
 
     def done(self) -> bool:
         """Pure CPU query; never blocks, never touches the device."""
@@ -307,6 +317,8 @@ class LwdTransferFuture:
             self._finalized = True
             self._keepalive = None
             self._handles = []
+            if self._wire_event is not None:
+                self._wire_event.set()
             if error is not None:
                 self._status = LwdTransferStatus.ERROR
                 self._error = error
