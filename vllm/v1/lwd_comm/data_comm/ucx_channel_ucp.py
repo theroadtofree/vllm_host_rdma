@@ -214,6 +214,11 @@ _AKP = struct.Struct("!Q")
 # Handshake (UHC1): TCP exchange of worker address, put slot caps,
 # capacity, session and identity
 _HS_MAGIC = b"UHC1\0\0\0\0"
+# A peer speaking the other wire names its backend for the mismatch
+# error: UHC3 is the uct channel's family, so the handshake can tell a
+# backend mismatch (mixed RDMA availability / topology disagreement)
+# from garbage on the port.
+_PEER_MAGIC_BACKEND = {b"UHC3\0\0\0\0": "uct"}
 # Handshake header: magic, addr_len, max_msg, session, token, n_slots,
 # caps_len, put_thresh.
 _HS_FMT = "!8sIQQQIII"
@@ -310,6 +315,15 @@ def _hs_parse_header(
         _HS_HEADER.unpack(hdr)
     )
     if magic != _HS_MAGIC:
+        peer_backend = _PEER_MAGIC_BACKEND.get(magic)
+        if peer_backend is not None:
+            raise ConnectionError(
+                f"handshake backend mismatch: this end runs the ucp "
+                f"backend (UHC1) but the peer speaks {peer_backend} "
+                f"({magic!r}); the two ends resolved different backends "
+                f"-- mixed RDMA availability (one end fell back) or the "
+                f"topology's backend fields disagree"
+            )
         raise ConnectionError(
             f"bad handshake magic {magic!r}: the peer is not UHC1 "
             f"(ucx_channel); the legacy LWD wire cannot interoperate, "
