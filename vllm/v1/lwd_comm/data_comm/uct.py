@@ -951,16 +951,6 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
     # every tl-matching resource, each carrying its OPEN md; the winner is
     # picked after the walk (prefer the wanted device, else the first)
     candidates: list[dict] = []
-    # UCX_NET_DEVICES deployment form: one RoCE device plus its physical
-    # netdev.  Count the devices each family admits through the SAME
-    # allow-list matcher that later selects the winner; more than one
-    # per family is a hard ValueError (a configuration violation must
-    # never be swallowed into the ucp fallback).  '^' negation and an
-    # unset env skip the check: negation lists devices to exclude, and
-    # no env means no constraint.
-    rc_hit_devs: set[str] = set()
-    tcp_hit_devs: set[str] = set()
-    check_net_devices = bool(entries) and not negate
     try:
         for ci in range(n_components.value):
             comp = components[ci]
@@ -1083,14 +1073,6 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
                                 r_tl,
                             )
                             available.append(f"{r_dev}/{r_tl}")
-                            if (
-                                check_net_devices
-                                and _entry_hits(r_dev, entries) is not None
-                            ):
-                                if r_tl == tl_name:
-                                    rc_hit_devs.add(r_dev)
-                                elif r_tl == "tcp":
-                                    tcp_hit_devs.add(r_dev)
                             if r_tl != tl_name:
                                 continue
                             candidates.append(
@@ -1123,19 +1105,6 @@ def _uct_find_resource_unlocked(dev_name: str, tl_name: str) -> dict:
         # only frees the handle array, so the returned component handle
         # stays valid
         u.uct_release_component_list(components)
-    if check_net_devices:
-        if len(rc_hit_devs) > 1:
-            raise ValueError(
-                f"UCX_NET_DEVICES names more than one {tl_name} device "
-                f"({sorted(rc_hit_devs)}); the uct data plane allows "
-                f"exactly one RoCE device plus one physical net device"
-            )
-        if len(tcp_hit_devs) > 1:
-            raise ValueError(
-                f"UCX_NET_DEVICES names more than one tcp device "
-                f"({sorted(tcp_hit_devs)}); the uct data plane allows "
-                f"exactly one RoCE device plus one physical net device"
-            )
     if not candidates:
         logger.error(
             "[uct][discover] NO %s resource: %d component(s) tried, resources seen: %s",

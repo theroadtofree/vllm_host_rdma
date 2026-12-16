@@ -221,50 +221,6 @@ def _host_plane() -> LwdHostDataPlane:
     return host_plane
 
 
-_resolved_backend: str | None = None
-
-
-def _resolve_host_backend(configured: str) -> str:
-    """One per-process backend verdict: ``uct`` stays only when its RDMA
-    resource resolves; a host with no RDMA (the RoCE driver unloaded)
-    falls back to ``ucp``, whose wireup then rides tcp.  The probe IS the
-    resolution a UCT channel's own open would run -- ``make_cfg('uct')``
-    defaults through ``uct_find_resource`` -- so the verdict cannot
-    drift from what a UCT link would actually find.  Cached: the shared
-    listener, every channel and the runtime link additions must all see
-    the same backend, and the listener binds before any link exists."""
-    global _resolved_backend
-    if _resolved_backend is not None:
-        return _resolved_backend
-    if configured != "uct":
-        _resolved_backend = configured
-        return configured
-    dev_name = ""
-    tl_name = ""
-    try:
-        from vllm.v1.lwd_comm.data_comm.uct import uct_find_resource
-
-        cfg = _ucx_backend.make_cfg("uct")
-        dev_name, tl_name = cfg.dev_name, cfg.tl_name
-        uct_find_resource(dev_name, tl_name)
-        _resolved_backend = "uct"
-    except ValueError:
-        # A UCX_NET_DEVICES constraint violation (multiple RoCE or net
-        # devices configured): a misconfiguration must fail loudly at
-        # bring-up, never be swallowed into the ucp fallback.
-        raise
-    except Exception as exc:  # noqa: BLE001 - any probe failure = no UCT
-        logger.warning(
-            "[LWD] backend=uct cannot resolve an RDMA resource "
-            "(dev=%r tl=%r): %r; falling back to the ucp backend (tcp)",
-            dev_name,
-            tl_name,
-            exc,
-        )
-        _resolved_backend = "ucp"
-    return _resolved_backend
-
-
 def _resolve_up_block_mb() -> int:
     """Both peers derive the same UP block from the same model config.
 
@@ -565,7 +521,7 @@ def lwd_init_host_channels() -> None:
         down_block_mb=down_block_mb,
         qos=qos,
         sidecar=_sidecar,
-        backend=_resolve_host_backend(getattr(_host_plane(), "backend", "uct")),
+        backend=getattr(_host_plane(), "backend", "uct"),
     )
     data_ports = [_require_data_port(conn) for conn in endpoint_conns]
     for conn, data_port in zip(endpoint_conns, data_ports, strict=True):
