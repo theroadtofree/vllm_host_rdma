@@ -43,6 +43,8 @@ from ..lwd_types import ConnectionId, LwdChannelType, LwdTransferRequest
 from .lwd_host_channels import lwd_get_host_io, lwd_init_host_channels
 from .ucx_io import LwdBaseUcxChannelIo
 
+_WAIT_UP_WIRE = False
+
 
 class LwdHostTransferQueue(LwdBaseTransferQueue):
     """One FIFO of pending requests for one DP connection, channel and op,
@@ -194,8 +196,9 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
                 lwd_get_payload_scrambler().descramble(tensor, seed=_seed)
 
         future = into or LwdTransferFuture(req, [], None)
-        wire_event = threading.Event()
-        future.set_wire_event(wire_event)
+        wire_event = threading.Event() if _WAIT_UP_WIRE else None
+        if wire_event is not None:
+            future.set_wire_event(wire_event)
         io.submit_recv(
             req.seqno,
             req,

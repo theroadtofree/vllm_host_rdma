@@ -220,9 +220,6 @@ class LwdBaseTransferQueue:
         return finalized
 
     def inflight_wire_events(self) -> list[tuple[int | None, threading.Event]]:
-        """EXPOSE_WIRE: (seqno, event) of in-flight receives carrying a
-        host-plane wire event.  Sends and device (HCCL) recvs carry none,
-        so the list is empty on the device plane."""
         with self._lock:
             items: list[tuple[int | None, threading.Event]] = []
             for future in self._pending:
