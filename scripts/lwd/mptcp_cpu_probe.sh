@@ -7,6 +7,10 @@
 #
 # 模式: 启动后打印提示,等你在测试完成后按 Ctrl+C 停止。
 #       持续时间自动从两帧 /proc/uptime 差值计算。
+#
+# 注意: 所有 awk 数值输出均用 printf "%.0f"(非裸 print),
+#       防止 busybox/mawk 对 >2^31 的大数输出科学计数法(8.12e+11)
+#       导致 bash 算术 $((...)) 报 "invalid arithmetic operator"。
 
 set -eu
 LABEL=${1:-run}
@@ -15,21 +19,20 @@ TICKS=$(getconf CLK_TCK)
 OUTFILE="/tmp/cpu_probe_${LABEL}_$(date +%s).txt"
 
 # --------------------------------------------------------------- snapshot
-# 注意:每个函数输出的字段数必须与下游 read 的变量数严格一致
 
-snap_total() {   # 聚合行:6 字段(user system idle iowait irq softirq)
-    awk '/^cpu /{print $2, $4, $5, $6, $7, $8}' /proc/stat
+snap_total() {   # 聚合:6 字段(user system idle iowait irq softirq),纯整数
+    awk '/^cpu /{printf "%.0f %.0f %.0f %.0f %.0f %.0f\n",$2,$4,$5,$6,$7,$8}' /proc/stat
 }
-snap_stat() {   # 每核:7 字段(cpuN user system idle iowait irq softirq)
+snap_stat() {   # 每核:7 字段(cpuN user system idle iowait irq softirq),%s 保留原始文本
     awk '/^cpu[0-9]/ {printf "%s %s %s %s %s %s %s\n",$1,$2,$4,$5,$6,$7,$8}' /proc/stat
 }
 snap_ctxt() {
-    awk '/^ctxt/{print $2}' /proc/stat
+    awk '/^ctxt/{printf "%.0f\n",$2}' /proc/stat
 }
 snap_softirq_total() {
     awk '/^NET_RX:/{rx=0;for(i=2;i<=NF;i++)rx+=$i}
          /^NET_TX:/{tx=0;for(i=2;i<=NF;i++)tx+=$i}
-         END{print rx,tx}' /proc/softirqs
+         END{printf "%.0f %.0f\n",rx,tx}' /proc/softirqs
 }
 snap_proc() {
     if [ -n "$PID" ] && [ -d "/proc/$PID/task" ]; then
@@ -39,7 +42,7 @@ snap_proc() {
     fi
 }
 snap_netdev() {
-    awk '/:/&&!/lo:/{gsub(/:/,"");rx+=$2;tx+=$10}END{print rx,tx}' /proc/net/dev
+    awk '/:/&&!/lo:/{gsub(/:/,"");rx+=$2;tx+=$10}END{printf "%.0f %.0f\n",rx,tx}' /proc/net/dev
 }
 snap_mptcp() {
     if [ -r /proc/net/mptcp ]; then cat /proc/net/mptcp
@@ -54,7 +57,7 @@ SOFT_A=$(snap_softirq_total)
 PROC_A=$(snap_proc)
 NET_A=$(snap_netdev)
 MPTCP_A=$(snap_mptcp)
-START_UPTIME=$(awk '{printf "%.1f", $1}' /proc/uptime)
+START_UPTIME=$(awk '{printf "%.1f\n",$1}' /proc/uptime)
 
 # --------------------------------------------------------------- wait
 echo ""
@@ -81,24 +84,19 @@ SOFT_B=$(snap_softirq_total)
 PROC_B=$(snap_proc)
 NET_B=$(snap_netdev)
 MPTCP_B=$(snap_mptcp)
-END_UPTIME=$(awk '{printf "%.1f", $1}' /proc/uptime)
+END_UPTIME=$(awk '{printf "%.1f\n",$1}' /proc/uptime)
 
-DURATION=$(awk "BEGIN{printf \"%d\", $END_UPTIME - $START_UPTIME}")
+DURATION=$(awk "BEGIN{printf \"%d\n\", $END_UPTIME - $START_UPTIME}")
 [ "$DURATION" -le 0 ] && DURATION=1
 
 # --------------------------------------------------------------- helpers
-# 逐行对比两帧 /proc/stat 每核数据,输出 "cpuN du ds di dirq dsirq"
 core_delta() {
-    # 每帧格式: cpuN user system idle iowait irq softirq (7字段)
-    # 用关联数组对齐,天然处理帧间核数差异
-    awk -v ticks="$TICKS" -v dur="$DURATION" '
+    awk -v dur="$DURATION" '
         NR==FNR { a[$1]=$2" "$3" "$4" "$5" "$6" "$7; next }
         {
             if ($1 in a) {
                 split(a[$1], prev, " ")
-                du=$2-prev[1]; ds=$3-prev[2]; di=$4-prev[3]
-                dirq=$6-prev[5]; dsirq=$7-prev[6]
-                printf "%s %d %d %d %d %d\n", $1, du, ds, di, dirq, dsirq
+                printf "%s %.0f %.0f %.0f %.0f %.0f\n", $1, $2-prev[1], $3-prev[2], $4-prev[3], $6-prev[5], $7-prev[6]
             }
         }
     ' <(echo "$STAT_A") <(echo "$STAT_B")
@@ -109,7 +107,7 @@ core_delta() {
 echo "=== CPU PROBE: ${LABEL} ==="
 echo "duration=${DURATION}s ticks=${TICKS} cores=$(nproc) pid=${PID:-none}"
 
-# ---- 聚合(6字段 = 6变量,严格对齐)
+# ---- 聚合(6 字段 = 6 变量,printf %.0f 保证整数)
 read u1 s1 i1 w1 irq1 sirq1 <<< "$TOTAL_A"
 read u2 s2 i2 w2 irq2 sirq2 <<< "$TOTAL_B"
 du=$((u2-u1)); ds=$((s2-s1)); di=$((i2-i1)); dw=$((w2-w1))
@@ -118,7 +116,7 @@ total_j=$((du+ds+di+dw+dirq+dsirq))
 [ $total_j -le 0 ] && total_j=1
 echo "AGG user%=$((du*10000/total_j)).$((du*100000/total_j%10)) sys%=$((ds*10000/total_j)).$((ds*100000/total_j%10)) soft%=$((dsirq*10000/total_j)).$((dsirq*100000/total_j%10)) idle%=$((di*10000/total_j)).$((di*100000/total_j%10))"
 
-# ---- 每核摘要(awk 对齐,无 bash read 陷阱)
+# ---- 每核摘要
 echo "PER-CORE (cpu_id user% sys% soft%):"
 core_delta | head -8 | awk '{
     tot=$2+$3+$4+$5+$6; if(tot<=0)tot=1
@@ -126,22 +124,24 @@ core_delta | head -8 | awk '{
 }'
 echo "  ... ($(nproc) cores total; full data in raw section)"
 
-# softirq 最高的 5 核
 echo "TOP-5 CORES BY SOFTIRQ DELTA (jiffies over ${DURATION}s):"
 core_delta | sort -k6 -rn | head -5 | awk '{
     printf "  %s softirq=%d sys=%d user=%d\n",$1,$6,$3,$2
 }'
 
-# ---- softirq 计数器
-read rxa txa <<< "$SOFT_A"; read rxb txb <<< "$SOFT_B"
+# ---- softirq 计数器(printf %.0f 保证整数)
+read rxa txa <<< "$SOFT_A"
+read rxb txb <<< "$SOFT_B"
 echo "SOFTIRQ NET_RX=$((rxb-rxa)) NET_TX=$((txb-txa))"
 
-# ---- 上下文切换
+# ---- 上下文切换(printf %.0f 保证整数)
 echo "CTX_SWITCH rate=$(( (CTXT_B-CTXT_A)/DURATION ))/s"
 
-# ---- 网络(字节)
-read nra nta <<< "$NET_A"; read nrb ntb <<< "$NET_B"
-rx_bytes=$((nrb-nra)); tx_bytes=$((ntb-nta))
+# ---- 网络(printf %.0f 保证整数)
+read nra nta <<< "$NET_A"
+read nrb ntb <<< "$NET_B"
+rx_bytes=$((nrb-nra))
+tx_bytes=$((ntb-nta))
 rx_gb=$(awk "BEGIN{printf \"%.3f\", $rx_bytes/1073741824}")
 tx_gb=$(awk "BEGIN{printf \"%.3f\", $tx_bytes/1073741824}")
 echo "NET rx=${rx_gb}GB tx=${tx_gb}GB"
@@ -153,14 +153,14 @@ total_gb=$(awk "BEGIN{printf \"%.3f\", ($rx_bytes+$tx_bytes)/1073741824}")
 cpu_per_gb=$(awk "BEGIN{printf \"%.2f\", $total_core_sec/$total_gb}")
 echo "CPU_EFF core_sec_per_gb=${cpu_per_gb} (aggregate_core_sec=${total_core_sec} total_gb=${total_gb})"
 
-# ---- 引擎进程线程级
+# ---- 引擎进程线程级(awk 关联数组对齐,printf %.0f 保证整数)
 if [ -n "$PID" ] && [ -n "$PROC_A" ] && [ -n "$PROC_B" ]; then
     echo "ENGINE THREADS (jiffies delta over ${DURATION}s):"
     awk -v dur="$DURATION" -v ticks="$TICKS" '
         NR==FNR { a[$1]=$2; next }
         { if ($1 in a) {
             d=$2-a[$1]
-            if (d > 0) printf "  tid=%s name=%s jiffies=%d pct=%.1f%%\n",$1,$3,d,d*100.0/dur/ticks
+            if (d > 0) printf "  tid=%s name=%s jiffies=%.0f pct=%.1f%%\n",$1,$3,d,d*100.0/dur/ticks
         } }
     ' <(echo "$PROC_A") <(echo "$PROC_B") | sort -t= -k4 -rn | head -12
 fi
