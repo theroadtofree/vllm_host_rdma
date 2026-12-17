@@ -77,6 +77,7 @@ def test_log_contains_complete_selected_config_without_reading_key_contents(
         "tenant_key_file",
         "consumer_id",
         "listen_host",
+        "probe_poll_budget",
         "instance_id",
         "connect_timeout",
         "probe_timeout",

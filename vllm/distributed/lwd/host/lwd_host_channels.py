@@ -47,6 +47,7 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.config.lwd.topology import (
     LwdConnectionId,
+    LwdDP,
     LwdDPConnection,
     LwdHostDataPlane,
     LwdQosDataPlane,
@@ -85,13 +86,16 @@ _STRAGGLER_POLL_S = 0.1
 # "identical on both peers" contract holds by construction.
 LWD_SUBMIT_WAIT_READY_S = 5.0
 
+LwdHostIdentity = int | str
+LwdHostIoKey = tuple[LwdHostIdentity, LwdHostIdentity, int, LwdChannelType, str]
+
 # (edge_id, cloud_id, dp_idx, channel, op) -> LwdBaseUcxChannelIo
-_UCX_IOS: dict[tuple[int, int, int, LwdChannelType, str], LwdBaseUcxChannelIo] = {}
+_UCX_IOS: dict[LwdHostIoKey, LwdBaseUcxChannelIo] = {}
 # (backend, cloud_id, dp_idx) -> the cloud DP's shared listener (handshake
 # entry only; data flows over RoCE). Backend-keyed so uct and ucp listeners
 # never share a port. There is no stop(): the accept thread is a daemon and
 # dies with the process.
-_UCX_LISTENERS: dict[tuple[str, int, int], LwdUcxListener] = {}
+_UCX_LISTENERS: dict[tuple[str, LwdHostIdentity, int], LwdUcxListener] = {}
 _UCX_CHANNELS_INITIALIZED = False
 
 
@@ -157,14 +161,18 @@ def lwd_data_plane_is_host() -> bool:
 
 
 def _link_token(
-    edge_id: int, cloud_id: int, dp_idx: int, channel: LwdChannelType
+    edge_id: int | str, cloud_id: int | str, dp_idx: int, channel: LwdChannelType
 ) -> int:
-    """Channel token, identical on both peers of a link and mismatch-proof.
-
-    Derived from "edge_id:cloud_id:dp_idx:channel" (blake2b-8), with dp_idx
-    standing in for the engine index.
-    """
-    raw = f"{edge_id}:{cloud_id}:{dp_idx}:{channel.value}:1"
+    """Derive a collision-free token while preserving the static byte encoding."""
+    if isinstance(edge_id, int) and isinstance(cloud_id, int):
+        raw = f"{edge_id}:{cloud_id}:{dp_idx}:{channel.value}:1"
+    elif isinstance(edge_id, str) and isinstance(cloud_id, str):
+        raw = (
+            f"v2:{len(edge_id)}:{edge_id}{len(cloud_id)}:{cloud_id}:"
+            f"{dp_idx}:{channel.value}"
+        )
+    else:
+        raise ValueError("[LWD] static and dynamic identities cannot share a UCX link")
     token = int.from_bytes(
         hashlib.blake2b(raw.encode("utf-8"), digest_size=8).digest(), "little"
     )
@@ -467,7 +475,8 @@ def lwd_init_host_channels() -> None:
     # view here would leave the other frontends' connections without IO and
     # fail their submits with "no host send IO".
     connections = lwd_config.connections
-    if not connections:
+    dynamic = lwd_config.topology.dynamic_membership
+    if not connections and not dynamic:
         raise RuntimeError(
             f"[LWD] no DP connections for role={role} instance={instance_id}"
         )
@@ -523,8 +532,20 @@ def lwd_init_host_channels() -> None:
         sidecar=_sidecar,
         backend=getattr(_host_plane(), "backend", "uct"),
     )
-    data_ports = [_require_data_port(conn) for conn in endpoint_conns]
-    for conn, data_port in zip(endpoint_conns, data_ports, strict=True):
+    listener_conns = endpoint_conns
+    if dynamic and role == "cloud" and not listener_conns and tp_rank == 0:
+        local_dp = lwd_config.instance.dp[dp_rank]
+        cloud_name = lwd_config.instance.name
+        assert cloud_name is not None
+        listener_conns = [
+            LwdDPConnection(
+                LwdConnectionId(cloud_name, cloud_name, dp_rank),
+                LwdDP(dp_idx=0, addr=local_dp.addr),
+                local_dp,
+            )
+        ]
+    data_ports = [_require_data_port(conn) for conn in listener_conns]
+    for conn, data_port in zip(listener_conns, data_ports, strict=True):
         # Cloud DP: one shared listener per cloud DP, NOT per connection --
         # in cloud_share / lwd_cluster several edges connect to the same
         # (cloud_id, dp_idx) and must land on the same bound socket; both
@@ -534,13 +555,12 @@ def lwd_init_host_channels() -> None:
         # the ctl socket); the engine-side channels ATTACH there instead,
         # so no engine-side listener may be built (old-branch semantics).
         listener = (
-            _ensure_cloud_listener(
-                conn, conn.cloud.addr, data_port, plan.backend
-            )
+            _ensure_cloud_listener(conn, conn.cloud.addr, data_port, plan.backend)
             if role == "cloud" and not _sidecar
             else None
         )
-        _build_connection_ios(conn, listener, plan)
+        if conn in endpoint_conns:
+            _build_connection_ios(conn, listener, plan)
     # Listeners bind at construction; accept loops start only after every
     # channel has registered its token (LwdUcxListener.register rejects
     # duplicates, so registration order does not matter). Daemon mode has
@@ -554,15 +574,15 @@ def lwd_init_host_channels() -> None:
             sorted(data_ports),
         )
     logger.info(
-        "[LWD] host data-plane links created for role=%s instance=%d "
+        "[LWD] host data-plane links created for role=%s instance=%s "
         "dp_rank=%d tp_rank=%d (ios=%s)",
         role,
-        instance_id,
+        lwd_config.instance.name or instance_id,
         dp_rank,
         tp_rank,
         sorted(f"e{e}c{c}/{d}/{ch.value}/{op}" for e, c, d, ch, op in _UCX_IOS),
     )
-    if role == "edge":
+    if role == "edge" and (connections or not dynamic):
         # Only the EDGE waits for its links (old-branch semantics: the
         # cloud starts before edges -- its listener is bound and each edge
         # is adopted asynchronously as it connects; blocking here would
@@ -614,9 +634,7 @@ def _build_connection_ios(
     partial builds back so no half-registered pair is left behind."""
     port = _require_data_port(conn)
     addr = conn.cloud.addr
-    built: list[
-        tuple[tuple[int, int, int, LwdChannelType, str], LwdBaseUcxChannelIo]
-    ] = []
+    built: list[tuple[LwdHostIoKey, LwdBaseUcxChannelIo]] = []
     try:
         for channel in (LwdChannelType.UP, LwdChannelType.DOWN):
             # Edge: UP sender / DOWN receiver, both connect out (the edge
@@ -655,22 +673,26 @@ def _build_connection_ios(
                     submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
                 ),
             )
-            # Peer-restart recovery (embedded): the transport's session
-            # fingerprint change re-baselines this FIFO, and the cloud's
-            # UP recv IO additionally drops its connection's early-recv
-            # ledger (the ledger's owner, so one restart fires it once).
-            _register_peer_restart(
-                io,
-                conn.connection_id,
-                channel,
-                op,
-                drop_early_recv=(
-                    plan.role == "cloud"
-                    and channel is LwdChannelType.UP
-                    and op == "recv"
-                ),
+            # Dynamic cloud sessions are reset by PREPARE before ZMQ admission.
+            # A later transport adopt must not reset a sequence already in use.
+            dynamic_cloud = (
+                plan.role == "cloud"
+                and isinstance(conn.connection_id.edge_id, str)
+                and isinstance(conn.connection_id.cloud_id, str)
             )
-            key: tuple[int, int, int, LwdChannelType, str] = (
+            if not dynamic_cloud:
+                _register_peer_restart(
+                    io,
+                    conn.connection_id,
+                    channel,
+                    op,
+                    drop_early_recv=(
+                        plan.role == "cloud"
+                        and channel is LwdChannelType.UP
+                        and op == "recv"
+                    ),
+                )
+            key: LwdHostIoKey = (
                 conn.connection_id.edge_id,
                 conn.connection_id.cloud_id,
                 conn.connection_id.dp_idx,
@@ -738,7 +760,7 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
         if listener is None:
             logger.error(
                 "[LWD] runtime link %s refused: no shared listener for "
-                "cloud=%d dp=%d (the cloud DP's init must bind one)",
+                "cloud=%s dp=%d (the cloud DP's init must bind one)",
                 conn.connection_id,
                 conn.connection_id.cloud_id,
                 conn.connection_id.dp_idx,
@@ -775,6 +797,57 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
         _HOST_MEM_BUDGET_MB,
     )
     return True
+
+
+def lwd_remove_runtime_connection(connection: LwdConnectionId) -> bool:
+    """Close one pair after its owner has quiesced submissions and receives."""
+    identity = (connection.edge_id, connection.cloud_id, connection.dp_idx)
+    removed = [(key, io) for key, io in tuple(_UCX_IOS.items()) if key[:3] == identity]
+    if not removed:
+        return False
+    failures: list[tuple[LwdHostIoKey, Exception]] = []
+    for key, io in removed:
+        try:
+            io.shutdown(timeout=2.0)
+        except Exception as exc:
+            failures.append((key, exc))
+            logger.warning("[LWD] failed to shut down the UCX IO for %s: %r", key, exc)
+        else:
+            if _UCX_IOS.get(key) is io:
+                _UCX_IOS.pop(key, None)
+    if failures:
+        raise RuntimeError(
+            f"[LWD] runtime connection {connection} has unclosed UCX IOs: "
+            f"{[(key, str(exc)) for key, exc in failures]}"
+        ) from failures[0][1]
+    global _ALLOCATED_MB
+    plan = _CACHED_PLAN
+    if plan is not None:
+        pair_mb = BLOCKS_PER_CHANNEL * (plan.up_block_mb + plan.down_block_mb)
+        _ALLOCATED_MB = max(0, _ALLOCATED_MB - pair_mb)
+    logger.info("[LWD] runtime connection removed: %s", connection)
+    return True
+
+
+def lwd_wait_runtime_connection(connection: LwdConnectionId, timeout_s: float) -> bool:
+    """Wait for both directions of one pair on the endpoint that owns them."""
+    import time
+
+    identity = (connection.edge_id, connection.cloud_id, connection.dp_idx)
+    ios = [io for key, io in tuple(_UCX_IOS.items()) if key[:3] == identity]
+    if len(ios) != 2:
+        return False
+    deadline = time.monotonic() + timeout_s
+    for io in ios:
+        remaining = max(0.0, deadline - time.monotonic())
+        if not io.wait_ready(timeout=remaining):
+            return False
+    return True
+
+
+def lwd_host_has_listener(dp_idx: int) -> bool:
+    """Whether this process owns the shared listener for one cloud DP."""
+    return any(dp == dp_idx for _backend, _cloud_id, dp in _UCX_LISTENERS)
 
 
 def _io(

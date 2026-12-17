@@ -161,6 +161,20 @@ class LwdDataPlane:
             return
         queue.reset_peer_baseline()
 
+    def reset_connection(self, connection: ConnectionId) -> None:
+        """Reset every FIFO and lift failure isolation for an accepted session."""
+        with self._lock:
+            queues = [
+                queue for key, queue in self._queues.items() if key[0] == connection
+            ]
+            for key in list(self._pending_skips):
+                if key[0] == connection:
+                    self._pending_skips.pop(key, None)
+        for queue in queues:
+            queue.reset_peer_baseline()
+        with self._lock:
+            self._failed_connections.discard(connection)
+
     def abort_connection(self, connection: ConnectionId, error: BaseException) -> None:
         with self._lock:
             self._failed_connections.add(connection)

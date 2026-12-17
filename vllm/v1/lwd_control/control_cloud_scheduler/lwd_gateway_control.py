@@ -20,7 +20,9 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_control import (
     _LwdUsageRegistration,
     _negotiate_lwd_protocol_headers,
     _required_decimal_header,
+    _required_identity_header,
     _sse_data,
+    _validate_cloud_dp_identity,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import wrap_req_id
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import mm_abi_header_value
@@ -154,16 +156,16 @@ async def _usage_frames(
 
 def create_lwd_gateway_control_app(
     bridge: LwdCloudControlBridge,
-    cloud_id: int,
+    cloud_id: int | str,
     dp_idx: int,
     processor_fingerprint: bytes | None = None,
     *,
     enforce_mm_abi_match: bool = True,
     probe_timeout: float = 20.0,
+    named_identities: bool = False,
 ) -> Any:
     """Build one fixed-DP app with the single Chat Completions route."""
-    if cloud_id < 0 or dp_idx < 0:
-        raise ValueError("cloud_id and dp_idx must be non-negative")
+    _validate_cloud_dp_identity(cloud_id, dp_idx, named_identities=named_identities)
     app = FastAPI()
     expected_mm_abi = (
         mm_abi_header_value(processor_fingerprint)
@@ -207,7 +209,9 @@ def create_lwd_gateway_control_app(
             parse_headers[HEADER_PROTOCOL] = PROTOCOL_VERSION
         manifest = LwdPrefixManifest.from_openai_request(parse_headers, body)
         headers_lc = {k.lower(): v for k, v in headers.items()}
-        edge_id = _required_decimal_header(headers_lc, HEADER_EDGE_ID)
+        edge_id = _required_identity_header(
+            headers_lc, HEADER_EDGE_ID, named=named_identities
+        )
         display_request_id = manifest.request_id
         manifest = dataclass_replace(
             manifest, request_id=wrap_req_id(edge_id, display_request_id)

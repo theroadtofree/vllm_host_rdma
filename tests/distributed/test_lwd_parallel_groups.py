@@ -49,7 +49,6 @@ def _topology(
     return LwdTopology.from_dict(
         {
             "deployment": {
-                "mode": 0,
                 "scene": scene,
                 "hccl_world_size": world_size,
                 "edges_num": len(edges),
@@ -225,7 +224,6 @@ def _host_config(
     topology = LwdTopology.from_dict(
         {
             "deployment": {
-                "mode": 0,
                 "scene": "lwd_cluster",
                 "edges_num": 1,
                 "clouds_num": 1,

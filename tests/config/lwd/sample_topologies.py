@@ -43,7 +43,6 @@ def _payload(
 ) -> dict[str, Any]:
     payload = {
         "deployment": {
-            "mode": 0,
             "scene": scene,
             "hccl_world_size": world,
             "edges_num": len(edges),
@@ -223,7 +222,6 @@ def host_cluster_payload(
     ]
     return {
         "deployment": {
-            "mode": 0,
             "scene": "lwd_cluster",
             "edges_num": 3,
             "clouds_num": 2,
@@ -278,7 +276,6 @@ def edge_share_attach_payload(
     ]
     return {
         "deployment": {
-            "mode": 0,
             "scene": "edge_share",
             "edges_num": 3,
             "clouds_num": 3,

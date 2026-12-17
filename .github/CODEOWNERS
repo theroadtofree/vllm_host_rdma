@@ -7,3 +7,4 @@
 # Note: CODEOWNERS only routes reviews; it grants no permissions. Write
 # access comes from the team's repository permissions.
 * @vllm-data-comm/committers
+/vllm/v1/lwd_control/lwd_comm/lwd_messages.py @SoulPainter-zhang

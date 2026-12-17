@@ -440,7 +440,7 @@ class LwdProbeResult:
     alignment_tokens: int = 0
     # Cloud ID in the routing reply: filled by the central scheduler/gateway
     # for multi-cloud routing; None means one cloud or routing disabled.
-    cloud_id: int | None = None
+    cloud_id: int | str | None = None
     # Cloud-local DP placement. None means unknown until the direct listener
     # or gateway startup message identifies the serving DP.
     engine_index: int | None = None
@@ -521,8 +521,11 @@ class LwdProbeResult:
         cloud_id = message.get("cloud_id")
         if cloud_id is None and require_identity:
             raise ValueError("probe cloud_id is required")
-        if cloud_id is not None and (type(cloud_id) is not int or cloud_id < 0):
-            raise ValueError("probe cloud_id must be a non-negative integer")
+        if cloud_id is not None and not (
+            (type(cloud_id) is int and cloud_id >= 0)
+            or (isinstance(cloud_id, str) and bool(cloud_id))
+        ):
+            raise ValueError("probe cloud_id must be a non-negative integer or name")
         engine_index = message.get("engine_index")
         if engine_index is None and require_identity:
             raise ValueError("probe engine_index is required")
@@ -545,7 +548,9 @@ class LwdProbeResult:
         )
 
     @classmethod
-    def from_headers(cls, headers: Mapping[str, str]) -> LwdProbeResult:
+    def from_headers(
+        cls, headers: Mapping[str, str], *, named_identities: bool = False
+    ) -> LwdProbeResult:
         """Parse direct-DP headers; gateway handshakes use content instead."""
         values = {k.lower(): v for k, v in headers.items()}
 
@@ -575,8 +580,12 @@ class LwdProbeResult:
                 alignment_tokens=_parse_ascii_decimal(
                     HEADER_ALIGNMENT_TOKENS, alignment_raw
                 ),
-                cloud_id=_parse_ascii_decimal(
-                    HEADER_CLOUD_ID, required(HEADER_CLOUD_ID)
+                cloud_id=(
+                    required(HEADER_CLOUD_ID)
+                    if named_identities
+                    else _parse_ascii_decimal(
+                        HEADER_CLOUD_ID, required(HEADER_CLOUD_ID)
+                    )
                 ),
                 engine_index=_parse_ascii_decimal(
                     HEADER_ENGINE_INDEX, required(HEADER_ENGINE_INDEX)

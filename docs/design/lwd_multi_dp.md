@@ -447,7 +447,7 @@ coordinator 的 stats 端点在 LWD 下必须是云拓扑地址上的可路由 T
 1 边卡 + 2 个 TP8 云引擎（world = 17）：
 
 ```yaml
-deployment: {mode: 0, scene: lwd_cluster, hccl_world_size: 17, edges_num: 1, clouds_num: 1}
+deployment: {scene: lwd_cluster, hccl_world_size: 17, edges_num: 1, clouds_num: 1}
 edges:
   - id: 0
     dp:

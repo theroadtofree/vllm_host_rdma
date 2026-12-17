@@ -13,8 +13,14 @@ import torch
 
 from vllm.config.lwd import LwdConnectionId
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.core.sched.output import LwdBatch, LwdBatchType, SchedulerOutput
+from vllm.v1.core.sched.output import (
+    LwdBatch,
+    LwdBatchType,
+    LwdEmbedBatch,
+    SchedulerOutput,
+)
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_engine import (
     LwdCloudEngineCoreMixin,
 )
@@ -31,6 +37,7 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefix_cache import (
 from vllm.v1.lwd_control.control_scheduler.lwd_base_scheduler import (
     LwdBaseScheduler,
 )
+from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdAbortNotify,
     LwdExtra,
@@ -135,6 +142,13 @@ def _scheduler(request: _Request) -> LwdCloudScheduler:
     scheduler.dynamic_sd_lookup = None
     scheduler.lwd_prefix_hits = {}
     scheduler.lwd_finished_records = {}
+    scheduler.vllm_config = SimpleNamespace(
+        lwd_config=SimpleNamespace(
+            instance_id=0,
+            topology=SimpleNamespace(allows_sparse_instance_ids=True),
+        ),
+        parallel_config=SimpleNamespace(data_parallel_index=0),
+    )
     return scheduler
 
 
@@ -224,6 +238,7 @@ def _prefix_scheduler(
 
 def _engine(prompt_lens: dict[str, int] | None = None) -> LwdCloudEngineCoreMixin:
     engine = LwdCloudEngineCoreMixin.__new__(LwdCloudEngineCoreMixin)
+    engine.lwd_config = SimpleNamespace(instance_id=0)
     engine.scheduler = SimpleNamespace(
         lwd_recv_rows={},
         pending_c2e=[],
@@ -478,6 +493,7 @@ def test_abort_only_embed_and_non_embed_retry_do_not_lose_notice() -> None:
     assert out.lwd_batch.seqno == -1
     assert out.lwd_batch.batch_type is LwdBatchType.LWD_EMBED
     assert out.lwd_batch.batch_meta.aborted_req_ids == ["p"]
+    assert out.lwd_batch.batch_meta.connection_id == _CONNECTION
     assert scheduler._lwd_abort_pending == []
 
     scheduler._lwd_abort_pending = ["q"]
@@ -485,6 +501,66 @@ def test_abort_only_embed_and_non_embed_retry_do_not_lose_notice() -> None:
     scheduler._lwd_attach_abort_notice(out)
     assert scheduler._lwd_abort_pending == ["q"]
     assert out.lwd_batch.batch_type is LwdBatchType.LWD_UNEMBED
+
+
+def test_abort_only_notices_use_sparse_connections_without_mixing_edges() -> None:
+    scheduler = _scheduler(_request("e40-p"))
+    scheduler.vllm_config.lwd_config.instance_id = 900
+    scheduler._lwd_abort_pending = ["e40-p", "e3-q"]
+
+    first = SchedulerOutput.make_empty()
+    scheduler._lwd_attach_abort_notice(first)
+    assert first.lwd_batch.batch_meta.connection_id == LwdConnectionId(40, 900, 0)
+    assert first.lwd_batch.batch_meta.aborted_req_ids == ["e40-p"]
+    assert scheduler._lwd_abort_pending == ["e3-q"]
+
+    second = SchedulerOutput.make_empty()
+    scheduler._lwd_attach_abort_notice(second)
+    assert second.lwd_batch.batch_meta.connection_id == LwdConnectionId(3, 900, 0)
+    assert second.lwd_batch.batch_meta.aborted_req_ids == ["e3-q"]
+    assert scheduler._lwd_abort_pending == []
+
+    scheduler._lwd_abort_pending = ["e40-r", "e3-s"]
+    existing = SchedulerOutput.make_empty()
+    existing.lwd_batch = LwdBatch(
+        LwdBatchType.LWD_EMBED,
+        7,
+        LwdEmbedBatch(connection_id=LwdConnectionId(3, 900, 0)),
+    )
+    scheduler._lwd_attach_abort_notice(existing)
+    assert existing.lwd_batch.batch_meta.aborted_req_ids == ["e3-s"]
+    assert scheduler._lwd_abort_pending == ["e40-r"]
+
+
+@pytest.mark.parametrize(
+    ("scene", "host"), [("edge_share", True), ("lwd_cluster", False)]
+)
+def test_abort_notice_connection_is_unchanged_outside_host_cluster(
+    scene: str, host: bool
+) -> None:
+    scheduler = _scheduler(_request("e40-p"))
+    scheduler.vllm_config.lwd_config.instance_id = 900
+    scheduler.vllm_config.lwd_config.topology = SimpleNamespace(
+        allows_sparse_instance_ids=False,
+        is_host_comm=host,
+        deployment=SimpleNamespace(scene=scene),
+    )
+    scheduler._lwd_abort_pending = ["e40-p"]
+
+    out = SchedulerOutput.make_empty()
+    scheduler._lwd_attach_abort_notice(out)
+    assert out.lwd_batch.batch_meta.connection_id == LwdConnectionId(0, 0, 0)
+
+    scheduler._lwd_abort_pending = ["e40-q"]
+    existing = SchedulerOutput.make_empty()
+    existing.lwd_batch = LwdBatch(
+        LwdBatchType.LWD_EMBED,
+        8,
+        LwdEmbedBatch(connection_id=LwdConnectionId(40, 900, 0)),
+    )
+    scheduler._lwd_attach_abort_notice(existing)
+    assert existing.lwd_batch.batch_meta.aborted_req_ids == ["e40-q"]
+    assert scheduler._lwd_abort_pending == []
 
 
 def test_pending_abort_keeps_native_engine_alive(
@@ -561,6 +637,62 @@ def test_range_notify_without_prompt_length_fails_fast() -> None:
 
     with pytest.raises(RuntimeError, match="before RequestNotify"):
         engine._lwd_handle_range_notify(_CONNECTION, notify)
+
+
+def test_range_notify_dispatch_queues_and_the_engine_drain_posts_the_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The IO thread only hands the range to the engine; the hint is posted
+    when the engine's input drain tracks it, once per seqno."""
+    from vllm_ascend.worker.lwd_cloud_model import lwd_pre_recv
+
+    engine = _engine({"a": 8, "b": 6})
+    engine.input_queue = queue.Queue()
+    posted: list[Any] = []
+    monkeypatch.setattr(
+        lwd_pre_recv, "make_recv_hint", lambda *args, **kwargs: (args, kwargs)
+    )
+    monkeypatch.setattr(lwd_pre_recv, "post_irecv_hint", posted.append)
+    notify = LwdRangeNotify(
+        7,
+        [
+            LwdRangeItem("a", 2, 3, prefix_nonce=3, prompt_len=8),
+            LwdRangeItem("b", 1, 2, prefix_nonce=5, prompt_len=6),
+        ],
+    )
+
+    assert engine._lwd_dispatch_message(LwdPeer(0, 0), notify, LwdExtra())
+    assert posted == [], "the IO thread posts nothing itself"
+    request_type, wakeup = engine.input_queue.get_nowait()
+    assert request_type is EngineCoreRequestType.WAKEUP
+    assert wakeup == (LwdPeer(0, 0), notify, LwdExtra())
+
+    engine._lwd_handle_range_notify(_CONNECTION, notify)
+    args, kwargs = posted[0]
+    assert args == (7, 5)
+    assert kwargs == {
+        "connection_id": _CONNECTION,
+        "req_ids": ["a", "b"],
+        "rows": [3, 2],
+        "prompt_offsets": [2, 1],
+        "prompt_lens": [8, 6],
+        "prefix_nonces": [3, 5],
+    }
+    assert engine._lwd_ledger.pending_seqnos == {_CONNECTION: {7: {"a", "b"}}}
+
+    engine._lwd_dispatch_message(LwdPeer(0, 0), notify, LwdExtra())
+    engine._lwd_handle_range_notify(_CONNECTION, notify)
+    assert len(posted) == 1, "a replayed seqno posts nothing"
+
+    engine._lwd_dispatch_message(
+        LwdPeer(0, 0),
+        LwdRangeNotify(8, [LwdRangeItem("a", 5, 3, prompt_len=8)]),
+        LwdExtra(),
+    )
+    engine._lwd_handle_range_notify(
+        _CONNECTION, LwdRangeNotify(8, [LwdRangeItem("a", 5, 3, prompt_len=8)])
+    )
+    assert [call[0][0] for call in posted] == [7, 8]
 
 
 def test_done_arrivals_merge_by_max_and_keep_watermark_items(

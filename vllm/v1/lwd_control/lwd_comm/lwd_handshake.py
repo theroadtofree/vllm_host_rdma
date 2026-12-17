@@ -10,11 +10,14 @@ sessions for its declared edges.
 import time
 from dataclasses import dataclass, field
 
-from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import (
+from .lwd_link_protocol import (
+    LWD_DYNAMIC_LINK_PROTOCOL_VERSION,
     LWD_LINK_PROTOCOL_VERSION,
+    LwdInstanceId,
     LwdLinkAccept,
     LwdLinkHello,
     LwdLinkMessage,
+    LwdLinkRegistration,
     LwdLinkReject,
     LwdPeer,
     LwdRunnerKind,
@@ -77,7 +80,7 @@ class LwdEdgeHandshake:
         if not isinstance(msg, LwdLinkAccept):
             raise LwdHandshakeError(f"unexpected {type(msg).__name__} from the cloud")
         expected = (
-            LWD_LINK_PROTOCOL_VERSION,
+            self.hello.link_version,
             self.hello.dp_rank,
             self.hello.dp_size,
             self.hello.session_id,
@@ -92,6 +95,27 @@ class LwdEdgeHandshake:
             raise LwdHandshakeError(
                 f"accept runner_kind {msg.runner_kind} != edge {self._runner_kind}"
             )
+        if self.hello.link_version == LWD_DYNAMIC_LINK_PROTOCOL_VERSION:
+            expected_fence = (
+                self.hello.cloud_name,
+                self.hello.edge_dp_rank,
+                self.hello.edge_boot_id,
+                self.hello.cloud_boot_id,
+                self.hello.descriptor_revision,
+                self.hello.capability_digest,
+            )
+            actual_fence = (
+                msg.instance_id,
+                msg.edge_dp_rank,
+                msg.edge_boot_id,
+                msg.cloud_boot_id,
+                msg.descriptor_revision,
+                msg.capability_digest,
+            )
+            if actual_fence != expected_fence:
+                raise LwdHandshakeError(
+                    "accept does not match the dynamic session fence"
+                )
         if self.cloud is None:
             self.cloud = LwdPeer(msg.instance_id, msg.dp_rank)
         self._last_accept_at = time.monotonic()
@@ -117,10 +141,10 @@ class LwdCloudHandshake:
 
     def __init__(
         self,
-        instance_id: int,
+        instance_id: LwdInstanceId,
         dp_rank: int,
         dp_size: int,
-        expected_edge_ids: tuple[int, ...] = (),
+        expected_edge_ids: tuple[LwdInstanceId, ...] = (),
         runner_kind: LwdRunnerKind = "v1",
     ) -> None:
         self._instance_id = instance_id
@@ -128,8 +152,11 @@ class LwdCloudHandshake:
         self._dp_size = dp_size
         self._expected_edge_ids = frozenset(expected_edge_ids)
         self._runner_kind = runner_kind
+        self._dynamic = isinstance(instance_id, str)
+        self._registrations: dict[tuple[str, str, str], LwdLinkRegistration] = {}
         self._sessions_by_identity: dict[bytes, _LwdEdgeSession] = {}
         self._sessions_by_peer: dict[LwdPeer, _LwdEdgeSession] = {}
+        self._disconnected_peers: set[LwdPeer] = set()
 
     def allow_edge(self, edge_id: int) -> None:
         """Grow the allowlist by one edge id (elastic scale-out, C-2).
@@ -141,6 +168,36 @@ class LwdCloudHandshake:
         if edge_id in self._expected_edge_ids:
             return
         self._expected_edge_ids = self._expected_edge_ids | frozenset((edge_id,))
+
+    def allow_dynamic_edge(self, registration: LwdLinkRegistration) -> None:
+        if not self._dynamic:
+            raise ValueError("[LWD] dynamic registration requires a named cloud")
+        key = (
+            registration.edge_name,
+            registration.edge_boot_id,
+            registration.session_id,
+        )
+        if self._registrations.get(key) == registration:
+            return
+        self.revoke_dynamic_edge(registration.edge_name)
+        self._registrations[key] = registration
+        for peer in tuple(self._disconnected_peers):
+            if peer.instance_id == registration.edge_name:
+                self._disconnected_peers.discard(peer)
+
+    def revoke_dynamic_edge(self, edge_name: str) -> tuple[LwdPeer, ...]:
+        removed = [key for key in self._registrations if key[0] == edge_name]
+        for key in removed:
+            del self._registrations[key]
+        peers = []
+        for peer, session in list(self._sessions_by_peer.items()):
+            if peer.instance_id != edge_name:
+                continue
+            peers.append(peer)
+            self._disconnected_peers.add(peer)
+            self._sessions_by_identity.pop(session.identity, None)
+            del self._sessions_by_peer[peer]
+        return tuple(peers)
 
     def peer_of(self, identity: bytes) -> LwdPeer | None:
         session = self._sessions_by_identity.get(identity)
@@ -156,7 +213,11 @@ class LwdCloudHandshake:
         reason = self._mismatch_reason(identity, hello)
         if reason is not None:
             return LwdCloudHandshakeDecision(LwdLinkReject(reason))
-        peer = LwdPeer(hello.instance_id, hello.dp_rank)
+        peer = LwdPeer(
+            hello.instance_id,
+            hello.edge_dp_rank if self._dynamic else hello.dp_rank,
+        )
+        self._disconnected_peers.discard(peer)
         previous = self._sessions_by_peer.get(peer)
         if previous is not None and (
             previous.identity != identity or previous.session_id != hello.session_id
@@ -174,6 +235,10 @@ class LwdCloudHandshake:
         return LwdCloudHandshakeDecision(self._accept(hello), registered=peer)
 
     def _mismatch_reason(self, identity: bytes, hello: LwdLinkHello) -> str | None:
+        if self._dynamic:
+            return self._dynamic_mismatch_reason(identity, hello)
+        if not isinstance(hello.instance_id, int):
+            return "static cloud requires an integer edge identity"
         if self._expected_edge_ids and hello.instance_id not in self._expected_edge_ids:
             return (
                 f"edge instance {hello.instance_id} is not connected to cloud "
@@ -198,6 +263,54 @@ class LwdCloudHandshake:
             return f"identity {identity!r} != expected {expected!r}"
         return None
 
+    def _dynamic_mismatch_reason(
+        self, identity: bytes, hello: LwdLinkHello
+    ) -> str | None:
+        if hello.link_version != LWD_DYNAMIC_LINK_PROTOCOL_VERSION:
+            return "dynamic cloud requires link protocol version 2"
+        if not isinstance(hello.instance_id, str):
+            return "dynamic cloud requires a named edge"
+        if hello.cloud_name != self._instance_id:
+            return f"hello targets cloud {hello.cloud_name}, not {self._instance_id}"
+        key = (hello.instance_id, hello.edge_boot_id, hello.session_id)
+        registration = self._registrations.get(key)
+        if registration is None:
+            return "edge has no DP0-PREPARE session or its session was revoked"
+        if registration != LwdLinkRegistration.from_hello(hello):
+            return "dynamic boot/descriptor/capability fence mismatch"
+        if hello.dp_rank != self._dp_rank or hello.dp_size != self._dp_size:
+            return "dynamic cloud DP rank/size mismatch"
+        if hello.edge_dp_rank != 0:
+            return "dynamic edge must connect from its local DP0"
+        if hello.runner_kind != self._runner_kind:
+            return f"edge runner_kind {hello.runner_kind} != cloud {self._runner_kind}"
+        expected = lwd_edge_identity(
+            hello.instance_id, hello.edge_dp_rank, hello.session_id
+        )
+        if identity != expected:
+            return f"identity {identity!r} != expected {expected!r}"
+        return None
+
+    def stale_peers(
+        self, timeout_s: float, now: float | None = None
+    ) -> tuple[LwdPeer, ...]:
+        now = time.monotonic() if now is None else now
+        timed_out = {
+            session.peer
+            for session in self._sessions_by_peer.values()
+            if now - session.last_seen > timeout_s
+        }
+        return tuple(
+            sorted(
+                timed_out | self._disconnected_peers,
+                key=lambda peer: (
+                    isinstance(peer.instance_id, str),
+                    str(peer.instance_id),
+                    peer.dp_rank,
+                ),
+            )
+        )
+
     def touch(self, identity: bytes) -> None:
         session = self._sessions_by_identity.get(identity)
         if session is not None:
@@ -207,15 +320,22 @@ class LwdCloudHandshake:
         session = self._sessions_by_peer.pop(peer, None)
         if session is None:
             return None
+        self._disconnected_peers.add(peer)
         self._sessions_by_identity.pop(session.identity, None)
         return session.identity
 
     def _accept(self, hello: LwdLinkHello) -> LwdLinkAccept:
         return LwdLinkAccept(
-            link_version=LWD_LINK_PROTOCOL_VERSION,
+            link_version=hello.link_version,
             instance_id=self._instance_id,
             dp_rank=self._dp_rank,
             dp_size=self._dp_size,
             session_id=hello.session_id,
             runner_kind=self._runner_kind,
+            edge_dp_rank=hello.edge_dp_rank,
+            cloud_name=self._instance_id if self._dynamic else "",
+            edge_boot_id=hello.edge_boot_id,
+            cloud_boot_id=hello.cloud_boot_id,
+            descriptor_revision=hello.descriptor_revision,
+            capability_digest=hello.capability_digest,
         )

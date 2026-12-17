@@ -7,7 +7,7 @@ edge_share grows by instance pairs, lwd_cluster by edges or clouds; everything
 else is rejected with a reason that names the broken rule and the exact
 field. The engine never sees a partial update: the caller parses with
 the standard validation first, so count consistency, port uniqueness
-and id contiguity failures surface at parse time, not here.
+and scene-specific instance ID failures surface at parse time, not here.
 """
 
 from copy import deepcopy
@@ -28,7 +28,6 @@ def _payload(instances: int) -> dict[str, Any]:
     cloud ports so modifications are easy to spot in rejection reasons."""
     return {
         "deployment": {
-            "mode": 0,
             "scene": "edge_share",
             "edges_num": instances,
             "clouds_num": instances,
@@ -236,7 +235,6 @@ def _shared_cloud_payload(edges: int) -> dict[str, Any]:
     required on every instance once more than one instance exists)."""
     return {
         "deployment": {
-            "mode": 0,
             "scene": "lwd_cluster",
             "edges_num": edges,
             "clouds_num": 1,
@@ -290,6 +288,33 @@ def test_shared_cloud_adds_edges_to_the_existing_cloud() -> None:
     (connection,) = verdict.new_connections
     assert connection == new.connections("edge", 1)[0]
     assert connection.connection_id.cloud_id == 0
+
+
+def test_host_cluster_adds_a_smaller_unused_instance_id() -> None:
+    old_raw = _shared_cloud_payload(1)
+    old_raw["edges"][0]["id"] = 40
+    old_raw["edges"][0]["coordination"]["consumer_id"] = "enterprise-a-edge40"
+    old_raw["clouds"][0]["id"] = 900
+    old_raw["instance_links"] = [{"edge": 40, "cloud": 900}]
+
+    new_raw = _shared_cloud_payload(2)
+    for edge, identity in zip(new_raw["edges"], (40, 3), strict=True):
+        edge["id"] = identity
+        edge["coordination"]["consumer_id"] = f"enterprise-a-edge{identity}"
+    new_raw["clouds"][0]["id"] = 900
+    new_raw["instance_links"] = [
+        {"edge": edge["id"], "cloud": 900} for edge in new_raw["edges"]
+    ]
+
+    verdict = diff_topology(
+        LwdTopology.from_dict(old_raw), LwdTopology.from_dict(new_raw)
+    )
+    assert not isinstance(verdict, LwdTopologyUpdateRejected)
+    assert verdict.new_edge_ids == (3,)
+    assert verdict.new_cloud_ids == ()
+    assert [c.connection_id for c in verdict.new_connections] == [
+        LwdConnectionId(3, 900, 0)
+    ]
 
 
 def test_shared_cloud_rejects_a_scene_flip() -> None:

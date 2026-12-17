@@ -23,6 +23,7 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_gateway_client import (
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_probe_runtime import (
     LwdProbeRuntime,
 )
+from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import lwd_instance_identity
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import LWD_SAMPLING_DEFAULTS
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import compute_processor_fingerprint
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import PROBE_HEADROOM_S, LwdProbeResult
@@ -34,7 +35,7 @@ logger = init_logger(__name__)
 class _LwdInflightGateway:
     request: Any
     generation: int
-    edge_id: int
+    edge_id: int | str
     media_items: tuple[Any, ...]
     future: Any = None
     connection_id: LwdConnectionId | None = None
@@ -53,14 +54,14 @@ class LwdGatewayActivationManager:
         self._inflight: dict[str, _LwdInflightGateway] = {}
         self._generation = 0
         self._clients: dict[tuple[str, int], LwdGatewayClient] = {}
-        self._hash_sizes: dict[tuple[int, int], int] = {}
+        self._hash_sizes: dict[tuple[int | str, int], int] = {}
         self._processor_fingerprint: bytes | None = None
         self._tenant_key: bytes | None = None
         # Cloud-grained liveness verdict cached from the heartbeat monitor.
         # One atomic frozenset swap; the monitor re-pushes the empty set on
         # recovery. See set_silent_clouds for why this does not filter the
         # gateway targets.
-        self._silent_clouds: frozenset[int] = frozenset()
+        self._silent_clouds: frozenset[int | str] = frozenset()
         self._targets = tuple(
             connection.connection_id
             for connection in vllm_config.lwd_config.connections
@@ -82,10 +83,8 @@ class LwdGatewayActivationManager:
     def pending(self) -> bool:
         return bool(self._inflight) or not self._done.empty()
 
-    def _edge_id(self, request: Any) -> int:
-        if self._vllm_config.lwd_config.topology.deployment.scene == "edge_share":
-            return request.client_index
-        return self._vllm_config.lwd_config.instance_id
+    def _edge_id(self, request: Any) -> int | str:
+        return lwd_instance_identity(self._vllm_config.lwd_config, request.client_index)
 
     def _fingerprint(self) -> bytes:
         if self._processor_fingerprint is None:
@@ -124,11 +123,11 @@ class LwdGatewayActivationManager:
         return client
 
     @property
-    def silent_clouds(self) -> frozenset[int]:
+    def silent_clouds(self) -> frozenset[int | str]:
         """The cached cloud-grained liveness verdict (diagnostic surface)."""
         return self._silent_clouds
 
-    def set_silent_clouds(self, cloud_ids: frozenset[int]) -> None:
+    def set_silent_clouds(self, cloud_ids: frozenset[int | str]) -> None:
         """Verdict subscriber for the gateway coordination mode.
 
         The gateway service, not the edge, chooses the Cloud/DP, so the edge
@@ -153,11 +152,17 @@ class LwdGatewayActivationManager:
         if connection_id not in self._targets:
             self._targets = (*self._targets, connection_id)
 
-    def rotation(self) -> tuple[tuple[int, int], ...]:
+    def unregister_connection(self, connection_id: LwdConnectionId) -> None:
+        self._targets = tuple(
+            target for target in self._targets if target != connection_id
+        )
+        self._hash_sizes.pop((connection_id.cloud_id, connection_id.dp_idx), None)
+
+    def rotation(self) -> tuple[tuple[int | str, int], ...]:
         """Visible Cloud-DP ids (diagnostics, mirrors the direct manager)."""
         return tuple((target.cloud_id, target.dp_idx) for target in self._targets)
 
-    def _visible_targets(self, edge_id: int) -> tuple[LwdConnectionId, ...]:
+    def _visible_targets(self, edge_id: int | str) -> tuple[LwdConnectionId, ...]:
         # Deliberately unfiltered: see set_silent_clouds. The gateway owns
         # Cloud selection; the admission gate owns the fully-silent verdict.
         return tuple(target for target in self._targets if target.edge_id == edge_id)
@@ -171,7 +176,7 @@ class LwdGatewayActivationManager:
         )
 
     def _resolve_connection(
-        self, result: LwdProbeResult, edge_id: int
+        self, result: LwdProbeResult, edge_id: int | str
     ) -> tuple[LwdConnectionId, LwdProbeResult]:
         visible = self._visible_targets(edge_id)
         cloud_ids = {target.cloud_id for target in visible}
@@ -207,7 +212,11 @@ class LwdGatewayActivationManager:
                 "gateway returned an unconfigured Cloud/DP: "
                 f"({cloud_id}, {engine_index})"
             )
-        expected_instance_id = f"cloud-{cloud_id}"
+        expected_instance_id = (
+            str(cloud_id)
+            if self._vllm_config.lwd_config.topology.dynamic_membership
+            else f"cloud-{cloud_id}"
+        )
         if result.instance_id != expected_instance_id:
             raise RuntimeError(
                 "gateway returned a different instance: "

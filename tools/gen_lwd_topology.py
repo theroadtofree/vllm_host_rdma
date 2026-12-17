@@ -175,7 +175,6 @@ def build_topology(
     )
     result: dict[str, Any] = {
         "deployment": {
-            "mode": 0,
             "scene": scene,
             "hccl_world_size": edge_rank_count + sum(c for _, _, c in cloud_instances),
             "edges_num": len(edges),

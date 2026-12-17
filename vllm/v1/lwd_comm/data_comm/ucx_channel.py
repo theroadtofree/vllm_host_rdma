@@ -72,9 +72,7 @@ def _load_backend(backend: str) -> Any:
 
             _UCP_MODULE = ucx_channel_ucp
         return _UCP_MODULE
-    raise ValueError(
-        f"unknown data-plane backend {backend!r}: expected 'uct' or 'ucp'"
-    )
+    raise ValueError(f"unknown data-plane backend {backend!r}: expected 'uct' or 'ucp'")
 
 
 def normalize_backend(cfg_or_backend: Any) -> str:

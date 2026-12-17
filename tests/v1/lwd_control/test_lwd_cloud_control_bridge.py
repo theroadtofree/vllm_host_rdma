@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import queue
 import time
 from collections.abc import AsyncIterator, Callable
@@ -300,10 +301,14 @@ async def test_probe_cancellation_does_not_remove_activation(
     bridge.release("cancel")
 
 
-def test_processor_always_peeks_and_echoes_dp_reply_key() -> None:
+def test_processor_always_peeks_and_echoes_dp_reply_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
     pending_queue: queue.Queue[Any] = queue.Queue()
     event_queue: queue.Queue[Any] = queue.Queue()
     manifest = _manifest("r")
+    now = time.monotonic()
     pending_queue.put(
         {
             "type": "probe",
@@ -311,6 +316,8 @@ def test_processor_always_peeks_and_echoes_dp_reply_key() -> None:
             "reserve": True,
             "reply_key": "r#nonce:7:0:1",
             "engine_index": 1,
+            "t_cmd": now - 0.02,
+            "t_wake": now - 0.01,
         }
     )
     coordinator = Mock()
@@ -376,6 +383,25 @@ def test_processor_poll_budget_preserves_remaining_commands() -> None:
     assert processor.poll(coordinator) == 1
     assert pending_queue.empty()
     assert event_queue.qsize() == 33
+
+
+def test_processor_routes_membership_commands_without_calling_prefix_probe() -> None:
+    pending_queue: queue.Queue[Any] = queue.Queue()
+    event_queue: queue.Queue[Any] = queue.Queue()
+    request = object()
+    pending_queue.put({"type": "prepare", "request": request})
+    commands = []
+    processor = LwdCloudControlProcessor(
+        pending_queue,
+        event_queue,
+        membership_handler=commands.append,
+    )
+    coordinator = Mock()
+
+    assert processor.poll(coordinator) == 1
+    assert commands == [{"type": "prepare", "request": request}]
+    coordinator.peek.assert_not_called()
+    assert event_queue.empty()
 
 
 def test_processor_custom_poll_budget_preserves_remaining_commands() -> None:

@@ -113,7 +113,6 @@ def _payload(instances: int) -> dict[str, Any]:
     """An N-pair edge_share host-comm topology."""
     return {
         "deployment": {
-            "mode": 0,
             "scene": "edge_share",
             "edges_num": instances,
             "clouds_num": instances,
@@ -162,7 +161,6 @@ def _cluster_payload(edges: int, clouds: int) -> dict[str, Any]:
     edge."""
     return {
         "deployment": {
-            "mode": 0,
             "scene": "lwd_cluster",
             "edges_num": edges,
             "clouds_num": clouds,
@@ -760,7 +758,6 @@ def _shared_cloud_write(path: Path, edges: int) -> None:
     derived from it) mandatory."""
     payload = {
         "deployment": {
-            "mode": 0,
             "scene": "lwd_cluster",
             "edges_num": edges,
             "clouds_num": 1,

@@ -10,6 +10,8 @@ from .entry import LwdConfig
 from .logging import log_lwd_config
 from .topology import (
     LwdConnectionId,
+    LwdDP,
+    LwdDPConnection,
     LwdGateway,
     LwdObservabilityConfig,
     LwdTopology,
@@ -23,6 +25,8 @@ __all__ = [
     "LwdConfig",
     "LwdConnectionId",
     "LwdCoordinationConfig",
+    "LwdDP",
+    "LwdDPConnection",
     "LwdGateway",
     "LwdObservabilityConfig",
     "LwdTopology",

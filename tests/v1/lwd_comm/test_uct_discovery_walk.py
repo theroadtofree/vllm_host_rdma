@@ -25,7 +25,11 @@ from typing import Any
 
 UCT_PATH = (
     Path(__file__).resolve().parents[3]
-    / "vllm" / "v1" / "lwd_comm" / "data_comm" / "uct.py"
+    / "vllm"
+    / "v1"
+    / "lwd_comm"
+    / "data_comm"
+    / "uct.py"
 )
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -49,9 +53,7 @@ class _FakeLib:
             ("ib", ["rocep31s0f0", "rocep131s0f1"]),
             ("posix", ["posix"]),
         ]
-        self._comp_bufs = [
-            ctypes.create_string_buffer(64) for _ in self.components
-        ]
+        self._comp_bufs = [ctypes.create_string_buffer(64) for _ in self.components]
         self._handles = {
             ctypes.addressof(buf): entry
             for buf, entry in zip(self._comp_bufs, self.components)
@@ -63,10 +65,10 @@ class _FakeLib:
         self.tl_map: dict[str, list[tuple[str, str]]] = {
             "rocep31s0f0": [("31s0f0:1", "rc_verbs")],
             "rocep131s0f1": [
-                ("rocep131s0f1:2", "ud_verbs"),   # wrong tl: filtered
-                ("rocep131s0f1:1", "rc_verbs"),   # the wanted resource
+                ("rocep131s0f1:2", "ud_verbs"),  # wrong tl: filtered
+                ("rocep131s0f1:1", "rc_verbs"),  # the wanted resource
             ],
-            "posix": [("posix", "mm")],           # wrong tl: filtered
+            "posix": [("posix", "mm")],  # wrong tl: filtered
         }
         self.closed_mds: list[int] = []
         self.released_lists = 0
@@ -79,9 +81,9 @@ class _FakeLib:
             *[ctypes.addressof(b) for b in self._comp_bufs]
         )
         self._keep.append(arr)
-        ctypes.cast(comps_ref, ctypes.POINTER(ctypes.c_void_p))[
-            0
-        ] = ctypes.addressof(arr)
+        ctypes.cast(comps_ref, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(
+            arr
+        )
         ctypes.cast(n_ref, ctypes.POINTER(ctypes.c_uint32))[0] = len(arr)
         return 0
 
@@ -94,9 +96,7 @@ class _FakeLib:
             attr.md_resource_count = len(mds)
         if attr.field_mask & 0x4:  # MD_RESOURCES: memcpy into the CALLER's
             # array exactly like uct_component.c:114 does
-            dest = (self.m._MdResourceDesc * len(mds)).from_address(
-                attr.md_resources
-            )
+            dest = (self.m._MdResourceDesc * len(mds)).from_address(attr.md_resources)
             for i, md in enumerate(mds):
                 dest[i].md_name = md.encode()
         return 0
@@ -106,9 +106,9 @@ class _FakeLib:
 
     # -- md ---------------------------------------------------------------
     def uct_md_config_read(self, comp, env_prefix, filename, cfg_ref) -> int:
-        ctypes.cast(cfg_ref, ctypes.POINTER(ctypes.c_void_p))[
-            0
-        ] = ctypes.addressof(ctypes.create_string_buffer(16))
+        ctypes.cast(cfg_ref, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(
+            ctypes.create_string_buffer(16)
+        )
         return 0
 
     def uct_config_release(self, _cfg) -> None:
@@ -119,9 +119,7 @@ class _FakeLib:
         self._md_counter += 1
         self._md_bufs[ctypes.addressof(buf)] = md_name
         self._keep.append(buf)
-        ctypes.cast(md_ref, ctypes.POINTER(ctypes.c_void_p))[
-            0
-        ] = ctypes.addressof(buf)
+        ctypes.cast(md_ref, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(buf)
         return 0
 
     def uct_md_close(self, md) -> None:
@@ -133,9 +131,7 @@ class _FakeLib:
         return 0
 
     def uct_md_query_tl_resources(self, md, tls_ref, n_ref) -> int:
-        md_name = self._md_bufs[
-            md.value if isinstance(md, ctypes.c_void_p) else md
-        ]
+        md_name = self._md_bufs[md.value if isinstance(md, ctypes.c_void_p) else md]
         entries = self.tl_map[md_name.decode()]
         arr = (self.m._TlResourceDesc * len(entries))()
         for i, (dev, tl) in enumerate(entries):
@@ -256,14 +252,22 @@ def main() -> int:
     tree = ast.parse(link_src)
     keep = []
     for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            getattr(t, "id", "") in (
-                "_ADDR_FMT", "_ADDR_HDR", "_CAPS_MTU_FMT", "_CAPS_MTU_SIZE"
+        if (
+            isinstance(node, ast.Assign)
+            and any(
+                getattr(t, "id", "")
+                in ("_ADDR_FMT", "_ADDR_HDR", "_CAPS_MTU_FMT", "_CAPS_MTU_SIZE")
+                for t in node.targets
             )
-            for t in node.targets
-        ) or isinstance(node, ast.FunctionDef) and node.name in (
-            "_pack_addrs", "_unpack_addrs", "addrs_blob_len",
-            "pack_caps_mtu", "parse_caps_mtu",
+            or isinstance(node, ast.FunctionDef)
+            and node.name
+            in (
+                "_pack_addrs",
+                "_unpack_addrs",
+                "addrs_blob_len",
+                "pack_caps_mtu",
+                "parse_caps_mtu",
+            )
         ):
             keep.append(node)
     assert len(keep) == 9, f"helpers not found: {keep!r}"
@@ -274,27 +278,30 @@ def main() -> int:
 
     # ---- stripe plan (multi-lane slice computation) ------------------
     import ast as _ast
+
     link_src = (UCT_PATH.parent / "uct_link.py").read_text(encoding="utf-8")
     tree = _ast.parse(link_src)
     plan_nodes = [
-        n for n in tree.body
+        n
+        for n in tree.body
         if isinstance(n, _ast.FunctionDef) and n.name == "stripe_plan"
     ]
     assert plan_nodes, "stripe_plan not found"
     ns2 = {"_u": type("U", (), {"MIN_RMA_CHUNK": 8192})()}
-    exec(compile(_ast.Module(body=plan_nodes, type_ignores=[]),
-                 "uct_link.py", "exec"), ns2)
+    exec(
+        compile(_ast.Module(body=plan_nodes, type_ignores=[]), "uct_link.py", "exec"),
+        ns2,
+    )
     stripe_plan = ns2["stripe_plan"]
     for size, n_eps in (
-        (134217728, 4),      # 128MB, 4 eps -> 4 slices
-        (134217728, 1),      # single ep -> whole frame
-        (8256, 4),           # below MIN_RMA_CHUNK -> 1 slice
-        (100000, 4),         # 12 chunks -> 4 slices, 4K-aligned
-        (33554432, 2),       # 32MB, 2 eps -> 2 slices
+        (134217728, 4),  # 128MB, 4 eps -> 4 slices
+        (134217728, 1),  # single ep -> whole frame
+        (8256, 4),  # below MIN_RMA_CHUNK -> 1 slice
+        (100000, 4),  # 12 chunks -> 4 slices, 4K-aligned
+        (33554432, 2),  # 32MB, 2 eps -> 2 slices
     ):
         plan = stripe_plan(size, n_eps)
-        assert len(plan) <= max(1, min(n_eps, size // 8192)), (
-            size, n_eps, len(plan))
+        assert len(plan) <= max(1, min(n_eps, size // 8192)), (size, n_eps, len(plan))
         total = sum(ln for _, ln in plan)
         assert total == size, (size, total)
         off = 0
@@ -310,17 +317,19 @@ def main() -> int:
     # ib_iface.c:1626), and non-power-of-2 aligns must work too (the //
     # rounding style assumes no power-of-2)
     for size, n_eps, align in (
-        (100000, 4, 2048),    # forced-2048 hardware: 24576-byte slices
-        (100000, 4, 1500),    # non-power-of-2: 24000-byte slices
-        (134217728, 4, 1),    # align disabled -> exact even split
+        (100000, 4, 2048),  # forced-2048 hardware: 24576-byte slices
+        (100000, 4, 1500),  # non-power-of-2: 24000-byte slices
+        (134217728, 4, 1),  # align disabled -> exact even split
     ):
         plan = stripe_plan(size, n_eps, align)
         assert sum(ln for _, ln in plan) == size, (size, align, plan)
         for o, ln in plan[:-1]:
             assert o % align == 0 and ln % align == 0, (o, ln, align)
         assert len(plan) <= n_eps
-    print(f"STRIPE-PLAN: OK (e.g. 128MB/4eps -> {stripe_plan(134217728, 4)}, "
-          f"100KB/4eps@2048 -> {stripe_plan(100000, 4, 2048)})")
+    print(
+        f"STRIPE-PLAN: OK (e.g. 128MB/4eps -> {stripe_plan(134217728, 4)}, "
+        f"100KB/4eps@2048 -> {stripe_plan(100000, 4, 2048)})"
+    )
 
     if uct_link is not None:
         dev = bytes(range(17))
@@ -328,7 +337,8 @@ def main() -> int:
         eps = [bytes([0xA0 + i]) * 4 for i in range(3)]
         blob = uct_link._pack_addrs(dev, iface, eps)
         assert uct_link.addrs_blob_len(blob) == len(blob), (
-            len(blob), uct_link.addrs_blob_len(blob)
+            len(blob),
+            uct_link.addrs_blob_len(blob),
         )
         dev2, iface2, eps2 = uct_link._unpack_addrs(blob)
         assert dev2 == dev and iface2 == iface and eps2 == eps
@@ -344,9 +354,11 @@ def main() -> int:
     # ---- caps MTU trailer (the handshake path-MTU fuse) ---------------
     body = b"slot-data" + uct_link.pack_caps_mtu(4096)
     assert uct_link.parse_caps_mtu(body, len(body) - 4) == 4096
-    assert uct_link.parse_caps_mtu(body, 0) is None                    # not at trailer
-    assert uct_link.parse_caps_mtu(b"xy", 0) is None                   # too short
-    assert uct_link.parse_caps_mtu(body + b"z", len(body) - 4) is None  # trailing garbage
+    assert uct_link.parse_caps_mtu(body, 0) is None  # not at trailer
+    assert uct_link.parse_caps_mtu(b"xy", 0) is None  # too short
+    assert (
+        uct_link.parse_caps_mtu(body + b"z", len(body) - 4) is None
+    )  # trailing garbage
     assert uct_link.parse_caps_mtu(b"", 0) is None
     print("CAPS-MTU: OK (trailer parsed; absent/misplaced -> None)")
 
@@ -410,8 +422,10 @@ def main() -> int:
         raise AssertionError("netdev-only hint must fail fast")
 
     os.environ["UCX_NET_DEVICES"] = "rocep131s0f1:1,enp131s0f1"
-    print("NET-DEVICES-SEMANTICS: OK (order-insensitive, basename, "
-          "range, negate, netdev-only fails fast)")
+    print(
+        "NET-DEVICES-SEMANTICS: OK (order-insensitive, basename, "
+        "range, negate, netdev-only fails fast)"
+    )
 
     # every md that produced tl resources must have released its list
     assert lib.released_lists >= 2

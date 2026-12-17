@@ -339,9 +339,7 @@ class LwdUcxDaemon:
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._idle_since: float | None = time.monotonic()
 
-    def open_channel(
-        self, cfg: Any, req: dict, sess: _Session
-    ) -> Any:
+    def open_channel(self, cfg: Any, req: dict, sess: _Session) -> Any:
         role = req.get("role", "connect")
         host, port = req.get("host", ""), int(req.get("port", 0))
         if role == "serve":

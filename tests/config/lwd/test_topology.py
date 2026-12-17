@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lwd_config_under_test import LwdConnectionId, LwdTopology
+from lwd_config_under_test import LwdConfig, LwdConnectionId, LwdTopology
 from sample_topologies import PAYLOADS, topology_payload
 
 
@@ -57,7 +57,6 @@ def minimal_edge_share_payload() -> dict:
     machinery with a single instance and grow by extending the plan."""
     return {
         "deployment": {
-            "mode": 0,
             "scene": "edge_share",
             "edges_num": 1,
             "clouds_num": 1,
@@ -164,7 +163,7 @@ def test_invalid_topology_fails_before_runtime(fault: str, match: str) -> None:
 @pytest.mark.parametrize(
     "path,value",
     [
-        (("deployment", "mode"), False),
+        (("deployment", "edges_num"), False),
         (("deployment", "hccl_world_size"), "10"),
         (("feature_ctrl", "scramble", "enable"), "false"),
         (("edges", 0, "dp", 0, "dp_idx"), True),
@@ -326,6 +325,72 @@ def host_payload(name: str = "s2_edge_share_2dp.yaml") -> dict:
             dp["data_port"] = port
             port += 1
     return raw
+
+
+def sparse_host_cluster_payload() -> dict:
+    """An unordered, non-contiguous host cluster with coordination enabled."""
+    raw = host_payload("s4_lwd_cluster_2dp.yaml")
+    for instance, identity in zip(raw["edges"], (40, 2), strict=True):
+        instance["id"] = identity
+    for instance, identity in zip(raw["clouds"], (900, 7), strict=True):
+        instance["id"] = identity
+    raw["edges"].reverse()
+    raw["clouds"].reverse()
+    raw["instance_links"] = [
+        {"edge": edge["id"], "cloud": cloud["id"]}
+        for edge in raw["edges"]
+        for cloud in raw["clouds"]
+    ]
+    return raw
+
+
+def test_host_cluster_accepts_unordered_sparse_instance_ids() -> None:
+    topology = LwdTopology.from_dict(sparse_host_cluster_payload())
+
+    assert [edge.id for edge in topology.edges] == [2, 40]
+    assert [cloud.id for cloud in topology.clouds] == [7, 900]
+    connections = topology.connections("edge", 40)
+    assert {
+        (c.connection_id.edge_id, c.connection_id.cloud_id, c.connection_id.dp_idx)
+        for c in connections
+    } == {(40, cloud, dp) for cloud in (7, 900) for dp in (0, 1)}
+    assert all(c.edge.addr == "10.0.0.1" for c in connections)
+    assert {c.cloud.addr for c in connections} == {"10.1.0.1", "10.1.0.2"}
+    selected = LwdConfig.from_topology("unused", "cloud", 900, topology)
+    assert selected.instance.id == 900
+    assert {c.connection_id.edge_id for c in selected.connections} == {2, 40}
+    assert {c.connection_id.dp_idx for c in selected.connections} == {0, 1}
+
+    reordered = sparse_host_cluster_payload()
+    reordered["edges"].reverse()
+    reordered["clouds"].reverse()
+    reordered["instance_links"].reverse()
+    assert LwdTopology.from_dict(reordered).digest == topology.digest
+
+
+def test_host_cluster_rejects_duplicate_and_unknown_sparse_ids() -> None:
+    duplicate = sparse_host_cluster_payload()
+    duplicate["edges"][1]["id"] = duplicate["edges"][0]["id"]
+    with pytest.raises(ValueError, match="unique within each role"):
+        LwdTopology.from_dict(duplicate)
+
+    unknown = sparse_host_cluster_payload()
+    unknown["instance_links"][0]["edge"] = 0
+    with pytest.raises(ValueError, match="unknown edge/cloud"):
+        LwdTopology.from_dict(unknown)
+
+
+def test_sparse_instance_ids_remain_rejected_outside_host_cluster() -> None:
+    shared = minimal_edge_share_payload()
+    shared["edges"][0]["id"] = 7
+    shared["instance_links"] = [{"edge": 7, "cloud": 0}]
+    with pytest.raises(ValueError, match="unique and contiguous"):
+        LwdTopology.from_dict(shared)
+
+    device = cloud_reuse(1)
+    device["edges"][1]["id"] = 3
+    with pytest.raises(ValueError, match="unique and contiguous"):
+        LwdTopology.from_dict(device)
 
 
 @pytest.mark.parametrize("name", HOST_SAMPLES)
@@ -513,7 +578,7 @@ def test_single_connection_keeps_coordination_optional() -> None:
 @pytest.mark.parametrize(
     "links,match",
     [
-        ([], "at least 1"),
+        ([], "full-mesh"),
         (
             [{"edge": 0, "cloud": 0}, {"edge": 0, "cloud": 0}],
             "duplicate instance link",
@@ -757,3 +822,120 @@ def test_api_bind_base_port_rejected_outside_edge_share() -> None:
     raw["deployment"]["api_bind_base_port"] = 62000
     with pytest.raises(ValueError, match="edge_share setting"):
         LwdTopology.from_dict(raw)
+
+
+def test_gloo_fixport_allocates_default_bands_for_colocated_dps() -> None:
+    raw = topology_payload("s1_pair_1dp.yaml")
+    edge = raw["edges"][0]["dp"][0]
+    cloud = raw["clouds"][0]["dp"][0]
+    cloud["addr"] = edge["addr"]
+    edge["gloo_fixport_span"] = 2
+
+    topology = LwdTopology.from_dict(raw)
+
+    assert topology.gloo_fixport_of_rank(0) == (40000, 2)
+    assert topology.gloo_fixport_of_rank(1) == (40002, 8)
+
+
+def test_gloo_fixport_explicit_base_and_span_override_defaults() -> None:
+    raw = topology_payload("s1_pair_1dp.yaml")
+    edge = raw["edges"][0]["dp"][0]
+    cloud = raw["clouds"][0]["dp"][0]
+    edge["gloo_fixport_base"] = 41000
+    edge["gloo_fixport_span"] = 4
+    cloud["gloo_fixport_base"] = 42000
+    cloud["gloo_fixport_span"] = 12
+
+    topology = LwdTopology.from_dict(raw)
+
+    assert topology.gloo_fixport_of_rank(0) == (41000, 4)
+    assert topology.gloo_fixport_of_rank(8) == (42000, 12)
+
+
+def test_gloo_fixport_fields_are_rejected_in_host_comm() -> None:
+    raw = host_payload("s1_pair_1dp.yaml")
+    raw["edges"][0]["dp"][0]["gloo_fixport_base"] = 40000
+
+    with pytest.raises(ValueError, match="device-comm-only"):
+        LwdTopology.from_dict(raw)
+
+
+def test_gloo_fixport_span_must_cover_dp_ranks() -> None:
+    raw = topology_payload("s1_pair_1dp.yaml")
+    raw["clouds"][0]["dp"][0]["gloo_fixport_span"] = 7
+
+    with pytest.raises(ValueError, match="below the rank count 8"):
+        LwdTopology.from_dict(raw)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "s2_edge_share_1dp.yaml",
+        "s2_edge_share_2dp.yaml",
+        "s1_pair_2dp.yaml",
+    ],
+)
+def test_gloo_fixport_uses_one_band_per_independent_edge_allocation(
+    name: str,
+) -> None:
+    topology = LwdTopology.from_dict(topology_payload(name))
+
+    assert topology.gloo_fixport_of_rank(0) == (40000, 1)
+    cloud_span = 8 if name.endswith("1dp.yaml") else 4
+    assert topology.gloo_fixport_of_rank(1) == (40000, cloud_span)
+    if name.endswith("2dp.yaml"):
+        assert topology.gloo_fixport_of_rank(5) == (40004, 4)
+
+
+def test_gloo_fixport_shared_edge_band_is_counted_once_for_colocated_cloud() -> None:
+    raw = topology_payload("s2_edge_share_1dp.yaml")
+    edge_addr = raw["edges"][0]["dp"][0]["addr"]
+    raw["clouds"][0]["dp"][0]["addr"] = edge_addr
+
+    topology = LwdTopology.from_dict(raw)
+
+    assert topology.gloo_fixport_of_rank(0) == (40000, 1)
+    assert topology.gloo_fixport_of_rank(1) == (40001, 8)
+    assert topology.gloo_fixport_of_rank(9) == (40000, 8)
+
+
+@pytest.mark.parametrize(
+    ("name", "conflict"),
+    [
+        ("s1_pair_2dp.yaml", "dp"),
+        ("s2_edge_share_1dp.yaml", "instance"),
+    ],
+)
+def test_gloo_fixport_shared_edge_config_conflicts_are_rejected(
+    name: str, conflict: str
+) -> None:
+    raw = topology_payload(name)
+    if conflict == "dp":
+        raw["edges"][0]["dp"][1]["gloo_fixport_base"] = 41000
+    else:
+        raw["edges"][0]["dp"][0]["gloo_fixport_base"] = 41000
+
+    with pytest.raises(
+        ValueError, match="sharing address and ranks must use identical"
+    ):
+        LwdTopology.from_dict(raw)
+
+
+def test_gloo_fixport_shared_edge_config_can_be_explicit_and_consistent() -> None:
+    raw = topology_payload("s2_edge_share_1dp.yaml")
+    for edge in raw["edges"]:
+        for dp in edge["dp"]:
+            dp["gloo_fixport_base"] = 41000
+            dp["gloo_fixport_span"] = 4
+
+    topology = LwdTopology.from_dict(raw)
+
+    assert topology.gloo_fixport_of_rank(0) == (41000, 4)
+
+
+def test_gloo_fixport_rejects_rank_outside_independent_allocations() -> None:
+    topology = LwdTopology.from_dict(topology_payload("s1_pair_1dp.yaml"))
+
+    with pytest.raises(ValueError, match="maps to 0 independent allocations"):
+        topology.gloo_fixport_of_rank(99)

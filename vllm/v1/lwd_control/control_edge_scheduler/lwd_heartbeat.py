@@ -38,7 +38,7 @@ class LwdHeartbeatVerdict:
     """
 
     silent_routes: frozenset[LwdConnectionId]
-    silent_clouds: frozenset[int]
+    silent_clouds: frozenset[int | str]
 
 
 class LwdHeartbeatMonitor:
@@ -50,9 +50,16 @@ class LwdHeartbeatMonitor:
     the lock, on whichever thread detected the transition.
     """
 
-    def __init__(self, silent_s: float, sweep_interval_s: float = 1.0) -> None:
+    def __init__(
+        self,
+        silent_s: float,
+        sweep_interval_s: float = 1.0,
+        *,
+        teardown_on_silent: bool = True,
+    ) -> None:
         self._silent_s = silent_s
         self._sweep_interval_s = sweep_interval_s
+        self._teardown_on_silent = teardown_on_silent
         self._lock = threading.Lock()
         self._hello_last: dict[LwdConnectionId, float] = {}
         self._business_last: dict[LwdConnectionId, float] = {}
@@ -174,11 +181,21 @@ class LwdHeartbeatMonitor:
                 connection,
                 silent_for,
             )
-            notify_cloud_restarted(
-                connection.cloud_id,
-                connection.dp_idx,
-                f"no cloud activity {silent_for:.0f}s",
-            )
+            if self._teardown_on_silent:
+                notify_cloud_restarted(
+                    connection.cloud_id,
+                    connection.dp_idx,
+                    f"no cloud activity {silent_for:.0f}s",
+                )
+
+    def forget(self, connection: LwdConnectionId) -> None:
+        with self._lock:
+            self._adopted.discard(connection)
+            self._hello_last.pop(connection, None)
+            self._business_last.pop(connection, None)
+            self._boot.pop(connection, None)
+            self._silent.discard(connection)
+        self._emit()
 
     # ------------------------------------------------------------------
     # Read-only query surface (the Protocol consumers depend on)
@@ -205,7 +222,7 @@ class LwdHeartbeatMonitor:
         """Whether one connection currently counts as alive."""
         return connection not in self.silent_routes(now)
 
-    def silent_clouds(self) -> frozenset[int]:
+    def silent_clouds(self) -> frozenset[int | str]:
         """Cloud-grained verdict for probe targeting."""
         with self._lock:
             return self._silent_clouds_locked()
@@ -230,8 +247,8 @@ class LwdHeartbeatMonitor:
                 activity[connection] = last
         return activity
 
-    def _silent_clouds_locked(self) -> frozenset[int]:
-        per_cloud: dict[int, list[bool]] = {}
+    def _silent_clouds_locked(self) -> frozenset[int | str]:
+        per_cloud: dict[int | str, list[bool]] = {}
         for connection in self._adopted:
             per_cloud.setdefault(connection.cloud_id, []).append(
                 connection in self._silent

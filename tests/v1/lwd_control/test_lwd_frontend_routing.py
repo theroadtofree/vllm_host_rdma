@@ -135,7 +135,6 @@ def _topology(
     else:
         links = [{"edge": i, "cloud": j} for i in range(edges) for j in range(clouds)]
     deployment: dict[str, Any] = {
-        "mode": 0,
         "scene": scene,
         "edges_num": edges,
         "clouds_num": clouds,

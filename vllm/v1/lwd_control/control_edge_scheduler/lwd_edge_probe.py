@@ -23,6 +23,7 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_client import (
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_probe_runtime import (
     LwdProbeRuntime,
 )
+from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import lwd_instance_identity
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import compute_processor_fingerprint
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import PROBE_HEADROOM_S, LwdProbeResult
 
@@ -72,7 +73,7 @@ class LwdProbeCompletion:
 class _InflightProbe:
     request: Any
     nonce: int
-    edge_id: int
+    edge_id: int | str
     media_items: tuple[_MediaIdentity, ...]
     future: Any = None
     connection_id: LwdConnectionId | None = None
@@ -92,7 +93,7 @@ class LwdEdgeProbeManager:
         self._inflight: dict[str, _InflightProbe] = {}
         self._nonce = 0
         self._clients: dict[tuple[int, int, int], LwdEdgePrefixClient] = {}
-        self._hash_sizes: dict[tuple[int, int], int] = {}
+        self._hash_sizes: dict[tuple[int | str, int], int] = {}
         self._processor_fingerprint: bytes | None = None
         self._tenant_key: bytes | None = None
         self._targets: dict[LwdConnectionId, str] = {}
@@ -103,10 +104,10 @@ class LwdEdgeProbeManager:
             self._targets[connection_id] = url.rstrip("/")
         self._health = LwdCloudHealthTracker(
             tuple((target.cloud_id, target.dp_idx) for target in self._targets),
-            edge_id=vllm_config.lwd_config.instance_id,
+            edge_id=lwd_instance_identity(vllm_config.lwd_config, 0),
         )
 
-    def set_silent_clouds(self, cloud_ids: frozenset[int]) -> None:
+    def set_silent_clouds(self, cloud_ids: frozenset[int | str]) -> None:
         """Verdict subscriber: mirror the cloud-grained liveness verdict
         into the health rotation. Called from the heartbeat monitor's single
         event exit point, on whichever thread detected the transition.
@@ -120,7 +121,7 @@ class LwdEdgeProbeManager:
             )
         )
 
-    def rotation(self) -> tuple[tuple[int, int], ...]:
+    def rotation(self) -> tuple[tuple[int | str, int], ...]:
         """Cloud-DP ids the health rotation may target (diagnostics)."""
         return self._health.targets
 
@@ -134,6 +135,15 @@ class LwdEdgeProbeManager:
         self._targets.setdefault(connection_id, url.rstrip("/"))
         self._health.add_target((connection_id.cloud_id, connection_id.dp_idx))
 
+    def unregister_connection(self, connection_id: LwdConnectionId) -> None:
+        self._targets.pop(connection_id, None)
+        key = (connection_id.cloud_id, connection_id.dp_idx)
+        self._hash_sizes.pop(key, None)
+        for client_key in tuple(self._clients):
+            if client_key[:2] == key:
+                self._clients.pop(client_key, None)
+        self._health.remove_target(key)
+
     @property
     def enabled(self) -> bool:
         coordination = self._vllm_config.lwd_config.coordination
@@ -146,10 +156,8 @@ class LwdEdgeProbeManager:
     def pending(self) -> bool:
         return bool(self._inflight) or not self._done.empty()
 
-    def _edge_id(self, request: Any) -> int:
-        if self._vllm_config.lwd_config.topology.deployment.scene == "edge_share":
-            return request.client_index
-        return self._vllm_config.lwd_config.instance_id
+    def _edge_id(self, request: Any) -> int | str:
+        return lwd_instance_identity(self._vllm_config.lwd_config, request.client_index)
 
     def _fingerprint(self) -> bytes:
         if self._processor_fingerprint is None:
@@ -202,7 +210,7 @@ class LwdEdgeProbeManager:
             if feature.modality == "image"
         )
 
-    def _visible_targets(self, edge_id: int) -> tuple[LwdConnectionId, ...]:
+    def _visible_targets(self, edge_id: int | str) -> tuple[LwdConnectionId, ...]:
         return tuple(target for target in self._targets if target.edge_id == edge_id)
 
     def _uses_prefix_hit(self, request: Any) -> bool:
@@ -214,7 +222,7 @@ class LwdEdgeProbeManager:
         )
 
     def _selected_targets(
-        self, request: Any, edge_id: int
+        self, request: Any, edge_id: int | str
     ) -> tuple[LwdConnectionId, ...]:
         visible = self._visible_targets(edge_id)
         allowed = {(target.cloud_id, target.dp_idx): target for target in visible}

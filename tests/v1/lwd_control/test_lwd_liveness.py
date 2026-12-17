@@ -105,6 +105,7 @@ def _edge_engine(
     # empty = every planned connection is serviceable (the pass-through shape).
     engine._lwd_runtime_connections = set()
     engine._lwd_serviceable_connections = set()
+    engine._lwd_rejection_reasons = {}
     engine.scheduler = _scheduler_stub(edge_share=edge_share, instance_id=instance_id)
     # Probe-manager stand-in: records the cloud-grained liveness pushes
     # (a fully silent cloud leaves probe targeting until recovery).
@@ -472,8 +473,10 @@ def test_entry_gate_rejects_before_the_probe_machinery(
     errored: list = []
     monkeypatch.setattr(
         engine,
-        "_send_error_outputs_to_client",
-        lambda ids, client_index: errored.append((ids, client_index)),
+        "_send_finish_outputs_to_client",
+        lambda ids, client_index, finish_reason, error: errored.append(
+            (ids, client_index, finish_reason, error)
+        ),
     )
     engine.scheduler = SimpleNamespace(
         _lwd_edge_id_of=lambda request: 0,
@@ -489,7 +492,15 @@ def test_entry_gate_rejects_before_the_probe_machinery(
         abort_immediately=False,
     )
     engine.add_request(request)
-    assert errored == [(["chatcmpl-x"], 0)]
+
+    assert len(errored) == 1
+    ids, client_index, finish_reason, error = errored[0]
+    assert ids == ["chatcmpl-x"]
+    assert client_index == 0
+    assert finish_reason.name == "ERROR"
+    assert error.code == "cloud_unavailable"
+    assert error.retryable is True
+    assert "silent routes" in error.message
 
 
 def test_abort_skips_the_cloud_notify_for_silent_connections(
@@ -506,6 +517,7 @@ def test_abort_skips_the_cloud_notify_for_silent_connections(
     engine: Any = object.__new__(LwdEdgeEngineCore)
     engine._lwd_probe_manager = SimpleNamespace(abort=lambda request_id: None)
     engine._lwd_probe_chains = {}
+    engine._lwd_rejection_reasons = {}
     engine._lwd_heartbeat = LwdHeartbeatMonitor(10.0, 1.0)
     engine._lwd_heartbeat._silent = {CONNECTION}
     sent: list = []

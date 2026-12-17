@@ -417,6 +417,35 @@ usage key = (canonical_request_id(edge_id, request_id), dp_idx, probe_nonce)
 
 不能因监听增多而只在 dp0 执行鉴权。
 
+### 6.6 不等 READY：speculative 准入
+
+Edge 在 probe 命中处直接 enqueue，不等云侧 READY。若等 READY，其产生（云 `add_request` → `reserve()`）和消费（Edge `handle_client_request`）都落在两个引擎线程的 step 边界上：prefix-on 压测中这段等待 P50 312 ms / P95 772 ms，而 `reserve_ms` 本身只有 0.1 ms，等的全是 step，且云 step 越长（miss 请求 1.5 s 的 prefill）它越长。因此 READY 从准入闸门变成纠偏回执：
+
+```mermaid
+sequenceDiagram
+    participant E as Edge
+    participant C as Cloud
+    E->>C: RequestNotify(prefix_hit_tokens=H, prefix_speculative=true)
+    Note over E: 立即以 num_computed_tokens=H−R enqueue（R=云公告的 prefix_replay_tokens）
+    E->>C: 首个 RangeNotify / UP 行从 H−R 起
+    C->>C: reserve() → H′
+    alt H′ > H
+        C->>C: 预约截到 H（多出的命中不用）
+    else H′ < H
+        C->>E: RefillNotify([H′−R, H−R))，请求进 refill gate
+    end
+    C->>E: READY(hit=有效命中, replay_start)
+    Note over E: 只记账；error → abort（云未 ADD）
+```
+
+不变量：
+
+- **stager floor = Edge 首个 chunk 的 offset**（云侧 host stage 以首个 chunk `seed_prefix`，refill 行必须落在 floor 之下且不能越过）。wire 上的 `prefix_hit_tokens` 是 probe 命中 H，`H − R` 才是 Edge 起点；native `_schedule_waiting` 会把预约命中回绕 `min(R, hit)` 作为批首行（`_mark_prefix_replay`），所以预约必须留在命中坐标上：H′ 大于 H 就把预约截到 H（`prefix/lwd_prefix_admission.py` 的 `lwd_truncate_to_edge_start`，批首行 H−R 与 Edge 首行重合），小于 H 就为 `[H′−R, H−R)` 发 refill（两端同减 R：起点补上批首行的回绕窗，终点接到 Edge 流）并把请求挡在 `_lwd_refill_gate` 外（`_lwd_refill` 通道复用重准入那套）；refill 行到齐后 stager 报 `refill_done`，floor 落到 H′−R，调度从 H′ 起。
+- **refill 不能是该请求的第一个 chunk**：否则 stager 会把 refill 的 offset 当成 embed 起点，`refill_done` 永远不发。Edge 在首个 RangeNotify 发出前收到 refill 时先扣住（`lwd_edge_defer_refill`），`lwd_edge_notify_range` 发完首块再放行。
+- 权威命中仍是云侧 `reserve()`；Edge 的 probe 命中只是起点预测，probe 多报 → refill 补齐，probe 少报 → 云截到预测值多算几个 block，`fail-closed` 不变：READY error/超时 → Edge 本地 abort（此时云未 ADD）。
+- 协议：`LwdRequestNotify.prefix_speculative`（边→云）、`LwdCloudParamsNotify.prefix_replay_tokens`（云→边，让两边的起点公式一致）；字段带默认值，旧消息可解；边云握手校验版本，不与忽略 speculative 标志的旧云混跑（旧云按老流程回 READY、不发 refill，请求会停在 stager）。
+- 观测：`[prefix] READY ... speculative=1` 带 `probe_hit`，`[LWD][prefix] speculative ... refilling rows [a, b)` / `reservation truncated` 记录每次纠偏。
+
 ## 7. 云侧监听与 Bridge 改造
 
 ### 7.1 进程和线程模型
@@ -455,7 +484,7 @@ listener(dp_idx)
 
 - `command_queues` 顺序继续与 cloud-local `dp_idx` 一致。
 - `event_queue` 继续共享，probe event 带 DP/probe key，usage event 带 canonical request ID、DP 和 nonce。
-- 每个 probe 命令携带统一 deadline；云 EngineCore 每轮最多处理 `probe_poll_budget` 条命令（默认 32，YAML 可配置为正整数），过期命令返回失败且不再 `peek`。本轮后仍有 backlog 时必须补自身 WAKEUP，不能丢弃未过期命令或依赖恰好还有旧唤醒。
+- 每个 probe 命令携带统一 deadline；引擎线程回退路径每轮最多处理 `probe_poll_budget` 条命令（默认 32，YAML 可配置为正整数），过期命令返回失败且不再 `peek`。本轮后仍有 backlog 时必须补自身 WAKEUP，不能丢弃未过期命令或依赖恰好还有旧唤醒。正常路径见 7.5，本路径只作回退。
 - 不为每个 listener 创建独立 EngineCore command queue，避免 EngineCore 多消费者。
 - listener 启动失败必须使云实例启动失败；不能只启动部分 DP 后仍宣称服务 ready。
 - 所有监听完成 bind 后再发布 ready；关闭时先停止接入，再取消 pending future，最后关闭 Bridge 和队列。
@@ -470,6 +499,38 @@ edge watchdog       = edge_probe_timeout + _WATCHDOG_HEADROOM_S
 ```
 
 N 个 DP 并发不能将总等待时间变成 N 倍。activate 的短响应预算必须同时覆盖 semaphore 排队、连接和响应头，不能只覆盖 HTTP 发出后的时间；usage SSE 不占候选 probe 并发额度。activate 到原生 ADD 成功前保留宽限期，ADD 后的 usage 等待覆盖真实推理时长，不再使用固定总超时；abort、重提、disconnect 和 close 负责取消未准入 drain 与 waiter。
+
+### 7.5 Probe 应答脱离 EngineCore step
+
+7.3 的轮询模型里，probe 命令要等 EngineCore 走到 `has_work()` / step 头部的轮询点才被 `peek`。一次长 prefill step 期间到达的 probe 全部排队：压测中 `engine_wait_ms` P95 ≈ 512 ms，而 `probe_ms` ≈ 0——等待的是引擎线程，不是查询。
+
+probe 查询读到的唯一可变状态是 `cached_block_hash_to_block` 的 key 集合，返回的 block 对象被 probe 丢弃。因此可以把"查命中"从引擎线程搬走，而不动引擎线程对 KV 状态的所有权：
+
+- **写侧（引擎线程）**：`BlockPool` 在 `_insert_block_hash` / `_remove_cached_block_hashes` / `reset_prefix_cache` 三处调用可选 listener（默认 `None`，上游行为不变），把 `(op, key)` 追加到有界 feed（`LwdPrefixIndexFeed`，容量 4096）。
+- **读侧（控制面 IO 线程，原 `lwd-ctrl-wake`）**：持有 key 集合的副本 `set`。收到 probe 命令先应用积压增量，再通过 coordinator 的浅拷贝视图计算 hit——视图里每个 single-type manager 的 `block_pool` 换成只读 facade（`get_cached_block` 查副本），`find_longest_cache_hit` 的真实代码原样运行，full/SWA/Mamba/hybrid 语义不复制。reply 直接放回 event queue；不再 WAKEUP，不再经过 `_lwd_coord_pending`。
+- **一致性**：probe 只是路由提示。RequestNotify 时的 `reserve()` 仍在引擎线程对 live map 重算并 pin：副本多报（刚淘汰的块）→ 更小 hit → 现有 refill；副本少报（刚缓存的块）→ 只损失一点命中。fail-closed 语义不变。
+- **失效与回退**：feed 溢出或 map reset 时副本标记失效，responder 拒绝回答，命令走 7.3 的引擎线程路径；引擎线程在下一个轮询点发布全量 key 快照（`snapshot_keys()`），副本应用后恢复。快照先入队再清溢出标志，responder 要么看到标志回退，要么看到快照追平，不会在陈旧副本上被放行。
+- **prefix caching 关闭**：adapter 恒返回 0 hit，不需要副本，responder 直接回答——placement-only / prefix-off 场景同样去掉 engine 等待。
+
+```mermaid
+sequenceDiagram
+    participant T as engine thread
+    participant F as feed（有界队列）
+    participant R as responder（原 lwd-ctrl-wake）
+    participant A as Cloud API 进程
+
+    T-->>F: cache insert/remove/reset → append(op, key)
+    A->>R: probe 命令（mp.Queue）
+    R->>F: drain 增量 → 副本 set
+    alt 副本有效
+        R->>R: coordinator 视图.find_longest_cache_hit（≈0 ms）
+        R-->>A: reply
+    else 溢出 / reset 待快照
+        R->>T: pending + WAKEUP（7.3 老路）
+        T->>T: 下一个轮询点 publish_snapshot(keys)
+    end
+    Note over T: RequestNotify → reserve() 仍在引擎线程权威重算
+```
 
 ## 8. 边侧运行态改造
 

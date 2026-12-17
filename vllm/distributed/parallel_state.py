@@ -25,10 +25,11 @@ If you only need to use the distributed environment without model/pipeline
 
 import contextlib
 import gc
+import os
 import pickle
 import weakref
 from collections import deque, namedtuple
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
@@ -508,7 +509,7 @@ class GroupCoordinator:
                 )
                 # a group with `gloo` backend, to allow direct coordination between
                 # processes through the CPU.
-                with suppress_stdout():
+                with gloo_fixport_tag(group_name, ranks), suppress_stdout():
                     cpu_group = torch.distributed.new_group(
                         ranks, backend="gloo", timeout=timeout
                     )
@@ -1864,6 +1865,13 @@ def init_distributed_environment(
         # Device comm: the topology supplies every side's global rank and the
         # shared world size, so the caller's per-instance args are replaced.
         world_size, rank, distributed_init_method = _lwd_world_args(config, rank)
+        # Pin the WORLD group's gloo listeners into this DP's fixport band for
+        # the preloaded bind shim: must run after the rank remap above (the
+        # caller's rank is instance-local) and before init_world_group below
+        # (the bind happens there). The shim reads the env lazily at bind()
+        # time, so exporting here is in time even though it preloaded at
+        # process start.
+        _export_lwd_gloo_fixport_env(config.lwd_config.topology, rank)
     elif (
         config is not None
         and config.parallel_config.distributed_executor_backend != "external_launcher"
@@ -2436,6 +2444,46 @@ def _lwd_world_args(vllm_config: "VllmConfig", rank: int) -> tuple[int, int, str
     if world_size is None:
         raise ValueError("[LWD] hccl_world_size is required for LWD device comm")
     return (world_size, dp_ranks[rank], distributed_init_method)
+
+
+def _export_lwd_gloo_fixport_env(topology: "Any", rank: int) -> None:
+    """Export the LWD gloo fixport band of ``rank``'s DP for the bind shim.
+
+    Called with the remapped GLOBAL rank inside init_distributed_environment
+    (LWD device comm only); host comm resolves None and exports nothing,
+    leaving the preloaded shim fully bypassed.
+    """
+    band = topology.gloo_fixport_of_rank(rank)
+    if band is None:
+        return
+    base, span = band
+    os.environ["GLOO_FIXPORT_BASE"] = str(base)
+    os.environ["GLOO_FIXPORT_SPAN"] = str(span)
+    logger.info(
+        "[lwd-gloofix] rank=%d world gloo band [%d, %d) from topology",
+        rank,
+        base,
+        base + span,
+    )
+
+
+@contextlib.contextmanager
+def gloo_fixport_tag(group_name: str, ranks: Any) -> Iterator[None]:
+    """Label the gloo new_group built inside for the preloaded bind shim.
+
+    Platform-independent (nothing here touches any accelerator): the shim
+    reads GLOO_FIXPORT_TAG at bind() time and pins only the WORLD group's
+    listener into the topology's fixport band. new_group constructs the
+    gloo listener synchronously, so the value read at bind() time names
+    exactly this group; the env is removed afterwards so a later bind can
+    never inherit a stale label. Deployments without the shim pay one
+    env-set per group, which is free.
+    """
+    os.environ["GLOO_FIXPORT_TAG"] = f"{group_name}:{list(ranks)}"
+    try:
+        yield
+    finally:
+        os.environ.pop("GLOO_FIXPORT_TAG", None)
 
 
 def _lwd_initialize_model_parallel(

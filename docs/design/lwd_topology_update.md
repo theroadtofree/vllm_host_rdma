@@ -420,9 +420,10 @@ messages.
 | R3 | links are addition-only | a swap of realized links is a change |
 | R4 | the addition shape is the scene's: **edge_share** adds whole instance pairs (2026-11-18 review decision) and a new link may not cross old and new instances (one-to-one); **lwd_cluster** adds either role — edge and/or cloud — from any starting shape (one-edge-one-cloud grows to 2E1C or 1E2C alike) and relies on standard full-mesh validation | each scene's "who joins the running process" differs; edge_share needs the pointed no-cross check, the full-mesh family needs none beyond standard validation |
 
-Ids are append-only by construction: layout validation requires instance
-ids unique and contiguous from 0, so a valid addition can only append the
-next id.
+Existing instance IDs are addition-only: realized instances cannot be removed or
+renumbered. In host-comm `lwd_cluster`, additions may use any unused
+non-negative ID, including one smaller than every existing ID. Other layouts
+retain the zero-based contiguous instance-ID contract.
 
 ## 9. Interface
 
@@ -483,8 +484,9 @@ path, deepcopy), edge_share pair additions, shared-cloud edge additions
 (including one-edge-one-cloud growing to 2E1C), scene change
 rejection, frozen deployment / feature_ctrl, qos exemption,
 strict R2 with no retired-field exemption, existing instance and
-coordination modification, shrink, link swap, id gap at parse, frontend
-digest stability, and parse-before-diff ordering.
+coordination modification, shrink, link swap, sparse host-cluster IDs and
+non-append ID addition, id gap rejection in layouts that retain contiguity,
+frontend digest stability, and parse-before-diff ordering.
 
 `tests/v1/lwd_control/test_lwd_topology_watch.py` — the shared-edge watch
 chain (detect/apply/replay/refusal/gate/watcher-thread/role-gate), the

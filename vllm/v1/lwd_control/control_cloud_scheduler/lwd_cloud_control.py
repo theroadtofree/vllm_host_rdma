@@ -20,16 +20,24 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import AsyncIterator, Mapping
+import uuid
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
+from functools import partial
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from vllm.logger import init_logger
-from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import wrap_req_id
+from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_probe_answer import (
+    lwd_answer_probe,
+)
+from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import (
+    parse_lwd_identity_header,
+    wrap_req_id,
+)
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
     compute_processor_fingerprint,
     mm_abi_header_value,
@@ -74,7 +82,12 @@ class _LwdUsageRegistration:
 class LwdCloudControlBridge:
     """Dispatch direct-DP probe and winner usage events to asyncio futures."""
 
-    def __init__(self, command_queue: Any, event_queue: Any) -> None:
+    def __init__(
+        self,
+        command_queue: Any,
+        event_queue: Any,
+        membership_reporter: Any | None = None,
+    ) -> None:
         if isinstance(command_queue, (list, tuple)):
             self._command_queues = list(command_queue)
         else:
@@ -82,6 +95,7 @@ class LwdCloudControlBridge:
         if not self._command_queues:
             raise ValueError("cloud control requires at least one command queue")
         self._event_queue = event_queue
+        self._membership_reporter = membership_reporter
         self._probe_futures: dict[str, tuple[int, asyncio.Future[LwdProbeResult]]] = {}
         self._usage_futures: dict[str, _LwdUsageRegistration] = {}
         self._prefix_nonce = 0
@@ -93,11 +107,15 @@ class LwdCloudControlBridge:
         )
 
     def start(self) -> None:
+        if self._membership_reporter is not None:
+            self._membership_reporter.start()
         self._dispatch_thread.start()
 
     def close(self) -> None:
         """Stop dispatching and fail all pending futures."""
         self._closed = True
+        if self._membership_reporter is not None:
+            self._membership_reporter.close()
         with self._lock:
             pending = [future for _, future in self._probe_futures.values()] + [
                 registration.future for registration in self._usage_futures.values()
@@ -299,6 +317,13 @@ class LwdCloudControlBridge:
             except queue.Empty:
                 continue
             kind = event.get("type")
+            if kind in (
+                "membership_ready",
+                "membership_released",
+                "membership_timeout",
+            ):
+                self._submit_membership_report(event)
+                continue
             request_id = event.get("request_id")
             with self._lock:
                 if kind == "probe":
@@ -325,6 +350,41 @@ class LwdCloudControlBridge:
             except RuntimeError:
                 logger.info("[LWD][ctrl] dispatch stopping: loop closed")
                 return
+
+    def _submit_membership_report(self, event: dict[str, Any]) -> None:
+        kind = event.get("type")
+        request = event.get("request")
+        dp_idx = event.get("dp_idx")
+        if (
+            kind
+            not in (
+                "membership_ready",
+                "membership_released",
+                "membership_timeout",
+            )
+            or not isinstance(dp_idx, int)
+            or isinstance(dp_idx, bool)
+            or not 0 <= dp_idx < len(self._command_queues)
+            or request is None
+        ):
+            logger.error("[LWD][ctrl] invalid membership event: %r", event)
+            return
+        try:
+            if self._membership_reporter is None:
+                raise RuntimeError("membership reporter is not configured")
+            self._membership_reporter.submit(kind, request, dp_idx)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[LWD][ctrl] membership report submission failed: %s", exc)
+            self._command_queues[dp_idx].put(
+                {
+                    "type": "membership_report_result",
+                    "kind": kind,
+                    "request": request,
+                    "dp_idx": dp_idx,
+                    "ok": False,
+                    "error": str(exc),
+                }
+            )
 
     def _deliver_event(self, event: dict[str, Any]) -> None:
         """Settle futures only on the event-loop thread."""
@@ -376,17 +436,20 @@ class LwdCloudControlBridge:
 
 
 class LwdCloudControlProcessor:
-    """Child-side non-blocking command poll using read-only prefix peeks."""
+    """Engine-thread fallback: non-blocking poll answering probes on the
+    engine thread (see ``prefix.lwd_probe_responder`` for the off-thread path)."""
 
     def __init__(
         self,
         pending_queue: Any,
         event_queue: Any,
         poll_budget: int = _CLOUD_PROBE_POLL_BUDGET,
+        membership_handler: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._pending_queue = pending_queue
         self._event_queue = event_queue
         self._poll_budget = poll_budget
+        self._membership_handler = membership_handler
 
     def poll(self, coordinator: Any) -> int:
         consumed = 0
@@ -397,49 +460,10 @@ class LwdCloudControlProcessor:
                 break
             consumed += 1
             if command.get("type") != "probe":
+                if self._membership_handler is not None:
+                    self._membership_handler(command)
                 continue
-            manifest: LwdPrefixManifest = command["manifest"]
-            reply_key = command["reply_key"]
-            engine_index = command["engine_index"]
-            t_take = time.monotonic()
-            t_cmd = command.get("t_cmd")
-            cmd_wait_ms = (t_take - t_cmd) * 1000.0 if t_cmd is not None else -1.0
-            deadline = command.get("deadline")
-            if deadline is not None and t_take >= deadline:
-                event = {
-                    "type": "probe",
-                    "request_id": reply_key,
-                    "engine_index": engine_index,
-                    "ok": False,
-                    "error": "probe command expired",
-                }
-            else:
-                try:
-                    result = coordinator.peek(manifest)
-                    logger.info(
-                        "[LWD][perf][cloud] probe_consumed req=%s "
-                        "cmd_wait_ms=%.1f probe_ms=%.1f",
-                        manifest.request_id,
-                        cmd_wait_ms,
-                        (time.monotonic() - t_take) * 1000.0,
-                    )
-                    event = {
-                        "type": "probe",
-                        "request_id": reply_key,
-                        "engine_index": engine_index,
-                        "ok": True,
-                        "result": result,
-                    }
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("[LWD][ctrl] probe failed")
-                    event = {
-                        "type": "probe",
-                        "request_id": reply_key,
-                        "engine_index": engine_index,
-                        "ok": False,
-                        "error": str(exc),
-                    }
-            self._event_queue.put(event)
+            self._event_queue.put(lwd_answer_probe(command, coordinator))
         return consumed
 
 
@@ -482,18 +506,40 @@ def _required_decimal_header(headers: Mapping[str, str], name: str) -> int:
     return int(value)
 
 
+def _required_identity_header(
+    headers: Mapping[str, str], name: str, *, named: bool
+) -> int | str:
+    value = headers.get(name.lower())
+    if value is None:
+        raise ValueError(f"missing required header {name}")
+    return parse_lwd_identity_header(value, named=named)
+
+
+def _validate_cloud_dp_identity(
+    cloud_id: int | str, dp_idx: int, *, named_identities: bool
+) -> None:
+    if dp_idx < 0:
+        raise ValueError("dp_idx must be non-negative")
+    if named_identities:
+        if not isinstance(cloud_id, str):
+            raise ValueError("named cloud_id must be a string")
+        parse_lwd_identity_header(cloud_id, named=True)
+    elif not isinstance(cloud_id, int) or cloud_id < 0:
+        raise ValueError("cloud_id must be a non-negative integer")
+
+
 def create_lwd_cloud_control_app(
     bridge: LwdCloudControlBridge,
-    cloud_id: int,
+    cloud_id: int | str,
     dp_idx: int,
     processor_fingerprint: bytes | None = None,
     *,
     enforce_mm_abi_match: bool = True,
     probe_timeout: float = 25.0,
+    named_identities: bool = False,
 ) -> Any:
     """Build one fixed-DP app with short probe and activate/usage routes."""
-    if cloud_id < 0 or dp_idx < 0:
-        raise ValueError("cloud_id and dp_idx must be non-negative")
+    _validate_cloud_dp_identity(cloud_id, dp_idx, named_identities=named_identities)
     app = FastAPI()
     expected_mm_abi = (
         mm_abi_header_value(processor_fingerprint)
@@ -521,15 +567,18 @@ def create_lwd_cloud_control_app(
             parse_headers[HEADER_PROTOCOL] = PROTOCOL_VERSION
         manifest = LwdPrefixManifest.from_openai_request(parse_headers, body)
         headers_lc = {k.lower(): v for k, v in headers.items()}
-        edge_id = _required_decimal_header(headers_lc, HEADER_EDGE_ID)
+        edge_id = _required_identity_header(
+            headers_lc, HEADER_EDGE_ID, named=named_identities
+        )
         probe_nonce = _required_decimal_header(headers_lc, HEADER_PROBE_NONCE)
-        for name, expected in (
-            (HEADER_CLOUD_ID, cloud_id),
-            (HEADER_ENGINE_INDEX, dp_idx),
-        ):
-            actual = _required_decimal_header(headers_lc, name)
-            if actual != expected:
-                raise ValueError(f"{name} does not match this DP listener")
+        actual_cloud_id = _required_identity_header(
+            headers_lc, HEADER_CLOUD_ID, named=named_identities
+        )
+        if actual_cloud_id != cloud_id:
+            raise ValueError(f"{HEADER_CLOUD_ID} does not match this DP listener")
+        actual_dp_idx = _required_decimal_header(headers_lc, HEADER_ENGINE_INDEX)
+        if actual_dp_idx != dp_idx:
+            raise ValueError(f"{HEADER_ENGINE_INDEX} does not match this DP listener")
         display_request_id = manifest.request_id
         manifest = dataclass_replace(
             manifest, request_id=wrap_req_id(edge_id, display_request_id)
@@ -662,10 +711,60 @@ def _bind_control_sockets(host: str, cloud_dps: Any) -> list[socket.socket]:
     return sockets
 
 
+@dataclass
+class LwdCloudControlHandle:
+    command_queues: list[Any]
+    event_queue: Any
+    startup: Any | None = None
+
+    def __iter__(self) -> Iterator[Any]:
+        # Preserve the original two-value unpacking API for static deployments.
+        yield self.command_queues
+        yield self.event_queue
+
+
+def _dynamic_cloud(vllm_config: Any) -> tuple[Any | None, Any | None]:
+    lwd_config = vllm_config.lwd_config
+    parallel_config = vllm_config.parallel_config
+    if not lwd_config.topology.dynamic_membership:
+        return None, None
+    from vllm.v1.lwd_control.lwd_dynamic_membership import (
+        LwdCloudDescriptor,
+        LwdCloudStartup,
+        LwdDPEndpoint,
+        LwdLocalCloud,
+    )
+
+    topology = lwd_config.topology
+    name = lwd_config.instance.name
+    assert name is not None
+    fingerprint = compute_processor_fingerprint(vllm_config.model_config)
+    descriptor = LwdCloudDescriptor(
+        protocol_version=1,
+        cloud_name=name,
+        boot_id=uuid.uuid4().hex,
+        config_revision=topology.digest,
+        coord_addr=topology.dp[0].addr,
+        coord_port=topology.dp[0].coord_port,
+        capability_digest=f"{topology.digest}:{fingerprint.hex()}",
+        dp=tuple(
+            LwdDPEndpoint(dp.dp_idx, dp.addr, dp.ctrl_port, dp.data_port)
+            for dp in topology.dp
+        ),
+    )
+    cloud = LwdLocalCloud(descriptor)
+    startup = (
+        LwdCloudStartup(cloud, range(len(topology.dp)))
+        if parallel_config.data_parallel_rank == 0
+        else None
+    )
+    return cloud, startup
+
+
 def start_lwd_cloud_control_server(
     vllm_config: Any,
-) -> tuple[list[Any] | None, Any | None]:
-    """Start all DP listeners on one loop, or fail the cloud startup."""
+) -> LwdCloudControlHandle | tuple[None, None]:
+    """Start local DP listeners on one loop, or fail the cloud startup."""
     lwd_config = getattr(vllm_config, "lwd_config", None)
     if lwd_config is None:
         return None, None
@@ -679,16 +778,52 @@ def start_lwd_cloud_control_server(
     for queue_idx, dp in enumerate(cloud_dps):
         if dp.dp_idx != queue_idx:
             raise ValueError("cloud DP indices must be contiguous and zero-based")
-    sockets = _bind_control_sockets(coord_cfg.listen_host, cloud_dps)
+    from vllm.v1.lwd_control.lwd_dynamic_membership import (
+        lwd_local_dps,
+        mount_lwd_dynamic_membership,
+    )
+
+    parallel_config = vllm_config.parallel_config
+    local_dps = lwd_local_dps(
+        cloud_dps,
+        parallel_config.data_parallel_rank,
+        parallel_config.data_parallel_size_local,
+    )
+    sockets = _bind_control_sockets(coord_cfg.listen_host, local_dps)
+    dynamic_cloud, dynamic_startup = _dynamic_cloud(vllm_config)
 
     import uvicorn
 
     from vllm.utils.system_utils import get_mp_context
+    from vllm.v1.lwd_control.lwd_dynamic_membership import lwd_post_json
+    from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_membership_reporter import (
+        LwdMembershipReporter,
+        LwdMembershipReportRouter,
+    )
 
     mp_ctx = get_mp_context()
     command_queues = [mp_ctx.Queue() for _ in cloud_dps]
     event_queue = mp_ctx.Queue()
-    bridge = LwdCloudControlBridge(command_queues, event_queue)
+    report_router = None
+    membership_reporter = None
+    if dynamic_cloud is not None:
+        report_router = LwdMembershipReportRouter(
+            dynamic_cloud,
+            dynamic_cloud.descriptor.coord_addr,
+            dynamic_cloud.descriptor.coord_port,
+            coord_cfg.connect_timeout,
+            lwd_post_json,
+        )
+
+        def complete_report(command: dict[str, Any]) -> None:
+            command_queues[command["dp_idx"]].put(command)
+
+        membership_reporter = LwdMembershipReporter(
+            report_router.submit, complete_report
+        )
+    bridge = LwdCloudControlBridge(
+        command_queues, event_queue, membership_reporter=membership_reporter
+    )
     bridge.start()
     cloud_probe_timeout = max(coord_cfg.probe_timeout - PROBE_HEADROOM_S, 1.0)
     fingerprint = compute_processor_fingerprint(vllm_config.model_config)
@@ -700,16 +835,58 @@ def start_lwd_cloud_control_server(
         )
 
         app_factory = create_lwd_gateway_control_app
+
+    local_dp_indices = {dp.dp_idx for dp in local_dps}
+
+    def forward_dynamic(command_type: str, request: Any) -> None:
+        for dp in cloud_dps:
+            command = {"type": command_type, "request": request}
+            if dp.dp_idx in local_dp_indices:
+                command_queues[dp.dp_idx].put(command)
+            else:
+                lwd_post_json(
+                    dp.addr,
+                    dp.coord_port,
+                    f"/v1/lwd/internal/connections/{command_type.removeprefix('membership_')}",
+                    request.to_dict(),
+                    coord_cfg.connect_timeout,
+                )
+
+    def enqueue_dynamic(dp_idx: int, command_type: str, request: Any) -> None:
+        command_queues[dp_idx].put({"type": command_type, "request": request})
+
+    def handle_dynamic(dp_idx: int, command_type: str, request: Any) -> None:
+        if dp_idx == 0:
+            forward_dynamic(command_type, request)
+        else:
+            enqueue_dynamic(dp_idx, command_type, request)
+
     servers = []
-    for dp in cloud_dps:
+    for dp in local_dps:
         app = app_factory(
             bridge,
-            lwd_config.instance.id,
+            (
+                lwd_config.instance.name
+                if lwd_config.topology.dynamic_membership
+                else lwd_config.instance.id
+            ),
             dp.dp_idx,
             fingerprint,
             enforce_mm_abi_match=coord_cfg.enforce_mm_abi_match,
             probe_timeout=cloud_probe_timeout,
+            named_identities=lwd_config.topology.dynamic_membership,
         )
+        if dynamic_cloud is not None:
+            assert report_router is not None
+            mount_lwd_dynamic_membership(
+                app,
+                dynamic_cloud,
+                dp_idx=dp.dp_idx,
+                on_prepare=partial(handle_dynamic, dp.dp_idx, "prepare"),
+                on_release=partial(handle_dynamic, dp.dp_idx, "release"),
+                on_ready=partial(report_router.submit, "membership_ready"),
+                on_released=partial(report_router.submit, "membership_released"),
+            )
         servers.append(uvicorn.Server(uvicorn.Config(app, log_level="warning")))
 
     loop = asyncio.new_event_loop()
@@ -788,9 +965,9 @@ def start_lwd_cloud_control_server(
     logger.info(
         "[LWD] cloud control HTTP ready on %s ports=%s cloud_id=%s dp_size=%d mode=%s",
         coord_cfg.listen_host,
-        [dp.coord_port for dp in cloud_dps],
-        lwd_config.instance.id,
-        len(cloud_dps),
+        [dp.coord_port for dp in local_dps],
+        lwd_config.instance.name or lwd_config.instance.id,
+        len(local_dps),
         mode,
     )
-    return command_queues, event_queue
+    return LwdCloudControlHandle(command_queues, event_queue, dynamic_startup)

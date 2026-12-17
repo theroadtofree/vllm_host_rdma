@@ -387,6 +387,10 @@ class LwdBaseUcxChannelIo:
         if self._send_thread is not None:
             self._sq.put(None)
             self._send_thread.join(timeout=timeout)
+            if self._send_thread.is_alive():
+                raise TimeoutError(
+                    f"{self.tag}: sender thread still running after {timeout}s shutdown"
+                )
         self._ch.close(timeout=timeout)
         with self._skip_lock:
             self._skip_armed.clear()

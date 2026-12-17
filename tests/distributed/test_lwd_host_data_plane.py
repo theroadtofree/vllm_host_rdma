@@ -256,9 +256,7 @@ def test_runtime_cloud_build_reuses_the_shared_listener(
     monkeypatch.setattr(lwd_host_channels, "_CACHED_PLAN", plan)
     monkeypatch.setattr(lwd_host_channels, "_UCX_CHANNELS_INITIALIZED", True)
     monkeypatch.setattr(lwd_host_channels, "_UCX_IOS", {})
-    monkeypatch.setattr(
-        lwd_host_channels, "_UCX_LISTENERS", {("uct", 0, 0): listener}
-    )
+    monkeypatch.setattr(lwd_host_channels, "_UCX_LISTENERS", {("uct", 0, 0): listener})
     monkeypatch.setattr(lwd_host_channels, "_ALLOCATED_MB", 0)
     monkeypatch.setattr(
         lwd_host_channels,

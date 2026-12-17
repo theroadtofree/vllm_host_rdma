@@ -76,6 +76,9 @@ class LwdCloudInputAssembler:
         self._window_device: list[torch.Tensor] | None = None
         self._window_flip = 0
         self._window_used_events: list[torch.cuda.Event | None] = [None, None]
+        # Req-state rows the previous step's lookahead copy wrote. They are the
+        # only rows that can go stale, so a decode step clears none of them.
+        self._lookahead_rows: set[int] = set()
 
     def bind_prompt_stage(
         self,
@@ -112,13 +115,20 @@ class LwdCloudInputAssembler:
         inputs_embeds: torch.Tensor,
         next_prompt_embeds: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        plan: list[LwdPromptWindow] | None = None,
     ) -> None:
         del input_ids
-        for req_state_idx in view.idx_mapping_np:
-            if req_state_idx >= 0:
-                next_prompt_embeds[int(req_state_idx)].zero_()
+        if plan is None:
+            plan = self.prompt_plan(view)
+        # Drop the lookahead rows written last step: a request whose prompt
+        # window is gone never overwrites its row again. Only those rows can be
+        # stale, so a decode step clears nothing instead of one kernel launch
+        # per request.
+        for req_state_idx in self._lookahead_rows:
+            next_prompt_embeds[req_state_idx].zero_()
+        self._lookahead_rows.clear()
         grouped: dict[LwdConnectionId, list[LwdPromptWindow]] = {}
-        for window in self._prompt_plan(view):
+        for window in plan:
             connection = self._request_connection(window.req_id)
             grouped.setdefault(connection, []).append(window)
         for connection in sorted(grouped):
@@ -127,7 +137,8 @@ class LwdCloudInputAssembler:
             self._broadcast_lookahead(plan, next_prompt_embeds, view, connection)
             self._inject_window(staged, view, inputs_embeds)
 
-    def _prompt_plan(self, view: LwdCloudBatchView) -> list[LwdPromptWindow]:
+    def prompt_plan(self, view: LwdCloudBatchView) -> list[LwdPromptWindow]:
+        """Prompt rows this step takes from the remote window, per request."""
         plan: list[LwdPromptWindow] = []
         for index, req_id in enumerate(view.req_ids):
             if view.idx_mapping_np[index] < 0:
@@ -275,6 +286,7 @@ class LwdCloudInputAssembler:
                 request.host[host_start : host_start + self.hidden_size],
                 non_blocking=True,
             )
+            self._lookahead_rows.add(req_state_idx)
 
     def _broadcast_lookahead(
         self,

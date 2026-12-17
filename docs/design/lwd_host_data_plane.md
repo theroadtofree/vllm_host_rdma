@@ -17,7 +17,6 @@ The default LWD data plane (see [lwd_data_plane.md](lwd_data_plane.md)) runs ins
 
 ```yaml
 deployment:
-  mode: 0
   scene: lwd_cluster
   edges_num: 1
   clouds_num: 1
@@ -54,6 +53,8 @@ schema and a multi-edge example.
 | `deployment.data_plane_host.deployment` | `in_process` = transport inside each engine; `sidecar` = one transport daemon per host |
 | `dp[].data_port` | Cloud-only, required on every cloud DP in host mode; the edge never listens |
 | `deployment.hccl_world_size`, `dp[].ranks` | Must be omitted in host mode |
+
+For `scene: lwd_cluster` with host comm, `edges[].id` and `clouds[].id` are opaque non-negative identities: each role requires uniqueness, but IDs may start anywhere, contain gaps and appear in any YAML order. `instance_links` and each launch's `lwd_config.instance_id` reference these literal IDs. Other scenes and device comm retain the zero-based contiguous instance-ID contract. The `dp_idx` numbering rules are unchanged.
 
 `submit_wait_ready_s` is not a YAML field. The bounded submit-time reconnect wait is fixed by the code constant `LWD_SUBMIT_WAIT_READY_S = 5.0` in the vllm-ascend host-channel wiring and passed only to the internal `LwdNpuUcxChannelIoConfig`.
 

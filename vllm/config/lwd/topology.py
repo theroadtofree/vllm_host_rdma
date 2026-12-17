@@ -7,7 +7,7 @@ import json
 from collections.abc import Hashable
 from dataclasses import asdict
 from hashlib import sha256
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -147,47 +147,74 @@ registration authority all derive through it), NOT at config time —
 the yaml may describe larger plans."""
 
 
+LWD_GLOO_FIXPORT_BASE_DEFAULT = 40000
+"""Default base of a gloo fixport band (device comm): the first band on
+an address starts here; every further DP on the same address advances by
+its own span (see ``LwdTopology.gloo_fixport_of_rank``)."""
+
+
+@dataclass(frozen=True, config=ConfigDict(extra="forbid"))
+class LwdDiscovery:
+    cloud_cidrs: Annotated[tuple[LwdString, ...], Field(min_length=1)]
+    coord_ports: Annotated[tuple[LwdPort, ...], Field(min_length=1, max_length=16)] = (
+        tuple(range(18000, 18016))
+    )
+    max_addresses: Annotated[int, Field(strict=True, ge=1)] = 1024
+    connect_concurrency: Annotated[int, Field(strict=True, ge=1)] = 32
+    connect_timeout: LwdPositiveSeconds = 0.5
+    scan_interval_s: LwdPositiveSeconds = 5.0
+    missing_retry_max_seconds: LwdPositiveSeconds = 60.0
+    remove_missing_after_s: LwdPositiveSeconds = 60.0
+
+    @model_validator(mode="after")
+    def validate_targets(self) -> "LwdDiscovery":
+        addresses = sum(
+            max(ip_network(cidr, strict=False).num_addresses - 2, 1)
+            for cidr in self.cloud_cidrs
+        )
+        if addresses > self.max_addresses:
+            raise ValueError("[LWD] discovery exceeds max_addresses")
+        if len(set(self.coord_ports)) != len(self.coord_ports):
+            raise ValueError("[LWD] discovery.coord_ports must be unique")
+        return self
+
+
 @dataclass(frozen=True, config=ConfigDict(extra="forbid"))
 class LwdDeployment:
-    mode: Annotated[int, Field(strict=True, ge=0, le=0)]
     scene: Literal["edge_share", "lwd_cluster"]
-    """Deployment shape. "edge_share" is the structural exception (edge
-    instances share one rank allocation and links are one-to-one);
-    "lwd_cluster" is the one full-mesh family, whose logical shape
-    (edge/cloud counts) is derived from the instance lists, not constrained
-    by the label."""
-    edges_num: LwdCount
-    clouds_num: LwdCount
+    """Static layouts contain a complete inventory; dynamic layouts contain only
+    the local instance and discover cloud endpoints before serving requests."""
+    edges_num: Annotated[int, Field(strict=True, ge=0)] = 0
+    clouds_num: Annotated[int, Field(strict=True, ge=0)] = 0
+    dynamic_membership: StrictBool = False
     hccl_world_size: LwdCount | None = None
     data_plane_comm: Literal["device", "host"] = "device"
     data_plane_host: LwdHostDataPlane | None = None
-    """Host-comm settings block, required when ``data_plane_comm: host``
-    and omitted otherwise — the extension point for future host-plane
-    properties."""
     api_bind_base_port: Annotated[int, Field(strict=True, ge=1024, le=65520)] = (
         LWD_API_BIND_BASE_PORT_DEFAULT
     )
-    """Base of the reserved edge_share engine IO port band. Attach
-    frontend ``idx`` binds ``base + 2*idx`` (input ROUTER) and ``+1``
-    (output PULL); the whole band ``[base, base + 2*8 - 1]`` is reserved
-    for up to ``LWD_API_MAX_FRONTENDS`` frontends, so deployment ports
-    (``--port``, master/registration ports) must stay out of it. The
-    fixed derivation is what makes a frontend restart rebind the SAME
-    ports, letting the running engine's DEALER/PUSH reconnect
-    transparently. Only meaningful — and only configurable — for
-    ``scene: edge_share``."""
 
     @model_validator(mode="after")
-    def _validate_api_bind_base_port(self) -> "LwdDeployment":
+    def validate_shape(self) -> "LwdDeployment":
         if (
             self.scene != "edge_share"
             and self.api_bind_base_port != LWD_API_BIND_BASE_PORT_DEFAULT
         ):
             raise ValueError(
                 "[LWD] deployment.api_bind_base_port is an edge_share "
-                f"setting and must not be configured for scene="
-                f"{self.scene!r}"
+                f"setting and must not be configured for scene={self.scene!r}"
             )
+        if self.dynamic_membership and (
+            self.scene != "lwd_cluster"
+            or self.data_plane_comm != "host"
+            or self.data_plane_host is None
+            or self.data_plane_host.deployment != "in_process"
+        ):
+            raise ValueError(
+                "[LWD] dynamic_membership requires lwd_cluster host in_process"
+            )
+        if not self.dynamic_membership and (self.edges_num < 1 or self.clouds_num < 1):
+            raise ValueError("[LWD] static deployment instance counts must be positive")
         return self
 
 
@@ -282,6 +309,9 @@ class LwdControlPlaneConfig:
     handshake_timeout_s: LwdPositiveSeconds = 1800.0
     """Seconds an edge waits for its cloud; must cover a full cloud engine
     startup (weights, KV cache, graph capture)."""
+    peer_liveness_timeout_s: LwdPositiveSeconds = 15.0
+    """Seconds without an authenticated frame before a cloud DP drains one
+    dynamic edge. Independent of the long startup handshake timeout."""
 
 
 @dataclass(frozen=True, config=ConfigDict(extra="forbid"))
@@ -343,6 +373,15 @@ class LwdDP:
     port differs from coord_port; multiple DPs may share a gateway URL."""
     peer_state_port: LwdPort | None = None
     """Base watchdog state port; required on edges for peer collection."""
+    gloo_fixport_base: LwdPort | None = None
+    """Base of this DP's gloo fixport band, device comm only: the preloaded
+    bind shim pins the WORLD group's gloo listeners of this DP's workers
+    into ``[base, base + span)`` so the edge-cloud firewall opens just that
+    band. Default resolves from the topology — see
+    ``LwdTopology.gloo_fixport_of_rank``; must be omitted in host comm."""
+    gloo_fixport_span: Annotated[int, Field(strict=True, ge=1, le=65535)] | None = None
+    """Size of this DP's gloo fixport band; defaults to this DP's rank
+    count (one WORLD listener per worker process)."""
 
     @model_validator(mode="after")
     def normalize_coord_url(self) -> "LwdDP":
@@ -398,6 +437,10 @@ class LwdInstance:
     id: LwdId
     dp: Annotated[tuple[LwdDP, ...], Field(min_length=1)]
     coordination: LwdCoordination | None = None
+    name: (
+        Annotated[StrictStr, Field(pattern=r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\z")]
+        | None
+    ) = None
     api: LwdApi | None = None
     """Frontend attach endpoints of this instance. ``rpc_port`` makes this
     instance the engine primary that accepts the frontends of the instances
@@ -424,8 +467,8 @@ class LwdLink:
 class LwdConnectionId:
     """Stable identity of one edge -> cloud DP/engine connection."""
 
-    edge_id: int
-    cloud_id: int
+    edge_id: int | str
+    cloud_id: int | str
     dp_idx: int
 
 
@@ -458,8 +501,6 @@ class LwdGateway:
 
     @model_validator(mode="after")
     def validate_url(self) -> "LwdGateway":
-        if self.enabled and self.url is None:
-            raise ValueError("[LWD] enabled gateway requires a URL")
         if self.url is None:
             return self
         value = self.url
@@ -489,23 +530,24 @@ class LwdGateway:
 class LwdTopology:
     deployment: LwdDeployment
     feature_ctrl: LwdFeatures
-    edges: Annotated[tuple[LwdInstance, ...], Field(min_length=1)]
-    clouds: Annotated[tuple[LwdInstance, ...], Field(min_length=1)]
+    edges: tuple[LwdInstance, ...] = ()
+    clouds: tuple[LwdInstance, ...] = ()
+    name: (
+        Annotated[StrictStr, Field(pattern=r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\z")]
+        | None
+    ) = None
+    dp: tuple[LwdDP, ...] | None = None
+    coordination: LwdCoordination | None = None
+    discovery: LwdDiscovery | None = None
     gateway: LwdGateway = Field(default_factory=LwdGateway)
-    instance_links: Annotated[tuple[LwdLink, ...], Field(min_length=1)] | None = None
+    instance_links: tuple[LwdLink, ...] | None = None
     qos: LwdQoS | None = None
     control_plane: LwdControlPlaneConfig = Field(default_factory=LwdControlPlaneConfig)
     observability: LwdObservabilityConfig = Field(
         default_factory=LwdObservabilityConfig
     )
     digest: str = Field(default="", init=False)
-    """First 16 hex characters of the canonical topology SHA-256 digest."""
     frontend_digest: str = Field(default="", init=False)
-    """First 16 hex of the canonical SHA-256 over everything EXCEPT the
-    instance inventory (edges, clouds, links and the instance-count
-    declarations): the subset every attached frontend must match. An
-    elastic addition changes only the inventory, so this digest stays
-    stable across increments while ``digest`` moves with them."""
 
     @classmethod
     def from_file(cls, path: str) -> "LwdTopology":
@@ -518,6 +560,18 @@ class LwdTopology:
 
     @classmethod
     def from_dict(cls, raw: Any) -> "LwdTopology":
+        if (
+            isinstance(raw, dict)
+            and isinstance(raw.get("deployment"), dict)
+            and raw["deployment"].get("dynamic_membership") is True
+        ):
+            inventory = {"edges", "clouds", "instance_links"}.intersection(raw)
+            if inventory:
+                raise ValueError(
+                    "[LWD] dynamic configuration must not contain full inventory: "
+                    + ", ".join(sorted(inventory))
+                )
+            raw = raw | {"edges": [], "clouds": [], "instance_links": []}
         topology = TypeAdapter(cls).validate_python(raw)
         if topology.instance_links is None:
             object.__setattr__(
@@ -530,8 +584,6 @@ class LwdTopology:
                 ),
             )
         topology.validate_layout()
-        # Hash the validated semantic snapshot, never YAML spelling/layout.
-        # Exclude the derived digest fields themselves from the payload.
         canonical = asdict(topology)
         canonical.pop("digest", None)
         canonical.pop("frontend_digest", None)
@@ -561,8 +613,26 @@ class LwdTopology:
 
     @property
     def is_host_comm(self) -> bool:
-        """True when ``data_plane_comm`` is host: edge and cloud are separate worlds."""
         return self.deployment.data_plane_comm == "host"
+
+    @property
+    def dynamic_membership(self) -> bool:
+        return self.deployment.dynamic_membership
+
+    def local_instance(self, role: str) -> LwdInstance:
+        if role not in ("edge", "cloud"):
+            raise ValueError("[LWD] role must be 'edge' or 'cloud'")
+        if not self.dynamic_membership:
+            return self.instance(role, 0)
+        assert self.name is not None and self.dp is not None
+        return LwdInstance(
+            id=0, dp=self.dp, coordination=self.coordination, name=self.name
+        )
+
+    @property
+    def allows_sparse_instance_ids(self) -> bool:
+        """Whether instance IDs are role-unique identities rather than indices."""
+        return self.deployment.scene == "lwd_cluster" and self.is_host_comm
 
     def rpc_port_owner(self, endpoint: str) -> int | None:
         """Edge instance that declares `endpoint` as its `api.rpc_port`."""
@@ -598,10 +668,7 @@ class LwdTopology:
     def order_instances(
         cls, instances: tuple[LwdInstance, ...]
     ) -> tuple[LwdInstance, ...]:
-        instances = tuple(sorted(instances, key=lambda instance: instance.id))
-        if [instance.id for instance in instances] != list(range(len(instances))):
-            raise ValueError("[LWD] Instance IDs must be unique and contiguous from 0")
-        return instances
+        return tuple(sorted(instances, key=lambda instance: instance.id))
 
     @model_validator(mode="after")
     def fill_host_qos(self) -> "LwdTopology":
@@ -614,9 +681,32 @@ class LwdTopology:
             object.__setattr__(self, "qos", _host_qos_defaults(self.qos))
         return self
 
+    def _validate_instance_ids(self) -> None:
+        allow_sparse = self.allows_sparse_instance_ids
+        for instances in (self.edges, self.clouds):
+            identities = [instance.id for instance in instances]
+            if allow_sparse:
+                if len(set(identities)) != len(identities):
+                    raise ValueError(
+                        "[LWD] Instance IDs must be unique within each role"
+                    )
+            elif identities != list(range(len(instances))):
+                raise ValueError(
+                    "[LWD] Instance IDs must be unique and contiguous from 0"
+                )
+
     def validate_layout(self) -> None:
         """Validate instance links and placement without initializing communication."""
+        if self.dynamic_membership:
+            self._validate_dynamic_layout()
+            return
+        if any(
+            value is not None
+            for value in (self.name, self.dp, self.coordination, self.discovery)
+        ):
+            raise ValueError("[LWD] local-only fields require dynamic_membership")
         assert self.instance_links is not None
+        self._validate_instance_ids()
         if (self.deployment.edges_num, self.deployment.clouds_num) != (
             len(self.edges),
             len(self.clouds),
@@ -626,8 +716,10 @@ class LwdTopology:
             )
         if len(set(self.instance_links)) != len(self.instance_links):
             raise ValueError("[LWD] duplicate instance link")
+        edge_ids = {instance.id for instance in self.edges}
+        cloud_ids = {instance.id for instance in self.clouds}
         if any(
-            link.edge >= len(self.edges) or link.cloud >= len(self.clouds)
+            link.edge not in edge_ids or link.cloud not in cloud_ids
             for link in self.instance_links
         ):
             raise ValueError("[LWD] instance_links: unknown edge/cloud instance")
@@ -647,12 +739,67 @@ class LwdTopology:
                 "[LWD] Instances must have matching DP indices and the same DP count"
             )
         if self.is_host_comm:
-            # No shared HCCL world: the host-specific layout rules apply
-            # instead of the rank-allocation ones.
             self._validate_host_layout()
         else:
             self._validate_ranks()
         self._validate_control_ports()
+        self._validate_gloo_fixport()
+
+    def _validate_dynamic_layout(self) -> None:
+        if self.deployment.edges_num or self.deployment.clouds_num:
+            raise ValueError("[LWD] dynamic deployment instance counts must be omitted")
+        if self.name is None or self.dp is None:
+            raise ValueError("[LWD] dynamic deployment requires name and dp")
+        if len(self.dp) < 1:
+            raise ValueError("[LWD] dp must contain at least 1 item")
+        if [dp.dp_idx for dp in self.dp] != list(range(len(self.dp))):
+            raise ValueError("[LWD] dp_idx must be contiguous from zero")
+        if (
+            any(dp.ranks for dp in self.dp)
+            or self.deployment.hccl_world_size is not None
+        ):
+            raise ValueError("[LWD] dynamic host deployment has no ranks")
+        cloud = any(
+            dp.ctrl_port is not None
+            or dp.data_port is not None
+            or dp.coord_port is not None
+            for dp in self.dp
+        )
+        if cloud and self.discovery is not None:
+            raise ValueError("[LWD] cloud must not configure discovery")
+        if cloud and (self.coordination is None or not self.coordination.enabled):
+            raise ValueError(
+                "[LWD] dynamic cloud requires enabled coordination for discovery"
+            )
+        if not cloud and self.discovery is None:
+            raise ValueError("[LWD] dynamic edge requires discovery")
+        if not cloud and (len(self.dp) != 1 or self.dp[0].dp_idx != 0):
+            raise ValueError("[LWD] dynamic edge must configure only local DP0")
+        if cloud and self.gateway.url is not None:
+            raise ValueError("[LWD] gateway.url is configured only on the edge")
+        if not cloud and self.gateway.enabled and self.gateway.url is None:
+            raise ValueError("[LWD] enabled gateway requires a URL")
+        if (
+            not cloud
+            and self.gateway.enabled
+            and (self.coordination is None or not self.coordination.enabled)
+        ):
+            raise ValueError("[LWD] dynamic gateway requires local coordination")
+        for dp in self.dp:
+            if cloud and None in (dp.ctrl_port, dp.data_port, dp.coord_port):
+                raise ValueError("[LWD] dynamic cloud DP needs ctrl/data/coord ports")
+            if not cloud and any(
+                port is not None for port in (dp.ctrl_port, dp.data_port, dp.coord_port)
+            ):
+                raise ValueError("[LWD] dynamic edge DP must not listen")
+        if cloud:
+            listeners = [
+                (dp.addr, port)
+                for dp in self.dp
+                for port in (dp.ctrl_port, dp.data_port, dp.coord_port)
+            ]
+            if len(set(listeners)) != len(listeners):
+                raise ValueError("[LWD] dynamic cloud listener ports must be unique")
 
     def _validate_host_layout(self) -> None:
         """Layout rules of data_plane_comm=host (no global comm domain).
@@ -709,7 +856,7 @@ class LwdTopology:
             if edge.coordination is None or not edge.coordination.enabled:
                 continue
             linked_clouds = (
-                self.clouds[link.cloud]
+                self.instance("cloud", link.cloud)
                 for link in self.instance_links
                 if link.edge == edge.id
             )
@@ -726,6 +873,8 @@ class LwdTopology:
     def _validate_gateway(self) -> None:
         if not self.gateway.enabled:
             return
+        if self.gateway.url is None:
+            raise ValueError("[LWD] enabled gateway requires a URL")
         for instance in (*self.edges, *self.clouds):
             coordination = instance.coordination
             if coordination is None or not coordination.enabled:
@@ -829,6 +978,49 @@ class LwdTopology:
             if conflict is not None:
                 raise ValueError(
                     f"[LWD] coord_port conflicts with {conflict} on {dp.addr}"
+                )
+
+    def _validate_gloo_fixport(self) -> None:
+        """Gloo fixport fields exist only in device comm and must fit the DP.
+
+        Host comm has no cross-side gloo world to pin, so the fields are
+        rejected there instead of being silently ignored. In device comm an
+        explicit span below the DP's rank count can never hold its WORLD
+        listeners and fails here rather than at bind time.
+        """
+        dps = [dp for instance in (*self.edges, *self.clouds) for dp in instance.dp]
+        if self.is_host_comm and any(
+            dp.gloo_fixport_base is not None or dp.gloo_fixport_span is not None
+            for dp in dps
+        ):
+            raise ValueError(
+                "[LWD] gloo_fixport_base/span are device-comm-only (host comm "
+                "has no shared gloo world to pin); omit them"
+            )
+        for dp in dps:
+            if dp.gloo_fixport_span is not None and dp.gloo_fixport_span < len(
+                dp.ranks
+            ):
+                raise ValueError(
+                    f"[LWD] gloo_fixport_span {dp.gloo_fixport_span} is below the "
+                    f"rank count {len(dp.ranks)} of its DP: the band cannot hold "
+                    "that DP's WORLD listeners"
+                )
+        # Edge DPs that reuse an allocation represent one WORLD listener set.
+        # Their settings must agree because only one band is derived for them.
+        edge_allocations: dict[tuple[str, tuple[int, ...]], list[LwdDP]] = {}
+        for edge in self.edges:
+            for dp in edge.dp:
+                edge_allocations.setdefault((dp.addr, dp.ranks), []).append(dp)
+        for (addr, ranks), shared_dps in edge_allocations.items():
+            configs = {
+                (dp.gloo_fixport_base, dp.gloo_fixport_span) for dp in shared_dps
+            }
+            if len(configs) > 1:
+                raise ValueError(
+                    "[LWD] Edge DPs sharing address and ranks must use identical "
+                    "gloo_fixport_base/span values; "
+                    f"addr={addr}, ranks={list(ranks)}"
                 )
 
     def _validate_api(self) -> None:
@@ -954,9 +1146,9 @@ class LwdTopology:
             local_id = link.edge if role == "edge" else link.cloud
             if local_id != instance_id:
                 continue
-            for edge_dp, cloud_dp in zip(
-                self.edges[link.edge].dp, self.clouds[link.cloud].dp
-            ):
+            edge = self.instance("edge", link.edge)
+            cloud = self.instance("cloud", link.cloud)
+            for edge_dp, cloud_dp in zip(edge.dp, cloud.dp):
                 result.append(
                     LwdDPConnection(
                         LwdConnectionId(link.edge, link.cloud, edge_dp.dp_idx),
@@ -969,6 +1161,12 @@ class LwdTopology:
     def instance(self, role: str, instance_id: int) -> LwdInstance:
         if role not in ("edge", "cloud"):
             raise ValueError("[LWD] role must be 'edge' or 'cloud'")
+        if self.dynamic_membership:
+            if instance_id != 0:
+                raise ValueError(
+                    f"[LWD] Instance not found: role={role}, instance_id={instance_id}"
+                )
+            return self.local_instance(role)
         instances = self.edges if role == "edge" else self.clouds
         for instance in instances:
             if instance.id == instance_id:
@@ -976,6 +1174,56 @@ class LwdTopology:
         raise ValueError(
             f"[LWD] Instance not found: role={role}, instance_id={instance_id}"
         )
+
+    def gloo_fixport_of_rank(self, rank: int) -> tuple[int, int] | None:
+        """(base, span) of the gloo fixport band owning ``rank``.
+
+        Device comm only; host comm returns None (no shared gloo world, the
+        preloaded shim stays fully bypassed). Edge DPs reuse ranks within an
+        instance, and edge_share reuses them across instances; these shared
+        allocations appear once, using the primary edge's first DP. ``span``
+        defaults to the DP's rank count; ``base`` defaults to
+        ``LWD_GLOO_FIXPORT_BASE_DEFAULT`` plus the resolved spans of every
+        independent allocation ahead of it among those sharing its address,
+        ordered by (instance id, edge before cloud, dp_idx). DPs on distinct
+        addresses reuse the default base (independent kernel port spaces). An
+        explicit yaml value overrides its default; note that explicit bases
+        are the operator's own overlap responsibility.
+        """
+        if self.is_host_comm:
+            return None
+        # Mirror _validate_ranks: one entry per independent edge allocation,
+        # then every cloud DP. Use the same table for lookup and band offsets.
+        edges = self.edges[:1] if self.deployment.scene == "edge_share" else self.edges
+        entries: list[tuple[int, int, int, LwdDP]] = [
+            (edge.id, 0, edge.dp[0].dp_idx, edge.dp[0]) for edge in edges
+        ]
+        entries.extend(
+            (cloud.id, 1, dp.dp_idx, dp) for cloud in self.clouds for dp in cloud.dp
+        )
+        mine = [entry for entry in entries if rank in entry[3].ranks]
+        if len(mine) != 1:
+            raise ValueError(
+                f"[LWD] rank {rank} maps to {len(mine)} independent allocations; "
+                "expected exactly one"
+            )
+        my_dp = mine[0][3]
+        span = my_dp.gloo_fixport_span
+        if span is None:
+            span = len(my_dp.ranks)
+        if my_dp.gloo_fixport_base is not None:
+            return my_dp.gloo_fixport_base, span
+        same_addr = sorted(
+            (entry for entry in entries if entry[3].addr == my_dp.addr),
+            key=lambda entry: (entry[0], entry[1], entry[2]),
+        )
+        offset = 0
+        for entry in same_addr:
+            if entry[3] is my_dp:
+                break
+            entry_span = entry[3].gloo_fixport_span
+            offset += entry_span if entry_span is not None else len(entry[3].ranks)
+        return LWD_GLOO_FIXPORT_BASE_DEFAULT + offset, span
 
 
 # --------------------------------------------------------------------- #
@@ -1067,7 +1315,7 @@ def diff_topology(
 
     Preconditions: both topologies come from ``from_dict``, so the full
     layout validation (scene shape, port uniqueness, count consistency,
-    contiguous instance ids, link completeness) already ran. The rules, in
+    scene-specific instance ids, link completeness) already ran. The rules, in
     order:
 
     * R0 the scene stays the same: ``edge_share`` (the single structural
@@ -1092,9 +1340,9 @@ def diff_topology(
       validation (full-mesh completeness) already pins the link set, so no
       shape-specific check is needed.
 
-    Instance ids are append-only by construction: layout validation
-    requires ids unique and contiguous from 0, so a valid addition can
-    only append the next id."""
+    Existing instance ids cannot be removed or changed. Host-comm
+    ``lwd_cluster`` additions may use any unused non-negative ids; other
+    layouts retain their contiguous-id contract."""
     if old.digest == new.digest:
         return LwdTopologyIncrement((), (), (), new)
     if old.deployment.scene != new.deployment.scene:

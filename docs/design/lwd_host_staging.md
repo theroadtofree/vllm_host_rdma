@@ -33,18 +33,21 @@ A device slot is bounded by the maximum batched UP payload and is released after
 sequenceDiagram
     participant ES as Edge scheduler
     participant EW as Edge worker
+    participant CIO as Cloud control-plane IO thread
     participant CE as Cloud engine
     participant CT as Cloud endpoint comm thread
     participant HS as Host stager / copy streams
     participant CS as Cloud scheduler
     participant CR as Cloud model runner
 
-    ES->>CE: RequestNotify(prompt metadata, hashes, optional nonce)
+    ES->>CIO: RequestNotify(prompt metadata, hashes, optional nonce)
+    CIO->>CE: WAKEUP(RequestNotify)
     opt Prefix caching enabled
         CE-->>ES: READY(nonce, H) after pinned reservation
     end
-    ES->>CE: RangeNotify(seqno, request rows and offsets)
-    CE->>CT: Sideband hint(seqno, rows, offsets, prompt lengths)
+    ES->>CIO: RangeNotify(seqno, rows, offsets, prompt_len per item)
+    CIO->>CE: WAKEUP(RangeNotify)
+    CE->>CT: Sideband hint(seqno, rows, offsets, prompt lengths) from the input drain
     CT->>HS: Allocate device slot and full-prompt host buffers
     CT->>HS: Plan per-request D2H segments and post UP irecv
     ES->>EW: EMBED batch with the same seqno
@@ -63,6 +66,8 @@ A hint is geometry and an early-posting trigger, **not** proof of arrival. `Rang
 ### Hint and arrival contract
 
 Each hint carries `seqno`, total rows, and aligned request-ID, chunk-row, prompt-offset, and prompt-length tables. Duplicate hints and range notifications do not submit another receive. The stager plans source segments for the entire batch so that skipping an ended request does not shift the source offsets of live requests.
+
+The cloud engine builds and posts the hint in its input drain, once per seqno per connection, from the prompt length each range item carries (legacy ranges without one are completed from the ledger). The hint MQ enqueue is blocking by design, and the comm thread can hold the ring for tens of milliseconds while it allocates a slot.
 
 After D2H completion, `publish_received` advances each live request's contiguous W1 and releases the device slot. The completion report contains `(request_id, offset + rows)`, so the scheduler receives cumulative rather than per-chunk row counts.
 

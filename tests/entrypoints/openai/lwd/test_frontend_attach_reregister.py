@@ -314,7 +314,6 @@ def _one_pair_edge_share_yaml(
     """A single-pair edge_share topology; device comm adds the rank
     allocations host comm does not use."""
     deployment: dict[str, Any] = {
-        "mode": 0,
         "scene": "edge_share",
         "edges_num": 1,
         "clouds_num": 1,

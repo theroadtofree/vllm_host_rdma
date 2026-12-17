@@ -129,6 +129,10 @@ class BlockHashToBlockMap:
     def __len__(self) -> int:
         return len(self._cache)
 
+    def snapshot_keys(self) -> list[BlockHashWithGroupId]:
+        """Copy of the cached-hash keys, for an out-of-thread read replica."""
+        return list(self._cache)
+
     def _unexpected_blocks_type(self, blocks: Any) -> None:
         raise AssertionError(f"Invalid KV cache block type {type(blocks)}")
 
@@ -194,6 +198,12 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # LWD probe replica sink: ("insert" | "remove", key) on every cached
+        # hash change and ("reset", None) when the map is replaced. None keeps
+        # the pool's behaviour identical to upstream.
+        self.cached_block_hash_listener: (
+            Callable[[str, BlockHashWithGroupId | None], None] | None
+        ) = None
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -625,6 +635,10 @@ class BlockPool:
             ):
                 removed_hashes.append(block_hash)
         block.reset_hash()
+        listener = self.cached_block_hash_listener
+        if listener is not None:
+            for block_hash in removed_hashes:
+                listener("remove", block_hash)
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -663,6 +677,9 @@ class BlockPool:
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        listener = self.cached_block_hash_listener
+        if listener is not None:
+            listener("insert", block_hash_with_group_id)
 
     def move_block_hashes(
         self,
@@ -869,6 +886,9 @@ class BlockPool:
         # Remove all hashes so that no new blocks will hit.
         self.cached_block_hash_to_block = BlockHashToBlockMap()
         self.cached_block_hashes_by_block.clear()
+        listener = self.cached_block_hash_listener
+        if listener is not None:
+            listener("reset", None)
         if self._reuse_watchers:
             self._notify_reuse(
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]

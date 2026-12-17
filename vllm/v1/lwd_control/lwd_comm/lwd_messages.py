@@ -39,6 +39,10 @@ class LwdRangeItem(msgspec.Struct, gc=False):  # type: ignore[call-arg]
     """Generation of the request that owns this chunk."""
     extra: "_LwdExtraMap | LwdExtra | None" = None
     """An extra map on the wire, with typed values on each assembled item."""
+    prompt_len: int = 0
+    """Prompt length of the owning request, so the cloud engine can complete
+    the hint geometry. Zero on legacy edges; the cloud engine then posts from
+    its ledger once it tracks the range."""
 
 
 class LwdRangeNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
@@ -89,7 +93,18 @@ class LwdRequestNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call
     Native nonce negotiation ignores this field and uses its reservation. The
     gateway path must consume the same snapshot at this boundary (or discard a
     stale reservation for a fail-open zero hit), never renegotiate the hit.
+    With ``prefix_speculative`` the direct path reads it as the probe hit the
+    edge enqueued at; the edge itself embeds from
+    ``prefix_hit_tokens - prefix_replay_tokens``, and the cloud's native
+    scheduler rewinds its reservation by the same window, so both sides start
+    on the same row.
     """
+    prefix_speculative: bool = False
+    """The edge enqueued this request at ``prefix_hit_tokens`` minus the replay
+    window without waiting for READY. The cloud then keeps its reservation at
+    ``prefix_hit_tokens`` (truncating a larger one to it) and refills any rows
+    below the edge's first row that are not cached, instead of letting READY
+    re-negotiate the hit."""
     structured_outputs: str = ""
     """`lwd_encode_structured_outputs` wire JSON of the validated
     `StructuredOutputsParams`; empty for a plain request. The cloud rebuilds
@@ -236,6 +251,10 @@ class LwdCloudParamsNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[
     prefix_use_eagle: bool = False
     prefix_hash_block_size: int = 0
     extra: _LwdExtraMap | None = None
+    prefix_replay_tokens: int = 0
+    """Rows before a hit that the cloud re-feeds for bounded replay (MTP
+    draft states). The edge predicts its embed start from it when it enqueues
+    before READY, so both sides land on the same first row."""
 
 
 class LwdPrefixReadyNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]

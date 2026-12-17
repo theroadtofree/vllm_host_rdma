@@ -9,9 +9,6 @@ import pytest
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.kv_cache_interface import CircularBufferSpec, FullAttentionSpec
-from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_engine import (
-    LwdCloudEngineCore,
-)
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_scheduler import (
     LwdCloudScheduler,
 )
@@ -21,6 +18,9 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefix_cache import (
     _lwd_check_cacheable_specs,
     init_lwd_prefix_cache,
     prefix_start,
+)
+from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_prefix_admission import (
+    lwd_prefix_replay_start,
 )
 from vllm.v1.lwd_control.control_scheduler.lwd_base_scheduler import (
     LwdBaseScheduler,
@@ -309,11 +309,18 @@ def test_cache_hit_alignment_property_prefers_coordinator_refinement() -> None:
     assert KVCacheCoordinator.cache_hit_alignment_tokens.fget(fake) == 128
 
 
-def test_readmission_clamp_uses_fine_grained_alignment() -> None:
+@pytest.mark.parametrize(
+    ("replay_tokens", "expected_refill"),
+    [(0, ("r", 2944, 6656, 0)), (64, ("r", 2880, 6592, 0))],
+)
+def test_readmission_clamp_uses_fine_grained_alignment(
+    replay_tokens: int, expected_refill: tuple[str, int, int, int]
+) -> None:
     """Preemption re-admission must clamp recv_rows at the coordinator's hit
     alignment (e.g. 128), not the scheduler LCM block: with the coarse clamp
     a fine hit like 6656 is discarded whenever recv_rows < 16384, silently
-    turning a resume into a full recompute or a full-prefill refill."""
+    turning a resume into a full recompute or a full-prefill refill. The
+    refill span also follows the replay window on both ends."""
     groups = ([SimpleNamespace(is_null=False) for _ in range(500)],)
     reservations = LwdPrefixReservations(_manager())
     coordinator = SimpleNamespace(
@@ -330,7 +337,11 @@ def test_readmission_clamp_uses_fine_grained_alignment() -> None:
         lwd_recv_rows={"r": 6715},
         _lwd_refill_gate=set(),
         _lwd_refill_pending={},
+        prefix_replay_tokens=replay_tokens,
         lwd_refill_sender=lambda *args: refill_calls.append(args),
+        lwd_request_refill=lambda request, start, floor, hit: (
+            LwdCloudScheduler.lwd_request_refill(state, request, start, floor, hit)
+        ),
     )
     request = SimpleNamespace(
         request_id="r",
@@ -352,7 +363,7 @@ def test_readmission_clamp_uses_fine_grained_alignment() -> None:
     state.lwd_recv_rows["r"] = 3000
     assert LwdCloudScheduler._lwd_prep_prefix_readmission(state, request) is False
     assert reservations.hit_of("r") == 2944
-    assert refill_calls == [("r", 2944, 6656, 0)]
+    assert refill_calls == [expected_refill]
     assert "r" in state._lwd_refill_gate
     assert state._lwd_refill_pending["r"].hit_tokens == 2944
 
@@ -370,6 +381,9 @@ def test_readmission_preserves_junction_when_arrival_clamps_hit() -> None:
         _lwd_refill_gate=set(),
         _lwd_refill_pending={},
         lwd_refill_sender=Mock(),
+        lwd_request_refill=lambda request, start, floor, hit: (
+            LwdCloudScheduler.lwd_request_refill(state, request, start, floor, hit)
+        ),
     )
     request = _request(floor=6400)
     request.num_prompt_tokens = 6656
@@ -501,22 +515,20 @@ def test_prefix_validation_rejects_when_no_group_is_cacheable() -> None:
 
 
 def test_ready_replay_start_matches_native_window() -> None:
-    engine = object.__new__(LwdCloudEngineCore)
-    engine.scheduler = SimpleNamespace(connector=None, prefix_replay_tokens=128)
+    scheduler = SimpleNamespace(connector=None, prefix_replay_tokens=128)
 
-    assert engine._lwd_prefix_replay_start(SimpleNamespace(), 512) == 384
-    assert engine._lwd_prefix_replay_start(SimpleNamespace(), 64) == 0
+    assert lwd_prefix_replay_start(scheduler, SimpleNamespace(), 512) == 384
+    assert lwd_prefix_replay_start(scheduler, SimpleNamespace(), 64) == 0
 
-    engine.scheduler.prefix_replay_tokens = 0
-    assert engine._lwd_prefix_replay_start(SimpleNamespace(), 512) == 512
+    scheduler.prefix_replay_tokens = 0
+    assert lwd_prefix_replay_start(scheduler, SimpleNamespace(), 512) == 512
 
 
 def test_ready_replay_start_is_not_reduced_when_window_is_loaded() -> None:
-    engine = object.__new__(LwdCloudEngineCore)
-    engine.scheduler = SimpleNamespace(
+    scheduler = SimpleNamespace(
         connector=object(),
         prefix_replay_tokens=128,
         _load_restores_replay_window=lambda _request: True,
     )
 
-    assert engine._lwd_prefix_replay_start(SimpleNamespace(), 512) == 512
+    assert lwd_prefix_replay_start(scheduler, SimpleNamespace(), 512) == 512

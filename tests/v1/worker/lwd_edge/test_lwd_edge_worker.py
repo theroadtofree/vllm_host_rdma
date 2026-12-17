@@ -124,7 +124,6 @@ def _edge_config() -> LwdConfig:
     topology = LwdTopology.from_dict(
         {
             "deployment": {
-                "mode": 0,
                 "scene": "edge_share",
                 "edges_num": 1,
                 "clouds_num": 1,

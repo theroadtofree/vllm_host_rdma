@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
+from vllm.config.lwd import LwdConnectionId
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import (
@@ -32,6 +33,9 @@ from vllm.v1.core.sched.scheduler import Scheduler as _NativeScheduler
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefix_cache import (
     LwdPrefixReservations,
     prefix_start,
+)
+from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_prefix_admission import (
+    lwd_prefix_replay_start,
 )
 from vllm.v1.lwd_control.control_scheduler.lwd_base_scheduler import (
     LwdBaseScheduler,
@@ -99,8 +103,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
         self.lwd_finished_records: dict[str, tuple[int, int | None, int]] = {}
         self.lwd_hash_block_size = 0
         self.lwd_prefix_hits: dict[str, int] = {}
-        # Wired by the cloud engine during assembly (prefix-cache init):
-        # reservation table + refill notify sender, or None with caching off.
+        # Wired by the cloud engine during assembly: merges early-recv
+        # completions right before windows are collected (prefix-cache init
+        # also wires the reservation table + refill notify sender here).
         self.lwd_prefix_reservations: LwdPrefixReservations | None = None
         self.lwd_refill_sender: Callable[[str, int, int, int], None] | None = None
         lwd_logger.info("[cloud-sched] arrival-driven prefill/decode scheduling")
@@ -236,17 +241,35 @@ class LwdCloudScheduler(LwdBaseScheduler):
         reservations.reserve_hit(request, groups, h_prime, shared_prefix_boundary)
         if h_prime >= floor:
             return True
+        # Same replay window as the speculative shortfall: the batch starts at
+        # f(h_prime) and the edge's stream at f(floor), so the refill spans
+        # exactly the gap between them.
+        self.lwd_request_refill(
+            request,
+            lwd_prefix_replay_start(self, request, h_prime),
+            lwd_prefix_replay_start(self, request, floor),
+            h_prime,
+        )
+        return False
 
+    def lwd_request_refill(
+        self, request: Request, start_row: int, floor: int, hit_tokens: int
+    ) -> None:
+        """Gate ``request`` until the edge re-sends rows ``[start_row, floor)``.
+
+        ``floor`` is the row the edge embeds from (the stager's stage floor),
+        ``hit_tokens`` the hit to schedule from once the refill lands and
+        ``start_row`` that hit minus any bounded replay. ``lwd_refill_done``
+        lifts the gate for this generation only."""
         sender = getattr(self, "lwd_refill_sender", None)
         if sender is None:
             raise RuntimeError("[LWD] refill channel is not wired")
         prefix_nonce = getattr(request, "lwd_prefix_nonce", 0)
         self._lwd_refill_gate.add(request.request_id)
         self._lwd_refill_pending[request.request_id] = _LwdRefillPending(
-            h_prime, prefix_nonce
+            hit_tokens, prefix_nonce
         )
-        sender(request.request_id, h_prime, floor, prefix_nonce)
-        return False
+        sender(request.request_id, start_row, floor, prefix_nonce)
 
     def lwd_refill_done(self, request_id: str, prefix_nonce: int = 0) -> None:
         """Lift only the gate belonging to this exact request generation."""
@@ -435,10 +458,56 @@ class LwdCloudScheduler(LwdBaseScheduler):
                 remaining,
             )
 
-    def _lwd_attach_abort_notice(self, out: SchedulerOutput) -> None:
-        pending = self._lwd_abort_pending
-        if not pending:
+    def _lwd_abort_connection(self, request_id: str) -> LwdConnectionId:
+        edge_id, _ = parse_edge_id(request_id)
+        lwd_config = self.vllm_config.lwd_config
+        assert lwd_config is not None
+        return LwdConnectionId(
+            edge_id,
+            lwd_config.instance_id,
+            self.vllm_config.parallel_config.data_parallel_index,
+        )
+
+    def _lwd_attach_sparse_abort_notice(self, out: SchedulerOutput) -> None:
+        grouped: dict[LwdConnectionId, list[str]] = {}
+        for request_id in self._lwd_abort_pending:
+            grouped.setdefault(self._lwd_abort_connection(request_id), []).append(
+                request_id
+            )
+
+        batch = out.lwd_batch
+        if batch is None:
+            connection, request_ids = next(iter(grouped.items()))
+            out.lwd_batch = LwdBatch(
+                batch_type=LwdBatchType.LWD_EMBED,
+                seqno=-1,
+                batch_meta=LwdEmbedBatch(
+                    aborted_req_ids=request_ids,
+                    connection_id=connection,
+                ),
+            )
+        elif batch.batch_type is LwdBatchType.LWD_EMBED and isinstance(
+            batch.batch_meta, LwdEmbedBatch
+        ):
+            connection = batch.batch_meta.connection_id
+            request_ids = grouped.get(connection, [])
+            if not request_ids:
+                return
+            existing = list(batch.batch_meta.aborted_req_ids or ())
+            batch.batch_meta.aborted_req_ids = existing + [
+                request_id for request_id in request_ids if request_id not in existing
+            ]
+        else:
             return
+        sent = set(request_ids)
+        self._lwd_abort_pending = [
+            request_id
+            for request_id in self._lwd_abort_pending
+            if request_id not in sent
+        ]
+
+    def _lwd_attach_legacy_abort_notice(self, out: SchedulerOutput) -> None:
+        pending = self._lwd_abort_pending
         batch = out.lwd_batch
         if batch is None:
             out.lwd_batch = LwdBatch(
@@ -456,6 +525,17 @@ class LwdCloudScheduler(LwdBaseScheduler):
         else:
             return
         self._lwd_abort_pending = []
+
+    def _lwd_attach_abort_notice(self, out: SchedulerOutput) -> None:
+        if not self._lwd_abort_pending:
+            return
+        lwd_config = self.vllm_config.lwd_config
+        assert lwd_config is not None
+        topology = lwd_config.topology
+        if topology.allows_sparse_instance_ids:
+            self._lwd_attach_sparse_abort_notice(out)
+            return
+        self._lwd_attach_legacy_abort_notice(out)
 
     def update_from_output(
         self,

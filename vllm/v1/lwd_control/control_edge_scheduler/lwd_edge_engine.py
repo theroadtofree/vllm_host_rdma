@@ -26,8 +26,9 @@ from typing import Any
 from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
 from vllm.config.lwd.topology import LwdDPConnection
 from vllm.lwd_logger import lwd_logger
+from vllm.outputs import RequestError
 from vllm.utils.network_utils import make_zmq_path
-from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequestType
+from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequestType, FinishReason
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_coord_client import (
     LwdCoordClient,
 )
@@ -81,6 +82,17 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     lwd_encode_reasoning_parser_kwargs,
     lwd_encode_structured_outputs,
 )
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_discovery import (
+    LwdEdgeDiscoveryService,
+)
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_edge_driver import (
+    LwdEdgeCommand,
+    LwdEdgeRuntimeConnector,
+)
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_edge_runtime import (
+    LwdEdgeParamsReady,
+    lwd_start_edge_discovery,
+)
 from vllm.v1.lwd_control.lwd_exceptions import LwdTransferFailedError
 from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.request import Request
@@ -130,11 +142,14 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # Runtime-added connections (elastic scale-out), keyed by
         # (cloud_id, dp_idx): the engine thread puts, the control-plane IO
         # thread only gets — a keyed read cannot observe a half-applied add.
-        self._lwd_runtime_connections: dict[tuple[int, int], LwdDPConnection] = {}
+        self._lwd_runtime_connections: dict[tuple[int | str, int], LwdDPConnection] = {}
         # Only connections whose data-plane links are ready open for service.
         # A refused build keeps the connection control-plane only; the next
         # detected increment retries that half.
-        self._lwd_serviceable_connections: set[tuple[int, int]] = set()
+        self._lwd_serviceable_connections: set[tuple[int | str, int]] = set()
+        self._lwd_draining_connections: set[tuple[int | str, int]] = set()
+        self._lwd_dynamic_connector: LwdEdgeRuntimeConnector | None = None
+        self._lwd_dynamic_service: LwdEdgeDiscoveryService | None = None
         self._lwd_prefix_enabled = bool(
             self.vllm_config.cache_config.enable_prefix_caching
         )
@@ -158,6 +173,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             lambda: self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None)),
         )
         self._lwd_probe_chains: dict[str, list[bytes]] = {}
+        self._lwd_rejection_reasons: dict[str, tuple[int, str]] = {}
         self.scheduler.lwd_on_finish = self._lwd_finish_request
         self.scheduler.lwd_has_pending = lambda: (
             self._lwd_probe_manager.pending
@@ -171,7 +187,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # a half-constructed object. The engine only wires the monitor to
         # its consumers; it holds no liveness state of its own.
         self._lwd_heartbeat = LwdHeartbeatMonitor(
-            LWD_HELLO_SILENT_S, _LWD_SWEEP_INTERVAL_S
+            LWD_HELLO_SILENT_S,
+            _LWD_SWEEP_INTERVAL_S,
+            teardown_on_silent=not self.lwd_config.topology.dynamic_membership,
         )
         self._lwd_heartbeat.subscribe(
             lambda verdict: self.scheduler.lwd_update_silent_routes(
@@ -225,7 +243,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # wait and its limits land on the IO thread while this loop runs.
         for connection, params in tuple(self._lwd_cloud_params.items()):
             self._lwd_adopt_cloud(connection, self._lwd_clouds[connection], params)
-        self._lwd_configure_prefix_cache()
+        if not self.lwd_config.topology.dynamic_membership or self._lwd_cloud_params:
+            self._lwd_configure_prefix_cache()
         self.scheduler.lwd_send_to_cloud = self._lwd_send_to_cloud
         self.scheduler.lwd_refill_abort = self._lwd_abort_refill
         self.is_pooling_model = True
@@ -242,6 +261,10 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self.scheduler.lwd_embed_queue_has_capacity = self._lwd_embed_queue_has_capacity
         self.step_fn = self.step_with_batch_queue
         self.model_executor = LwdEdgeExecutorProxy(self.model_executor)
+        if self.lwd_config.topology.dynamic_membership:
+            self._lwd_dynamic_connector, self._lwd_dynamic_service = (
+                lwd_start_edge_discovery(self)
+            )
         lwd_logger.info(
             "[edge] engine assembled: %d cloud DP ranks, native batch-queue "
             "stepping depth=%d",
@@ -412,6 +435,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         )
 
     def _lwd_configure_prefix_cache(self) -> None:
+        if not self._lwd_cloud_params:
+            return
         capabilities: set[tuple[int, int, bool, bool]] = set()
         # Snapshot: a straggler cloud's limits can land on the IO thread
         # while this engine-thread loop runs.
@@ -443,6 +468,12 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self.scheduler._lwd_prefix_hash_block_size = control.hash_block_size
 
     def shutdown(self) -> None:
+        service = getattr(self, "_lwd_dynamic_service", None)
+        if service is not None:
+            service.stop()
+        connector = getattr(self, "_lwd_dynamic_connector", None)
+        if connector is not None:
+            connector.close()
         control = getattr(self, "_lwd_prefix_control", None)
         if control is not None:
             control.shutdown()
@@ -479,6 +510,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         activity evidence in the heartbeat monitor, so a cloud that is
         answering requests is never judged dead because its heartbeat was
         delayed."""
+        if (peer.instance_id, peer.dp_rank) in self._lwd_draining_connections:
+            return True
         if isinstance(msg, LwdCloudHeartbeat):
             self._lwd_heartbeat.note_activity(
                 self._lwd_connection_of(peer), heartbeat_boot_id=msg.boot_id
@@ -494,6 +527,13 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             self.scheduler.lwd_update_cloud_params(connection, msg)
             self._lwd_cloud_params_received.set()
             self._lwd_heartbeat.note_activity(connection)
+            if self.lwd_config.topology.dynamic_membership:
+                self.input_queue.put_nowait(
+                    (
+                        EngineCoreRequestType.WAKEUP,
+                        LwdEdgeParamsReady.from_connection_id(connection),
+                    )
+                )
             return True
         if isinstance(msg, (LwdPrefixReadyNotify, LwdRefillNotify)):
             self._lwd_heartbeat.note_activity(self._lwd_connection_of(peer))
@@ -633,17 +673,12 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         gate_reason = self._lwd_gate_reason(request)
         if gate_reason is not None:
             lwd_logger.error(
-                "[edge] request rejected req=%s: %s",
+                "[edge-route] rejected req=%s reason=%s",
                 request.request_id,
                 gate_reason,
             )
-            # ERROR finish code (NOT abort), old-branch parity: the client
-            # sees a request FAILURE, not a cancellation — the "service not
-            # ready" semantics of an unstarted edge-cloud pair. An abort
-            # finish would surface as a cancelled/empty completion instead
-            # of an explicit reject.
-            self._send_error_outputs_to_client(
-                [request.request_id], request.client_index
+            self._lwd_send_rejection(
+                request.request_id, request.client_index, gate_reason
             )
             return
         if request.abort_immediately:
@@ -661,6 +696,32 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             return
         self._lwd_add_request_after_probe(request)
 
+    def _lwd_send_rejection(
+        self, request_id: str, client_index: int, reason: str
+    ) -> None:
+        self._send_finish_outputs_to_client(
+            [request_id],
+            client_index,
+            FinishReason.ERROR,
+            RequestError(code="cloud_unavailable", message=reason, retryable=True),
+        )
+
+    def _lwd_reject_after_enqueue(self, request: Request, reason: str) -> None:
+        """Reject on the next step, after the caller's single native enqueue.
+
+        Finishing here as well would complete the request before it exists in
+        the scheduler. The saved reason lets abort_requests finish it with an
+        error instead of a cancellation after the native cleanup has run.
+        """
+        self._lwd_rejection_reasons[request.request_id] = (
+            request.client_index,
+            reason,
+        )
+        lwd_logger.error(
+            "[edge-route] rejected req=%s reason=%s", request.request_id, reason
+        )
+        self.aborts_queue.put_nowait([request.request_id])
+
     def _lwd_admit_and_notify(
         self,
         request: Request,
@@ -668,22 +729,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     ) -> None:
         gate_reason = self._lwd_gate_reason(request)
         if gate_reason is not None:
-            # Availability gate, defense in depth (the primary check is the
-            # add_request ENTRY): this one covers the probe race — the
-            # probe went out while the cloud was alive, and it completed
-            # after the cloud went silent. Reject through the abort
-            # channel — aborts_queue is drained at the NEXT step head, after
-            # the caller's single native enqueue has entered the scheduler,
-            # so the abort finds the request exactly once and the client
-            # gets a fast, retryable finish instead of a zombie-link hang.
-            # (Enqueueing HERE as well double-adds the request: the caller
-            # enqueues unconditionally after this returns.)
-            lwd_logger.error(
-                "[edge] request rejected req=%s: %s",
-                request.request_id,
-                gate_reason,
-            )
-            self.aborts_queue.put_nowait([request.request_id])
+            # The probe can complete after its cloud went silent. Recheck the
+            # gate here; the primary check remains at the add_request entry.
+            self._lwd_reject_after_enqueue(request, gate_reason)
             return
         try:
             dp_idx = self.scheduler.lwd_admit_request(request, preferred)
@@ -697,18 +745,11 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 preferred,
             )
             if dp_idx not in self._lwd_clouds:
-                # Elastic partial start: routing scored a planned connection
-                # whose cloud is not adopted yet (a multi-cloud-per-edge pick
-                # of the un-adopted sibling, or a race with adoption). Same
-                # fast, retryable rejection as the gate — cancel the
-                # admission, never notify an unaddressable cloud.
-                lwd_logger.error(
-                    "[edge] request rejected req=%s: %s not adopted yet",
-                    request.request_id,
-                    dp_idx,
-                )
+                # Cancel admission instead of notifying an unaddressable cloud.
                 self.scheduler.lwd_edge_cancel_admission(request.request_id)
-                self.aborts_queue.put_nowait([request.request_id])
+                self._lwd_reject_after_enqueue(
+                    request, f"cloud unavailable ({dp_idx} not adopted yet)"
+                )
                 return
             client = self._lwd_coord_clients.get(dp_idx)
             if client is not None:
@@ -728,6 +769,11 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     def _handle_client_request(
         self, request_type: EngineCoreRequestType, request: Any
     ) -> None:
+        if request_type == EngineCoreRequestType.WAKEUP and isinstance(
+            request, (LwdEdgeCommand, LwdEdgeParamsReady)
+        ):
+            self._lwd_handle_dynamic_event(request)
+            return
         control = getattr(self, "_lwd_prefix_control", None)
         if control is not None and control.handle_client_request(request_type, request):
             return
@@ -738,7 +784,34 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             return
         super()._handle_client_request(request_type, request)
 
+    def _lwd_handle_dynamic_event(
+        self, event: LwdEdgeCommand | LwdEdgeParamsReady
+    ) -> None:
+        connector = self._lwd_dynamic_connector
+        if connector is None:
+            raise RuntimeError("[LWD] dynamic discovery is not initialized")
+        try:
+            if isinstance(event, LwdEdgeCommand):
+                connector.handle(event)
+            else:
+                connector.note_cloud_params(event.connection_id)
+        except Exception:
+            lwd_logger.exception(
+                "[LWD] dynamic connection command failed; route stays closed"
+            )
+
     def _lwd_handle_refill(self, notify: LwdRefillNotify) -> None:
+        request = self.scheduler.requests.get(notify.request_id)
+        if (
+            request is not None
+            and getattr(request, "lwd_speculative_prefix", False)
+            and not getattr(request, "lwd_first_range_announced", False)
+        ):
+            # The cloud stager seeds its stage floor from the request's first
+            # chunk; a refill chunk first would pose as the embed start and
+            # its completion would never be reported. Wait for the first range.
+            self.scheduler.lwd_edge_defer_refill(notify)
+            return
         outputs = self.scheduler.lwd_edge_build_refill(notify)
         if outputs is None:
             lwd_logger.error("[edge-refill] req=%s cannot be served", notify.request_id)
@@ -763,6 +836,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         completion: LwdProbeCompletion | None = None,
     ) -> None:
         preferred = self._lwd_preferred_connection(completion)
+        control = getattr(self, "_lwd_prefix_control", None)
+        speculative = control is not None and control.speculative(completion, request)
         if completion is not None:
             request.lwd_prefix_nonce = completion.probe_nonce
         if completion is not None and completion.chain is not None:
@@ -779,10 +854,31 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             alignment = completion.result.alignment_tokens
             if alignment > 0:
                 hit -= hit % alignment
+            if speculative and hit <= 0:
+                # A probe miss carries no start row: embedding the whole prompt
+                # from row 0 while the cloud schedules from its authoritative
+                # hit breaks the host stage. Wait for READY, which starts both
+                # sides at that hit.
+                lwd_logger.info(
+                    "[prefix] probe miss req=%s: waiting for READY at the cloud's hit",
+                    request.request_id,
+                )
+                speculative = False
+            if speculative:
+                # The cloud re-feeds bounded-replay rows before a hit; embed
+                # from there so both sides land on the same first row. The
+                # notify still carries the hit itself: the cloud's native
+                # scheduler rewinds its reservation by the same window. (A
+                # cloud KV load that already carries the window skips its own
+                # rewind; the edge cannot see that here and those R rows go
+                # unconsumed.)
+                request.lwd_speculative_hit = hit
+                hit -= min(hit, control.replay_tokens)
+                request.lwd_speculative_prefix = True
+                request.lwd_speculative_start = hit
             request.num_computed_tokens = hit
         self._lwd_admit_and_notify(request, preferred)
-        control = getattr(self, "_lwd_prefix_control", None)
-        if control is None or request.request_id not in control.pending:
+        if speculative or control is None or request.request_id not in control.pending:
             self._lwd_enqueue_request(request)
 
     def _lwd_preferred_connection(
@@ -864,13 +960,30 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 continue
             self._lwd_add_request_after_probe(completion.request, completion)
 
+    def _lwd_poll_dynamic_connections(self) -> None:
+        connector = self._lwd_dynamic_connector
+        if connector is None:
+            return
+        try:
+            connector.poll()
+        except Exception:
+            lwd_logger.exception("[LWD] dynamic connection polling failed; will retry")
+
+    def has_work(self) -> bool:
+        connector = self._lwd_dynamic_connector
+        if connector is not None and connector.has_work:
+            return True
+        return super().has_work()
+
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
+        self._lwd_poll_dynamic_connections()
         self._lwd_drain_probe_completions()
         return super().step()
 
     def step_with_batch_queue(
         self,
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
+        self._lwd_poll_dynamic_connections()
         self._lwd_drain_probe_completions()
         self._lwd_heartbeat.sweep()
         try:
@@ -929,35 +1042,55 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # the engine thread per request; a Python-level iteration raises
         # on the concurrent insert, tuple(dict) completes in C.
         scoped = {c for c in tuple(self._lwd_clouds) if c.edge_id == edge_id}
+        unavailable_clouds = {
+            c.cloud_id
+            for c in scoped
+            if (c.cloud_id, c.dp_idx) in self._lwd_runtime_connections
+            and (c.cloud_id, c.dp_idx) not in self._lwd_serviceable_connections
+        }
+        scoped = {c for c in scoped if c.cloud_id not in unavailable_clouds}
         if not scoped:
+            if unavailable_clouds:
+                return (
+                    "cloud unavailable (a cloud DP is draining or its "
+                    "data-plane build was refused or has not run)"
+                )
             return (
                 f"cloud unavailable (no adopted connection for edge "
                 f"{edge_id}; the planned cloud has not started/registered "
                 f"yet)"
             )
-        # Elastic scale-out: a runtime-added connection whose data-plane
-        # build was refused (or has not run) carries no transport — reject
-        # fast with the real reason instead of letting routing score a
-        # link that cannot carry traffic. Must sit before the silence
-        # check: the silence block returns None (admit) whenever nothing
-        # is silent, and a connection that is not serviceable is never a routing
-        # candidate. A serviceable runtime connection falls through: its
-        # data plane exists and its heartbeats flow.
-        if all(
-            (c.cloud_id, c.dp_idx) in self._lwd_runtime_connections
-            and (c.cloud_id, c.dp_idx) not in self._lwd_serviceable_connections
-            for c in scoped
-        ):
-            return (
-                "cloud unavailable (adopted on the control plane only; the "
-                "data-plane build was refused or has not run)"
-            )
+        # Dynamic runtime connections are admitted only when every DP of
+        # their cloud is serviceable. One draining DP must not leave a
+        # sibling DP eligible to route a request into a partial replacement.
         silent = self._lwd_heartbeat.silent_routes()
         if not silent:
             return None
         if set(self._lwd_clouds) <= silent or (scoped and scoped <= silent):
             return f"cloud unavailable (silent routes {sorted(silent)})"
         return None
+
+    def _lwd_abort_dynamic_requests(
+        self, connection_id: LwdConnectionId, request_ids: tuple[str, ...]
+    ) -> None:
+        if not request_ids:
+            return
+        self.abort_requests(list(request_ids))
+        outputs: dict[int, list[str]] = {}
+        for request_id in request_ids:
+            request = self.scheduler.requests.get(request_id)
+            if request is not None:
+                outputs.setdefault(request.client_index, []).append(request_id)
+        for client_index, owned_ids in outputs.items():
+            self._send_abort_outputs_to_client(owned_ids, client_index)
+
+    def _lwd_connection_batches_empty(self, connection_id: LwdConnectionId) -> bool:
+        return not any(
+            (lwd_batch := item[1].lwd_batch) is not None
+            and (batch_meta := lwd_batch.batch_meta) is not None
+            and batch_meta.connection_id == connection_id
+            for item in (self.batch_queue or ())
+        )
 
     def abort_requests(self, request_ids: list[str]) -> None:
         """Notify each request's original cloud DP, then finish natively."""
@@ -986,6 +1119,10 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 LwdAbortNotify(request_id, getattr(request, "lwd_prefix_nonce", 0)),
             )
         super().abort_requests(request_ids)
+        for request_id in request_ids:
+            rejection = self._lwd_rejection_reasons.pop(request_id, None)
+            if rejection is not None:
+                self._lwd_send_rejection(request_id, *rejection)
 
     def _lwd_notify_request(self, dp_idx: LwdConnectionId, request: Request) -> None:
         """Announce the request to one cloud DP rank, packing the sampling
@@ -1019,37 +1156,35 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             if metadata.image_placeholder_spans or mrope_positions
             else None
         )
-        self._lwd_send_to_cloud(
-            dp_idx,
-            LwdRequestNotify(
-                request_id=request.request_id,
-                num_prompt_tokens=request.num_prompt_tokens,
-                block_hashes=list(
-                    self._lwd_probe_chains.get(request.request_id, request.block_hashes)
-                ),
-                eos_token_id=sampling_params.eos_token_id,
-                prefix_nonce=getattr(request, "lwd_prefix_nonce", 0),
-                skip_reading_prefix_cache=(
-                    request.skip_reading_prefix_cache
-                    or (
-                        self.lwd_config.coordination is not None
-                        and self.lwd_config.coordination.placement_only
-                    )
-                ),
-                prefix_hit_tokens=request.num_computed_tokens,
-                structured_outputs=(
-                    ""
-                    if sampling_params.structured_outputs is None
-                    else lwd_encode_structured_outputs(
-                        sampling_params.structured_outputs
-                    )
-                ),
-                reasoning_ended=reasoning_ended,
-                reasoning_parser_kwargs=reasoning_parser_kwargs,
-                **values,
+        notify = LwdRequestNotify(
+            request_id=request.request_id,
+            num_prompt_tokens=request.num_prompt_tokens,
+            block_hashes=list(
+                self._lwd_probe_chains.get(request.request_id, request.block_hashes)
             ),
-            extra=extra,
+            eos_token_id=sampling_params.eos_token_id,
+            prefix_nonce=getattr(request, "lwd_prefix_nonce", 0),
+            skip_reading_prefix_cache=(
+                request.skip_reading_prefix_cache
+                or (
+                    self.lwd_config.coordination is not None
+                    and self.lwd_config.coordination.placement_only
+                )
+            ),
+            prefix_hit_tokens=getattr(
+                request, "lwd_speculative_hit", request.num_computed_tokens
+            ),
+            prefix_speculative=getattr(request, "lwd_prefix_speculative", False),
+            structured_outputs=(
+                ""
+                if sampling_params.structured_outputs is None
+                else lwd_encode_structured_outputs(sampling_params.structured_outputs)
+            ),
+            reasoning_ended=reasoning_ended,
+            reasoning_parser_kwargs=reasoning_parser_kwargs,
+            **values,
         )
+        self._lwd_send_to_cloud(dp_idx, notify, extra=extra)
 
     def _lwd_finish_request(self, request: Request) -> None:
         self._lwd_probe_chains.pop(request.request_id, None)

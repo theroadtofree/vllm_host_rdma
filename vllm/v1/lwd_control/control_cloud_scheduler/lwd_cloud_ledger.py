@@ -17,6 +17,7 @@ the original route.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from vllm.config.lwd import LwdConnectionId
@@ -132,6 +133,51 @@ class LwdCloudLedger:
         self.request_nonces.pop(request_id, None)
         self.request_seqnos.pop(request_id, None)
         self.prompt_lens.pop(request_id, None)
+
+    def expire_connection(
+        self,
+        connection_id: LwdConnectionId,
+        owns_request: Callable[[str], bool],
+    ) -> list[str]:
+        """Drop completion state that a dead peer can no longer advance.
+
+        Late-ADD tombstones deliberately survive until their queued ADD arrives.
+        """
+        pending = self.pending_seqnos.pop(connection_id, {})
+        request_ids = {
+            request_id
+            for request_id in (
+                self.request_routes.keys()
+                | self.retired_routes.keys()
+                | self.request_seqnos.keys()
+                | self.retired_pending_add.keys()
+                | self.retired_req_ids
+                | self._scheduler.requests.keys()
+            )
+            if owns_request(request_id)
+        }
+        for pending_ids in pending.values():
+            request_ids.update(
+                request_id for request_id in pending_ids if owns_request(request_id)
+            )
+
+        retained_c2e = []
+        for notify in self._scheduler.pending_c2e:
+            owned_ids = [
+                request_id for request_id in notify.req_ids if owns_request(request_id)
+            ]
+            if not owned_ids:
+                retained_c2e.append(notify)
+                continue
+            if len(owned_ids) != len(notify.req_ids):
+                raise RuntimeError("[LWD] cannot expire a mixed-edge C2E batch")
+            request_ids.update(owned_ids)
+        self._scheduler.pending_c2e[:] = retained_c2e
+
+        for request_id in request_ids:
+            self.request_seqnos.pop(request_id, None)
+            self.clear_retired(request_id)
+        return sorted(request_ids)
 
     def retire_pending_add(self, request_id: str, nonce: int) -> None:
         """Remember that `request_id`'s generation `nonce` was aborted while

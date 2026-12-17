@@ -881,15 +881,20 @@ class LwdUcxChannel:
         self._broken_event.set()  # wake the supervisor/accept threads to exit
         with contextlib.suppress(queue.Full):
             self._q.put_nowait(None)
+        if self._srv_fd is not None:
+            with contextlib.suppress(Exception):
+                _sock.c_close(self._srv_fd)
+            self._srv_fd = None
         if self._thread is not None:
             self._thread.join(timeout=timeout)
         for th in (self._sup_thread, self._acc_thread):
             if th is not None:
                 th.join(timeout=timeout)
-        if self._srv_fd is not None:
-            with contextlib.suppress(Exception):
-                _sock.c_close(self._srv_fd)
-            self._srv_fd = None
+        threads = (self._thread, self._sup_thread, self._acc_thread)
+        if any(th is not None and th.is_alive() for th in threads):
+            raise TimeoutError(
+                f"ucx channel {self._name} threads still running during close"
+            )
         # drain links that were never adopted
         while True:
             try:

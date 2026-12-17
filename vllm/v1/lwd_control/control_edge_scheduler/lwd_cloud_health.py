@@ -11,27 +11,37 @@ decides *where to probe*, not *whether a request may be admitted*.
 
 from __future__ import annotations
 
+import hashlib
 import time
 
-LwdCloudDpId = tuple[int, int]
+LwdInstanceId = int | str
+LwdCloudDpId = tuple[LwdInstanceId, int]
+
+
+def _lwd_edge_rank(edge_id: LwdInstanceId) -> int:
+    if isinstance(edge_id, int):
+        return edge_id
+    return int.from_bytes(hashlib.sha256(edge_id.encode()).digest()[:8], "big")
 
 
 def lwd_rotate_targets(
-    targets: tuple[LwdCloudDpId, ...], edge_id: int
+    targets: tuple[LwdCloudDpId, ...], edge_id: LwdInstanceId
 ) -> tuple[LwdCloudDpId, ...]:
     """Rotate DP targets so the edge's staggered first target leads.
 
     Edges are staggered over the cloud x DP cross product: the cloud rank
     advances first (``edge_id % cloud_count``), then the DP rank inside that
-    cloud (``edge_id // cloud_count`` modulo the cloud's DP count).
+    cloud (``edge_id // cloud_count`` modulo the cloud's DP count). Dynamic
+    names use a stable SHA-256 rank rather than Python's randomized hash.
     """
     ordered = sorted(set(targets))
     if not ordered:
         return ()
+    edge_rank = _lwd_edge_rank(edge_id)
     clouds = sorted({cloud_id for cloud_id, _dp_idx in ordered})
-    first_cloud = clouds[edge_id % len(clouds)]
+    first_cloud = clouds[edge_rank % len(clouds)]
     cloud_dps = [dp_idx for cloud_id, dp_idx in ordered if cloud_id == first_cloud]
-    first_dp = cloud_dps[(edge_id // len(clouds)) % len(cloud_dps)]
+    first_dp = cloud_dps[(edge_rank // len(clouds)) % len(cloud_dps)]
     start = ordered.index((first_cloud, first_dp))
     return tuple(ordered[start:] + ordered[:start])
 
@@ -39,7 +49,9 @@ def lwd_rotate_targets(
 class LwdCloudHealthTracker:
     """Track DP health without changing existing request bindings."""
 
-    def __init__(self, targets: tuple[LwdCloudDpId, ...], edge_id: int = 0) -> None:
+    def __init__(
+        self, targets: tuple[LwdCloudDpId, ...], edge_id: LwdInstanceId = 0
+    ) -> None:
         self._edge_id = edge_id
         self._targets = lwd_rotate_targets(targets, edge_id)
         self._failures = dict.fromkeys(self._targets, 0)
@@ -73,6 +85,12 @@ class LwdCloudHealthTracker:
         if target in self._failures:
             return
         self._failures[target] = 0
+        self._targets = lwd_rotate_targets(tuple(self._failures), self._edge_id)
+
+    def remove_target(self, target: LwdCloudDpId) -> None:
+        self._failures.pop(target, None)
+        self._cooldown_until.pop(target, None)
+        self._silent = self._silent - {target}
         self._targets = lwd_rotate_targets(tuple(self._failures), self._edge_id)
 
     @property

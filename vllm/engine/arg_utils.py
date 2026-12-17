@@ -79,6 +79,7 @@ from vllm.config.cache import (
     MambaDType,
     PrefixCachingHashAlgo,
 )
+from vllm.config.compilation import CUDAGraphMode
 from vllm.config.device import Device
 from vllm.config.kernel import (
     PASSTHROUGH_ALL2ALL_BACKEND,
@@ -2930,7 +2931,49 @@ class EngineArgs:
             shutdown_timeout=self.shutdown_timeout,
         )
 
+        # VllmConfig construction is where the effective graph mode is resolved.
+        if lwd_config is not None and lwd_config.role == "edge":
+            self._validate_lwd_edge_startup_config(
+                config.compilation_config, config.load_config, config.speculative_config
+            )
+
         return config
+
+    @staticmethod
+    def _validate_lwd_edge_startup_config(
+        compilation_config: CompilationConfig,
+        load_config: LoadConfig,
+        speculative_config: SpeculativeConfig | None,
+    ) -> None:
+        errors: list[str] = []
+        cudagraph_mode = compilation_config.cudagraph_mode
+        if cudagraph_mode != CUDAGraphMode.NONE:
+            errors.append(
+                "[LWD] Graph capture is not supported on the edge "
+                f"(cudagraph_mode={cudagraph_mode}). "
+                "Set cudagraph_mode to NONE in --compilation-config."
+            )
+
+        extra_config = load_config.model_loader_extra_config
+        if isinstance(extra_config, dict):
+            enable_multithread_load = extra_config.get("enable_multithread_load", False)
+            if enable_multithread_load is not False:
+                errors.append(
+                    "[LWD] Multithreaded weight loading is not supported on the edge "
+                    f"(enable_multithread_load={enable_multithread_load!r}). "
+                    "Omit it or set it to false in "
+                    "--model-loader-extra-config."
+                )
+
+        if speculative_config is not None:
+            errors.append(
+                "[LWD] Speculative decoding is not supported on the edge "
+                f"(method={speculative_config.method}). "
+                "Omit --speculative-config and --spec-* options."
+            )
+
+        if errors:
+            raise ValueError("\n".join(errors))
 
     def _check_feature_supported(self):
         """Raise an error if the feature is not supported."""

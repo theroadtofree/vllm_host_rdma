@@ -14,9 +14,13 @@ vllm.logger/envs 完整链的用例(test_lwd_config)在此类环境模块级
 from __future__ import annotations
 
 import importlib.util
+import logging
 import sys
 import types
+from collections.abc import Iterator
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VLLM_PKG_DIR = REPO_ROOT / "vllm"
@@ -37,3 +41,30 @@ if importlib.util.find_spec("torch") is None and "vllm" not in sys.modules:
     utils_stub = types.ModuleType("vllm.utils")
     utils_stub.__path__ = [str(VLLM_PKG_DIR / "utils")]
     sys.modules["vllm.utils"] = utils_stub
+
+
+class _Capture(logging.Handler):
+    def __init__(self, records: list[logging.LogRecord]) -> None:
+        super().__init__(level=logging.INFO)
+        self._records = records
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self._records.append(record)
+
+
+@pytest.fixture
+def lwd_records() -> Iterator[list[logging.LogRecord]]:
+    """Capture on ``vllm.lwd_logger`` itself: it does not propagate to the
+    root logger, so caplog never sees its records."""
+    from vllm.lwd_logger import lwd_logger
+
+    records: list[logging.LogRecord] = []
+    handler = _Capture(records)
+    previous_level = lwd_logger.level
+    lwd_logger.setLevel(logging.INFO)
+    lwd_logger.addHandler(handler)
+    try:
+        yield records
+    finally:
+        lwd_logger.removeHandler(handler)
+        lwd_logger.setLevel(previous_level)

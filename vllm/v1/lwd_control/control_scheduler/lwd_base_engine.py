@@ -193,6 +193,8 @@ class LwdBaseEngineCore(EngineCoreProc):
         applies only the connections of its own instance (see the apply
         hooks). Device comm never watches — the HCCL path stays
         untouched."""
+        if self.lwd_config.topology.dynamic_membership:
+            return False
         scene = self.lwd_config.topology.deployment.scene
         return self.lwd_config.topology.is_host_comm and (
             scene == "lwd_cluster"

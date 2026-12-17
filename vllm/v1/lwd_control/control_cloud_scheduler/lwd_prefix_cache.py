@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
+import copy
 from math import lcm
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vllm.lwd_logger import lwd_logger
 
@@ -328,13 +329,23 @@ class LwdProbeQueryAdapter:
         cloud_id: int,
         *,
         prefix_caching: bool = True,
+        coordinator: Any | None = None,
     ) -> None:
         self._manager = manager
+        # The hit search runs against this coordinator: the manager's live one
+        # on the engine thread, or a replica-backed view on the probe responder.
+        self._coordinator = manager.coordinator if coordinator is None else coordinator
         self._hash_block_size = hash_block_size
         self._alignment_tokens = alignment_tokens
         self._instance_id = instance_id
         self._cloud_id = cloud_id
         self._prefix_caching = prefix_caching
+
+    def with_coordinator(self, coordinator: Any) -> LwdProbeQueryAdapter:
+        """Same lookup configuration against another coordinator."""
+        view = copy.copy(self)
+        view._coordinator = coordinator
+        return view
 
     def _query(self, manifest: LwdPrefixManifest) -> LwdProbeResult:
         from vllm.v1.lwd_control.lwd_comm.lwd_prefix import LwdProbeResult
@@ -362,7 +373,7 @@ class LwdProbeQueryAdapter:
                 "LWD manifest block size must match the cloud hash block size "
                 f"({manifest.block_size} != {self._hash_block_size})"
             )
-        _, hit, _ = self._manager.coordinator.find_longest_cache_hit(
+        _, hit, _ = self._coordinator.find_longest_cache_hit(
             list(manifest.full_block_hashes),
             max_cache_hit_length=max(0, manifest.prompt_tokens - 1),
         )

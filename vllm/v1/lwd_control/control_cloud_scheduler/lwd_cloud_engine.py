@@ -28,6 +28,7 @@ import msgspec
 import torch
 
 from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
+from vllm.config.lwd.topology import LwdDP, LwdDPConnection
 from vllm.lwd_logger import lwd_logger
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.kv_cache_utils import BlockHash
@@ -42,6 +43,16 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_scheduler import (
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefix_cache import (
     LwdProbeQueryAdapter,
     init_lwd_prefix_cache,
+)
+from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_prefix_admission import (
+    lwd_build_probe_responder,
+    lwd_prefix_replay_start,
+    lwd_refill_edge_shortfall,
+    lwd_truncate_to_edge_start,
+)
+from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_probe_responder import (
+    LwdPrefixIndexReplica,
+    LwdProbeResponder,
 )
 from vllm.v1.lwd_control.control_scheduler.lwd_base_engine import (
     LwdBaseEngineCore,
@@ -74,6 +85,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     lwd_decode_structured_outputs,
 )
 from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_protocol import LwdConnectionKey
 from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.request import Request
 
@@ -160,10 +172,8 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             for connection in vllm_config.lwd_config.connections
             if connection.connection_id.dp_idx == dp_idx
         )
-        if not connections:
-            # A topology connection set is the single source of edge routing:
-            # fabricating a default edge here would misroute every hint of
-            # this DP rank, so an empty set is a wiring error, not a default.
+        if not connections and not vllm_config.lwd_config.topology.dynamic_membership:
+            # A static topology is the single source of edge routing.
             raise ValueError(
                 f"[LWD] cloud DP rank {dp_idx} of instance "
                 f"{vllm_config.lwd_config.instance_id} has no edge connection"
@@ -231,7 +241,33 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_edges: set[LwdPeer] = set()
         self._lwd_seen_connections: set[LwdConnectionId] = set()
         self._lwd_ledger = LwdCloudLedger(self.scheduler)
+        self._lwd_engine_index = int(
+            self.vllm_config.parallel_config.data_parallel_index
+        )
+        self._lwd_membership_runtime = None
+        if self.lwd_config.topology.dynamic_membership:
+            from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_cloud_adapter import (
+                LwdCloudEngineAdapter,
+            )
+            from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_cloud_runtime import (
+                LwdCloudMembershipRuntime,
+            )
+
+            self._lwd_membership_runtime = LwdCloudMembershipRuntime(
+                LwdCloudEngineAdapter(self),
+                self._lwd_engine_index,
+                peer_liveness_timeout_s=(
+                    self.lwd_config.topology.control_plane.peer_liveness_timeout_s
+                ),
+            )
         self.scheduler.lwd_hash_block_size = self._lwd_hash_block_size
+        if self.lwd_config.topology.dynamic_membership:
+            lwd_logger.info(
+                "[LWD] dynamic cloud timeouts handshake=%.1fs "
+                "peer_liveness=%.1fs release=10.0s",
+                self.lwd_config.topology.control_plane.handshake_timeout_s,
+                self.lwd_config.topology.control_plane.peer_liveness_timeout_s,
+            )
         prefix_hash_block_size = self._lwd_hash_block_size
         coordination = self.lwd_config.coordination
         self._lwd_probe_query = None
@@ -247,8 +283,16 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 manager=self.scheduler.kv_cache_manager,
                 hash_block_size=self._lwd_hash_block_size,
                 alignment_tokens=self._lwd_prefix_state.alignment_tokens,
-                instance_id=f"cloud-{self.lwd_config.instance_id}",
-                cloud_id=self.lwd_config.instance_id,
+                instance_id=(
+                    self.lwd_config.instance.name
+                    if self.lwd_config.topology.dynamic_membership
+                    else f"cloud-{self.lwd_config.instance_id}"
+                ),
+                cloud_id=(
+                    self.lwd_config.instance.name
+                    if self.lwd_config.topology.dynamic_membership
+                    else self.lwd_config.instance_id
+                ),
                 # With caching off the query only carries placement/health;
                 # the manifest chain is built at the edge's own granularity,
                 # so the cloud hash-block-size contract does not apply.
@@ -257,6 +301,8 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self.scheduler.lwd_prefix_hits = self._lwd_ledger.prefix_hits
         self._lwd_coord_pending: queue.Queue[dict[str, Any]] = queue.Queue()
         self._lwd_control_processor = None
+        self._lwd_probe_replica: LwdPrefixIndexReplica | None = None
+        self._lwd_probe_responder: LwdProbeResponder | None = None
         self.cloud_control_event_queue = getattr(
             self, "cloud_control_event_queue", None
         )
@@ -274,6 +320,17 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 self._lwd_coord_pending,
                 self.cloud_control_event_queue,
                 poll_budget=coordination.probe_poll_budget,
+                membership_handler=self._lwd_handle_membership_command,
+            )
+            assert self._lwd_probe_query is not None
+            (
+                self._lwd_probe_responder,
+                self._lwd_probe_replica,
+            ) = lwd_build_probe_responder(
+                self._lwd_probe_query,
+                self._lwd_prefix_enabled,
+                self.scheduler.kv_cache_manager,
+                self.cloud_control_event_queue,
             )
             threading.Thread(
                 target=self._lwd_coord_wake_loop,
@@ -281,9 +338,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 daemon=True,
             ).start()
         self._lwd_cloud_conc_last_log = 0.0
-        self._lwd_engine_index = int(
-            self.vllm_config.parallel_config.data_parallel_index
-        )
         sched_config = self.vllm_config.scheduler_config
         # Scheduling limits are checked by the edge. The coordinator address
         # lets the edge
@@ -300,6 +354,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             prefix_alignment_required=self._lwd_prefix_state.alignment_required,
             prefix_use_eagle=self._lwd_prefix_state.use_eagle,
             prefix_hash_block_size=prefix_hash_block_size,
+            prefix_replay_tokens=getattr(self.scheduler, "prefix_replay_tokens", 0),
         )
         self._lwd_register_recv_hint()
         # Business messages are handed to the engine input queue. Request,
@@ -392,6 +447,14 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_ledger.latest_seqnos.pop(connection, None)
         self._lwd_ledger.pending_seqnos.pop(connection, None)
         self._lwd_send_until_queued(peer, self._lwd_cloud_params)
+        if self._lwd_membership_runtime is not None:
+            self._lwd_membership_runtime.note_registered(
+                LwdConnectionKey(
+                    str(peer.instance_id),
+                    str(self.lwd_config.instance.name),
+                    self._lwd_engine_index,
+                )
+            )
         lwd_logger.info(
             "[LWD][cloud] edge %s registered; scheduling limits sent: %s",
             peer,
@@ -433,16 +496,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             lwd_observability.count(self._lwd_connection_of(peer), "DOWN", "C2E_SENT")
         _lwd_log_sent_to_edge(peer, message)
 
-    def _lwd_prefix_replay_start(self, request: Request, hit_tokens: int) -> int:
-        connector = self.scheduler.connector
-        if hit_tokens <= 0 or (
-            connector is not None
-            and self.scheduler._load_restores_replay_window(request)
-        ):
-            return hit_tokens
-        replay_tokens = getattr(self.scheduler, "prefix_replay_tokens", 0)
-        return hit_tokens - min(hit_tokens, replay_tokens)
-
     def _lwd_send_prefix_ready(
         self, request_id: str, hit_tokens: int, nonce: int, error: str = ""
     ) -> None:
@@ -461,7 +514,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             return
         request = self.scheduler.requests.get(request_id)
         replay_start = (
-            self._lwd_prefix_replay_start(request, hit_tokens)
+            lwd_prefix_replay_start(self.scheduler, request, hit_tokens)
             if request is not None
             else hit_tokens
         )
@@ -577,6 +630,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             lwd_logger.exception("[LWD][prefix] reserve failed req=%s", request_id)
             self._lwd_send_prefix_ready(request_id, 0, nonce, error=str(exc))
             return
+        hit_tokens = lwd_truncate_to_edge_start(self.scheduler, request, hit_tokens)
         try:
             super().add_request(request, request_wave)
         except Exception:
@@ -587,6 +641,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             raise
         self._lwd_publish_usage_start(request)
         self._lwd_ledger.prefix_hits[request_id] = hit_tokens
+        lwd_refill_edge_shortfall(self.scheduler, request, hit_tokens)
         self._lwd_send_prefix_ready(request_id, hit_tokens, nonce)
 
     def _lwd_register_recv_hint(self) -> None:
@@ -675,6 +730,20 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             getattr(msg, "seqno", "-"),
         )
         connection_id = self._lwd_connection_of(peer)
+        if (
+            self._lwd_membership_runtime is not None
+            and not isinstance(msg, LwdAbortNotify)
+            and self._lwd_membership_runtime.is_draining(
+                LwdConnectionKey(
+                    str(peer.instance_id),
+                    str(self.lwd_config.instance.name),
+                    self._lwd_engine_index,
+                )
+            )
+        ):
+            if isinstance(msg, LwdRequestNotify):
+                self._lwd_send_error_c2e(peer, msg.request_id, msg.prefix_nonce)
+            return
         if isinstance(msg, LwdRangeNotify):
             lwd_observability.count(connection_id, "UP", "RANGE_RECEIVED")
         if connection_id in self._lwd_ledger.failed_connections:
@@ -705,7 +774,28 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         else:
             self._lwd_handle_abort_notify(msg)
 
+    def _lwd_dynamic_connection(self, edge_name: str) -> LwdDPConnection:
+        local = self.lwd_config.instance.dp[self._lwd_engine_index]
+        connection = LwdConnectionId(
+            edge_name, self.lwd_config.instance.name, self._lwd_engine_index
+        )
+        return LwdDPConnection(
+            connection,
+            LwdDP(dp_idx=0, addr=local.addr),
+            local,
+        )
+
+    def _lwd_handle_membership_command(self, command: dict[str, Any]) -> None:
+        if self._lwd_membership_runtime is not None:
+            self._lwd_membership_runtime.handle(command)
+
     def _lwd_connection_of(self, peer: LwdPeer) -> LwdConnectionId:
+        if self.lwd_config.topology.dynamic_membership:
+            return LwdConnectionId(
+                peer.instance_id,
+                self.lwd_config.instance.name,
+                self._lwd_engine_index,
+            )
         return LwdConnectionId(
             peer.instance_id, self.lwd_config.instance_id, peer.dp_rank
         )
@@ -1057,6 +1147,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         request.lwd_mrope_positions = extra.mrope_positions
         request.lwd_image_placeholder_spans = list(extra.image_placeholder_spans)
         request.lwd_prefix_nonce = req_notify.prefix_nonce
+        # A speculative edge already embeds from its probe hit: that row is
+        # the stager's floor and the cloud schedules no lower than it.
+        request.lwd_prefix_speculative = req_notify.prefix_speculative
+        request.lwd_prefix_start = req_notify.prefix_hit_tokens
         request.lwd_wire_hashes_adopted = (
             local_hasher is not None and len(req_notify.block_hashes) == expected
         )
@@ -1089,23 +1183,32 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         return sampling_params
 
     def _lwd_coord_wake_loop(self) -> None:
-        """Move MP commands to a local queue and wake the engine thread."""
+        """Hand MP commands to the probe responder, or when it declines (not a
+        probe, replica invalid) to a local queue that wakes the engine thread."""
         command_queue = self.cloud_control_command_queue
         assert command_queue is not None, (
             "[LWD] coordination wake loop requires the control command queue"
         )
+        responder = self._lwd_probe_responder
         while True:
             try:
                 command = command_queue.get()
             except (EOFError, OSError):
                 return
+            if responder is not None and responder.answer(command):
+                continue
             self._lwd_coord_pending.put(command)
             self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
 
     def _lwd_poll_coordination(self) -> None:
+        if self._lwd_membership_runtime is not None:
+            self._lwd_membership_runtime.poll()
         probe_query = getattr(self, "_lwd_probe_query", None)
         if probe_query is None:
             return
+        replica = getattr(self, "_lwd_probe_replica", None)
+        if replica is not None:
+            replica.resync_if_needed()
         processor = getattr(
             self, "cloud_control_processor", self._lwd_control_processor
         )

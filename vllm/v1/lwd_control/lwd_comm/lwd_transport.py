@@ -235,13 +235,7 @@ class LwdCloudTransport(LwdControlTransport):
 
 class LwdEdgeTransport(LwdControlTransport):
     """DEALERs connected by the edge, one per cloud DP rank; messages are
-    [kind, body].
-
-    One socket per link: a DEALER with several connects would round-robin
-    sends across the clouds and replies could not be attributed to a link.
-    Link i connects to cloud DP rank i and carries the identity of that
-    link's handshake; a full or unestablished link reports EAGAIN for its
-    own sends only.
+    [kind, body]. Removed links leave a tombstone so sibling indices stay stable.
     """
 
     _SOCKET_TYPE = zmq.DEALER
@@ -249,7 +243,7 @@ class LwdEdgeTransport(LwdControlTransport):
     def __init__(
         self, endpoints: tuple[str, ...], identities: tuple[bytes, ...]
     ) -> None:
-        super().__init__(endpoints[0])
+        super().__init__(endpoints[0] if endpoints else "inproc://lwd-no-cloud")
         if len(endpoints) != len(identities):
             raise ValueError(
                 f"[LWD] one identity per link, got {len(endpoints)} endpoints "
@@ -257,7 +251,7 @@ class LwdEdgeTransport(LwdControlTransport):
             )
         self._endpoints = endpoints
         self._identities = identities
-        self._links: list[zmq.Socket] = []
+        self._links: list[zmq.Socket | None] = []
         self._ctrl_tos: int | None = None
 
     def _new_link(self, ctx: zmq.Context, endpoint: str, identity: bytes) -> zmq.Socket:
@@ -275,9 +269,6 @@ class LwdEdgeTransport(LwdControlTransport):
             if is_valid_ipv6_address(host):
                 link.setsockopt(zmq.IPV6, 1)
             link.setsockopt(zmq.IDENTITY, identity)
-            # Never queue frames for a link that is not established:
-            # sends report a full link (EAGAIN) instead of piling up
-            # until the cloud appears.
             link.setsockopt(zmq.IMMEDIATE, 1)
             link.connect(endpoint)
         except Exception:
@@ -286,8 +277,6 @@ class LwdEdgeTransport(LwdControlTransport):
         return link
 
     def open(self, ctx: zmq.Context, ctrl_tos: int | None = None) -> None:
-        # Stored once so _new_link also marks the links the dynamic
-        # scale-out opens later (open_link runs long after this call).
         self._ctrl_tos = ctrl_tos
         for endpoint, identity in zip(self._endpoints, self._identities):
             try:
@@ -298,30 +287,58 @@ class LwdEdgeTransport(LwdControlTransport):
             self._links.append(link)
 
     def open_link(self, ctx: zmq.Context, endpoint: str, identity: bytes) -> zmq.Socket:
-        """Open one more DEALER mid-run (a runtime topology increment).
-        Only the plane's IO thread calls this and owns the new socket's
-        poller registration. IMMEDIATE keeps a send to a cloud that has
-        not started at EAGAIN, so the HELLO retry keeps ticking until it
-        does."""
+        """Open one more DEALER on the owning IO thread."""
         link = self._new_link(ctx, endpoint, identity)
         self._links.append(link)
         return link
 
+    def remove_link(self, index: int) -> zmq.Socket | None:
+        if not 0 <= index < len(self._links):
+            return None
+        link = self._links[index]
+        if link is None:
+            return None
+        self._links[index] = None
+        link.close(linger=0)
+        return link
+
     @property
     def socket(self) -> zmq.Socket:
-        if not self._links:
-            raise RuntimeError("control link transport is not open")
-        return self._links[0]
+        for link in self._links:
+            if link is not None:
+                return link
+        raise RuntimeError("control link transport is not open")
 
     @property
     def sockets(self) -> list[zmq.Socket]:
-        return list(self._links)
+        return [link for link in self._links if link is not None]
+
+    def recv_all(self) -> list[LwdInboundFrame]:
+        frames: list[LwdInboundFrame] = []
+        for link_index, socket in enumerate(self._links):
+            if socket is None:
+                continue
+            while True:
+                try:
+                    parts = socket.recv_multipart(zmq.NOBLOCK)
+                except zmq.Again:
+                    break
+                frame = self._parse(parts, link_index)
+                if frame is None:
+                    logger.warning(
+                        "control link %s: dropped malformed message of %d parts",
+                        self.endpoint,
+                        len(parts),
+                    )
+                    continue
+                frames.append(frame)
+        return frames
 
     def _configure(self, sock: zmq.Socket) -> None:
-        return None  # options set per link in open()
+        return None
 
     def _attach(self, sock: zmq.Socket) -> None:
-        return None  # links attached in open()
+        return None
 
     def _parse(self, parts: list[bytes], link: int) -> LwdInboundFrame | None:
         if len(parts) != 2:
@@ -334,11 +351,16 @@ class LwdEdgeTransport(LwdControlTransport):
     def _send(self, kind: bytes, body: bytes, identity: bytes | None) -> None:
         if identity is None:
             raise ValueError("DEALER send requires a link index")
-        link = int(identity)
-        self._links[link].send_multipart((kind, body), zmq.NOBLOCK)
+        index = int(identity)
+        if not 0 <= index < len(self._links) or self._links[index] is None:
+            raise zmq.Again()
+        socket = self._links[index]
+        assert socket is not None
+        socket.send_multipart((kind, body), zmq.NOBLOCK)
 
     def close(self) -> None:
         """Idempotent; pending outbound frames are discarded."""
         for link in self._links:
-            link.close(linger=0)
+            if link is not None:
+                link.close(linger=0)
         self._links = []

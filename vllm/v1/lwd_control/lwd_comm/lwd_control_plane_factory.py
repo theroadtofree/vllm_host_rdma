@@ -108,7 +108,11 @@ def _lwd_cloud_spec(
     assert local.ctrl_port is not None, "topology requires ctrl_port on clouds"
     bind_host = _LWD_IPV6_ANY if is_valid_ipv6_address(local.addr) else _LWD_IPV4_ANY
     return LwdCloudControlPlaneSpec(
-        instance_id=lwd_config.instance_id,
+        instance_id=(
+            lwd_config.instance.name
+            if lwd_config.topology.dynamic_membership
+            else lwd_config.instance_id
+        ),
         dp_rank=dp_rank,
         dp_size=dp_size,
         bind_endpoint=make_zmq_path("tcp", bind_host, local.ctrl_port),
@@ -139,7 +143,11 @@ def _lwd_edge_spec(
     connections = sorted(lwd_config.connections, key=lambda c: c.connection_id)
     cloud_dp_sizes = {cloud.id: len(cloud.dp) for cloud in lwd_config.topology.clouds}
     return LwdEdgeControlPlaneSpec(
-        instance_id=lwd_config.instance_id,
+        instance_id=(
+            lwd_config.instance.name
+            if lwd_config.topology.dynamic_membership
+            else lwd_config.instance_id
+        ),
         dp_rank=dp_rank,
         dp_size=dp_size,
         cloud_endpoints=tuple(

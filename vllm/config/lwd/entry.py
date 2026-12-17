@@ -3,7 +3,7 @@
 """Original path/role/instance entry, without parallel or model projection."""
 
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, NotRequired
 
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import TypedDict
@@ -17,7 +17,7 @@ from .topology import LwdDPConnection, LwdId, LwdInstance, LwdString, LwdTopolog
 class _LwdEntry(TypedDict):
     path: LwdString
     role: Literal["edge", "cloud"]
-    instance_id: LwdId
+    instance_id: NotRequired[LwdId]
 
 
 @dataclass(frozen=True)
@@ -47,8 +47,16 @@ class LwdConfig:
                 "from your lwd_config.yaml."
             )
         entry = TypeAdapter(_LwdEntry).validate_python(raw)
-        path, role, identity = entry["path"], entry["role"], entry["instance_id"]
-        return cls.from_topology(path, role, identity, LwdTopology.from_file(path))
+        path, role = entry["path"], entry["role"]
+        identity = entry.get("instance_id")
+        topology = LwdTopology.from_file(path)
+        if identity is None:
+            if not topology.dynamic_membership:
+                raise ValueError("[LWD] static configuration requires instance_id")
+            identity = 0
+        elif topology.dynamic_membership:
+            raise ValueError("[LWD] dynamic configuration uses name, not instance_id")
+        return cls.from_topology(path, role, identity, topology)
 
     @classmethod
     def from_topology(
@@ -59,15 +67,17 @@ class LwdConfig:
         topology: LwdTopology,
     ) -> "LwdConfig":
         """Build an entry around an already parsed in-memory topology."""
-        instance = topology.instance(role, identity)
+        instance = (
+            topology.local_instance(role)
+            if topology.dynamic_membership
+            else topology.instance(role, identity)
+        )
         coordination = None
-        # coordination is embedded in each instance, not at the top level.
         if instance.coordination is not None:
             coord_dict = asdict(instance.coordination)
-            coordination = LwdCoordinationConfig.from_dict(
-                coord_dict,
-                cloud_id=identity if role == "cloud" else None,
-            )
+            if role == "cloud":
+                coord_dict["instance_id"] = instance.name or f"cloud-{identity}"
+            coordination = LwdCoordinationConfig.from_dict(coord_dict)
             coordination.validate_role(role)
         return cls(
             path,
@@ -79,6 +89,8 @@ class LwdConfig:
 
     @property
     def instance(self) -> LwdInstance:
+        if self.topology.dynamic_membership:
+            return self.topology.local_instance(self.role)
         return self.topology.instance(self.role, self.instance_id)
 
     @property

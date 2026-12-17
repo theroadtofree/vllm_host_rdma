@@ -38,7 +38,12 @@ from vllm.v1.worker.worker_base import WorkerBase
 
 
 class _EmbeddingModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.embed_input_ids_arg: torch.Tensor | None = None
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        self.embed_input_ids_arg = input_ids
         return input_ids.to(torch.bfloat16).unsqueeze(-1).repeat(1, 2)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -348,6 +353,11 @@ def test_lwd_resume_uses_prompt_boundary_for_remote_rows(
     assert inputs_embeds.view(4, 2).tolist() == stage.host.view(4, 2).tolist()
     assert stage.consumed_rows("r1") == 4
     assert runner.model_state.next_prompt_embeds[req_index].tolist() == [0.0, 0.0]
+    # Prompt rows are masked in a private copy, so the batch's ids stay intact.
+    assert (
+        runner.model_state.model.embed_input_ids_arg.data_ptr()
+        != batch.input_ids.data_ptr()
+    )
 
     next_step = SchedulerOutput.make_empty()
     next_step.scheduled_cached_reqs = CachedRequestData(
@@ -381,3 +391,8 @@ def test_lwd_resume_uses_prompt_boundary_for_remote_rows(
 
     assert inputs_embeds.tolist() == [[7.0, 7.0]]
     assert stage.consumed_rows("r1") == 4
+    # Decode has no prompt rows: the batch's ids go to the embedding as-is.
+    assert (
+        runner.model_state.model.embed_input_ids_arg.data_ptr()
+        == batch.input_ids.data_ptr()
+    )

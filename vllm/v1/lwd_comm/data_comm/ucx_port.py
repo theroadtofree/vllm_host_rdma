@@ -381,6 +381,7 @@ class LwdUcxDaemonPort:
         self, cfg: LwdUcxConfig, *, serve: bool, host: str, port: int, ctl_sock: str
     ) -> None:
         self._stopped = False
+        self._closed = False
         self._ready = threading.Event()
         self._staging_cond = threading.Condition()
         self._free_staging: list[int] = []
@@ -582,13 +583,15 @@ class LwdUcxDaemonPort:
         return self._ready.is_set()
 
     def close(self, timeout: float = 2.0) -> None:
-        if self._stopped:
+        if self._closed:
             return
         self._stopped = True
         with contextlib.suppress(Exception):
             self._cmd(_shm.CMD_CLOSE)
         if self._disp.is_alive():
             self._disp.join(timeout=timeout)
+        if self._disp.is_alive():
+            raise TimeoutError("UCX daemon port dispatcher still running during close")
         for fd in (self._wake_daemon_w, self._wake_engine_r):
             with contextlib.suppress(OSError):
                 os.close(fd)
@@ -601,6 +604,7 @@ class LwdUcxDaemonPort:
             self._require_seg().close()
         with self._staging_cond:
             self._staging_cond.notify_all()
+        self._closed = True
 
     # ------------------------------------------------------------------ #
     # internals                                                          #

@@ -1,0 +1,317 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Real Engine adapter and background discovery assembly for dynamic edges."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from .lwd_discovery import (
+    LwdCloudScanner,
+    LwdEdgeDiscovery,
+    LwdEdgeDiscoveryService,
+    lwd_get_json,
+)
+from .lwd_edge_driver import (
+    LwdEdgeCommand,
+    LwdEdgeConnectionDriver,
+    LwdEdgeRuntimeConnector,
+)
+from .lwd_protocol import LwdConnectionKey
+from .lwd_sessions import LwdEdgeMembership
+
+if TYPE_CHECKING:
+    from vllm.config.lwd import LwdConnectionId, LwdDPConnection
+    from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
+        LwdEdgeEngineCore,
+    )
+
+
+def _lwd_make_connection(command: LwdEdgeCommand) -> LwdDPConnection:
+    from vllm.config.lwd import LwdConnectionId, LwdDP, LwdDPConnection
+
+    key = command.key
+    assert key is not None
+    endpoint = command.descriptor.dp[key.dp_idx]
+    cloud = LwdDP(
+        dp_idx=endpoint.dp_idx,
+        addr=endpoint.addr,
+        ctrl_port=endpoint.ctrl_port,
+        data_port=endpoint.data_port,
+        coord_port=command.descriptor.coord_port if key.dp_idx == 0 else None,
+    )
+    return LwdDPConnection(
+        LwdConnectionId(key.edge_name, key.cloud_name, key.dp_idx), command.edge, cloud
+    )
+
+
+def _lwd_make_zmq_path(addr: str, port: int) -> str:
+    from vllm.utils.network_utils import make_zmq_path
+
+    return make_zmq_path("tcp", addr, port)
+
+
+@dataclass(frozen=True)
+class LwdEdgeParamsReady:
+    connection_id: LwdConnectionKey
+
+    @classmethod
+    def from_connection_id(cls, connection_id: LwdConnectionId) -> LwdEdgeParamsReady:
+        if not isinstance(connection_id.edge_id, str) or not isinstance(
+            connection_id.cloud_id, str
+        ):
+            raise ValueError("[LWD] dynamic params require named instances")
+        return cls(
+            LwdConnectionKey(
+                connection_id.edge_id, connection_id.cloud_id, connection_id.dp_idx
+            )
+        )
+
+
+class LwdEdgeRuntimeAdapter:
+    """Calls real Engine/Worker objects only from the Engine thread."""
+
+    def __init__(
+        self,
+        engine: LwdEdgeEngineCore,
+        *,
+        connection_factory: Callable[[LwdEdgeCommand], LwdDPConnection] = (
+            _lwd_make_connection
+        ),
+        zmq_path: Callable[[str, int], str] = _lwd_make_zmq_path,
+    ) -> None:
+        self._engine = engine
+        self._connection_factory = connection_factory
+        self._zmq_path = zmq_path
+
+    @property
+    def edge_name(self) -> str:
+        name = self._engine.lwd_config.instance.name
+        assert name is not None
+        return name
+
+    def build_connection(self, command: LwdEdgeCommand) -> LwdDPConnection:
+        key = command.key
+        if key is None or key.edge_name != self.edge_name:
+            raise ValueError("[LWD] dynamic connection belongs to another edge")
+        runtime_key = (key.cloud_name, key.dp_idx)
+        existing = self._engine._lwd_runtime_connections.get(runtime_key)
+        if existing is not None:
+            return existing
+        command.edge = self._engine.lwd_config.instance.dp[0]
+        connection = self._connection_factory(command)
+        self._engine._lwd_runtime_connections[runtime_key] = connection
+        self._engine.scheduler.lwd_add_runtime_connection(connection.connection_id)
+        self._engine._lwd_register_probe_cloud(connection)
+        return connection
+
+    def open_host(self, connection: LwdDPConnection) -> None:
+        results = self._engine.model_executor.collective_rpc(
+            "lwd_build_runtime_connection", args=(connection,)
+        )
+        self._require_one_worker("build", connection.connection_id, results)
+
+    def wait_host(self, connection: LwdDPConnection, timeout_s: float) -> bool:
+        results = self._engine.model_executor.collective_rpc(
+            "lwd_wait_runtime_connection", args=(connection.connection_id, timeout_s)
+        )
+        if sum(result is False for result in results) == 1 and all(
+            result in (None, False) for result in results
+        ):
+            return False
+        self._require_one_worker("wait", connection.connection_id, results)
+        return True
+
+    @staticmethod
+    def _require_one_worker(
+        operation: str,
+        connection_id: LwdConnectionId,
+        results: list[Any],
+        *,
+        allow_absent: bool = False,
+    ) -> None:
+        present = sum(result is True for result in results)
+        if (present != 1 and not (allow_absent and present == 0)) or any(
+            result not in (None, True) for result in results
+        ):
+            raise RuntimeError(
+                f"[LWD] dynamic Host {operation} for {connection_id} requires "
+                f"exactly one Worker endpoint; results={results!r}"
+            )
+
+    def start_control(self, connection: LwdDPConnection, request: Any) -> None:
+        from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import LwdEdgeControlPlane
+        from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdLinkRegistration
+
+        plane = self._engine._lwd_control_plane
+        assert isinstance(plane, LwdEdgeControlPlane)
+        cloud = connection.cloud
+        assert cloud.ctrl_port is not None
+        plane.add_link(
+            self._zmq_path(cloud.addr, cloud.ctrl_port),
+            connection.connection_id,
+            len(request.dp_indices),
+            registration=LwdLinkRegistration(
+                edge_name=request.edge_name,
+                edge_boot_id=request.edge_boot_id,
+                session_id=request.session,
+                cloud_name=request.cloud_name,
+                cloud_boot_id=request.cloud_boot_id,
+                descriptor_revision=request.descriptor_revision,
+                capability_digest=request.capability_digest,
+            ),
+        )
+
+    def open_route(self, connection_id: LwdConnectionKey) -> None:
+        runtime_key = (connection_id.cloud_name, connection_id.dp_idx)
+        connection = self._engine._lwd_runtime_connections[runtime_key]
+        real_id = connection.connection_id
+        params = self._engine._lwd_cloud_params.get(real_id)
+        if params is None:
+            raise RuntimeError(f"[LWD] {real_id} has no scheduling limits")
+        self._engine._lwd_check_cloud_params(real_id, params)
+        self._check_prefix(real_id, params)
+        self._engine._lwd_serviceable_connections.add(runtime_key)
+        self._engine.scheduler.lwd_add_runtime_route(real_id)
+
+    def _check_prefix(self, connection_id: LwdConnectionId, params: Any) -> None:
+        enabled = self._engine._lwd_prefix_enabled
+        if enabled != params.prefix_caching:
+            raise RuntimeError(
+                f"[LWD] prefix caching mismatch on {connection_id}: "
+                f"edge={enabled} cloud={params.prefix_caching}"
+            )
+        capability = self._capability(params)
+        for existing_id in tuple(self._engine._lwd_cloud_params):
+            if existing_id == connection_id:
+                continue
+            runtime_key = (existing_id.cloud_id, existing_id.dp_idx)
+            if runtime_key not in self._engine._lwd_serviceable_connections:
+                continue
+            other = self._engine._lwd_cloud_params[existing_id]
+            if capability != self._capability(other):
+                raise RuntimeError(
+                    f"[LWD] inconsistent prefix capabilities: {connection_id}"
+                )
+
+    @staticmethod
+    def _capability(params: Any) -> tuple[int, int, bool, bool]:
+        return (
+            params.hash_block_size,
+            params.prefix_alignment_tokens,
+            params.prefix_alignment_required,
+            params.prefix_use_eagle,
+        )
+
+    def configure_prefix(self) -> None:
+        if self._engine._lwd_cloud_params:
+            self._engine._lwd_configure_prefix_cache()
+
+    def begin_release(self, connection_id: LwdConnectionKey) -> None:
+        real_id = self._connection_id(connection_id)
+        runtime_key = (connection_id.cloud_name, connection_id.dp_idx)
+        self._engine._lwd_draining_connections.add(runtime_key)
+        self._engine._lwd_serviceable_connections.discard(runtime_key)
+        request_ids = self._engine.scheduler.lwd_begin_connection_release(real_id)
+        self._engine._lwd_abort_dynamic_requests(real_id, request_ids)
+
+    def connection_idle(self, connection_id: LwdConnectionKey) -> bool:
+        real_id = self._connection_id(connection_id)
+        return self._engine.scheduler.lwd_connection_idle(
+            real_id
+        ) and self._engine._lwd_connection_batches_empty(real_id)
+
+    def finish_release(self, connection_id: LwdConnectionKey) -> None:
+        real_id = self._connection_id(connection_id)
+        results = self._engine.model_executor.collective_rpc(
+            "lwd_remove_runtime_connection", args=(real_id,)
+        )
+        self._require_one_worker("remove", real_id, results, allow_absent=True)
+        done = threading.Event()
+        self._engine._lwd_control_plane.remove_link(real_id, done=done)
+        if not done.wait(30.0):
+            raise TimeoutError(f"[LWD] control link removal timed out: {real_id}")
+        self._engine.scheduler.lwd_finish_connection_release(real_id)
+        runtime_key = (connection_id.cloud_name, connection_id.dp_idx)
+        self._engine._lwd_runtime_connections.pop(runtime_key, None)
+        self._engine._lwd_serviceable_connections.discard(runtime_key)
+        self._engine._lwd_cloud_params.pop(real_id, None)
+        self._engine._lwd_clouds.pop(real_id, None)
+        client = self._engine._lwd_coord_clients.pop(real_id, None)
+        if client is not None:
+            client.shutdown()
+        self._engine._lwd_probe_manager.unregister_connection(real_id)
+        self._engine._lwd_heartbeat.forget(real_id)
+        self._engine._lwd_draining_connections.discard(runtime_key)
+        self.configure_prefix()
+
+    def _connection_id(self, connection_id: LwdConnectionKey) -> LwdConnectionId:
+        connection = self._engine._lwd_runtime_connections.get(
+            (connection_id.cloud_name, connection_id.dp_idx)
+        )
+        if connection is not None:
+            return connection.connection_id
+        from vllm.config.lwd import LwdConnectionId
+
+        return LwdConnectionId(
+            connection_id.edge_name, connection_id.cloud_name, connection_id.dp_idx
+        )
+
+
+def lwd_start_edge_discovery(
+    engine: LwdEdgeEngineCore,
+) -> tuple[LwdEdgeRuntimeConnector, LwdEdgeDiscoveryService]:
+    command_timeout_s = min(
+        60.0, engine.lwd_config.topology.control_plane.handshake_timeout_s
+    )
+    discovery = engine.lwd_config.topology.discovery
+    assert discovery is not None
+    name = engine.lwd_config.instance.name
+    assert name is not None
+    runtime = LwdEdgeRuntimeAdapter(engine)
+    connector = LwdEdgeRuntimeConnector(
+        runtime,
+        timeout_s=engine.lwd_config.topology.control_plane.handshake_timeout_s,
+    )
+
+    def submit(command: LwdEdgeCommand) -> None:
+        from vllm.v1.engine import EngineCoreRequestType
+
+        engine.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, command))
+
+    driver = LwdEdgeConnectionDriver(
+        submit,
+        timeout_s=discovery.connect_timeout,
+        command_timeout_s=command_timeout_s,
+    )
+    membership = LwdEdgeMembership(name, uuid.uuid4().hex)
+    scanner = LwdCloudScanner(discovery, lwd_get_json)
+    service = LwdEdgeDiscoveryService(
+        LwdEdgeDiscovery(
+            scanner,
+            membership,
+            driver,
+            remove_missing_after_s=discovery.remove_missing_after_s,
+            release_executor=ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="lwd-edge-release"
+            ),
+        ),
+        scan_interval_s=discovery.scan_interval_s,
+        missing_retry_max_seconds=discovery.missing_retry_max_seconds,
+    )
+    logging.getLogger(__name__).info(
+        "[LWD] dynamic edge timeouts discovery_http=%.1fs "
+        "handshake=%.1fs command=%.1fs release=%.1fs",
+        discovery.connect_timeout,
+        engine.lwd_config.topology.control_plane.handshake_timeout_s,
+        command_timeout_s,
+        driver._release_timeout_s,
+    )
+    service.start()
+    return connector, service

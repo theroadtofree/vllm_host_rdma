@@ -51,7 +51,7 @@ class LwdGatewayClient(LwdEdgePrefixClient):
         self,
         manifest: LwdPrefixManifest,
         *,
-        edge_id: int,
+        edge_id: int | str,
         model: str,
         multimodal: bool = False,
     ) -> tuple[dict[str, str], dict[str, Any]]:
@@ -70,7 +70,7 @@ class LwdGatewayClient(LwdEdgePrefixClient):
         request_id: str,
         prompt_token_ids: list[int],
         *,
-        edge_id: int,
+        edge_id: int | str,
         model: str,
         manifest: LwdPrefixManifest | None = None,
         media_items: Sequence[Any] = (),

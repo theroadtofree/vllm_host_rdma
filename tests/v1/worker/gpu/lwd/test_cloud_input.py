@@ -254,3 +254,47 @@ def test_window_allocation_events_gate_first_h2d_and_resize() -> None:
         [17.0, 18.0],
         [19.0, 20.0],
     ]
+
+
+def test_decode_step_clears_only_rows_the_lookahead_wrote() -> None:
+    stage = _PromptStage(torch.arange(1, 9, dtype=torch.bfloat16), 2)
+    assembler = LwdCloudInputAssembler(
+        device=torch.device("cpu"),
+        hidden_size=2,
+        max_num_tokens=4,
+        enable_lookahead=True,
+        prompt_stage=stage,
+    )
+    next_prompt_embeds = torch.full((2, 2), 7, dtype=torch.bfloat16)
+
+    assembler.stage_prompt_window(
+        _view(4, 1, 4),
+        torch.zeros((1, 2), dtype=torch.bfloat16),
+        next_prompt_embeds,
+    )
+
+    # Nothing was written by the lookahead copy last step, so a decode step has
+    # nothing to drop and leaves both rows alone.
+    assert next_prompt_embeds.tolist() == [[7.0, 7.0], [7.0, 7.0]]
+
+
+def test_precomputed_plan_stages_the_same_window() -> None:
+    stage = _PromptStage(torch.arange(1, 9, dtype=torch.bfloat16), 2)
+    assembler = LwdCloudInputAssembler(
+        device=torch.device("cpu"),
+        hidden_size=2,
+        max_num_tokens=4,
+        enable_lookahead=True,
+        prompt_stage=stage,
+    )
+    view = _view(0, 2, 4)
+    plan = assembler.prompt_plan(view)
+    inputs_embeds = torch.zeros((2, 2), dtype=torch.bfloat16)
+    next_prompt_embeds = torch.zeros((1, 2), dtype=torch.bfloat16)
+
+    assembler.stage_prompt_window(view, inputs_embeds, next_prompt_embeds, plan=plan)
+
+    assert len(plan) == 1
+    assert inputs_embeds.tolist() == [[1.0, 2.0], [3.0, 4.0]]
+    assert next_prompt_embeds.tolist() == [[5.0, 6.0]]
+    assert stage.consumed == 2

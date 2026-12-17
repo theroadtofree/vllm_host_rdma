@@ -102,19 +102,7 @@ class LwdCloudModelStateMixin(DefaultModelState):
     ) -> torch.Tensor:
         del scheduled_encoder_inputs
         num_tokens = input_batch.num_tokens
-        safe_input_ids = input_batch.input_ids[:num_tokens].clone()
         prompt_len_np = req_states.prompt_len.np[input_batch.idx_mapping_np]
-        for index, req_id in enumerate(input_batch.req_ids):
-            del req_id
-            start = int(input_batch.query_start_loc_np[index])
-            end = int(input_batch.query_start_loc_np[index + 1])
-            prompt_len = int(prompt_len_np[index])
-            computed = int(input_batch.num_computed_tokens_np[index])
-            prompt_rows = min(max(prompt_len - computed, 0), end - start)
-            if prompt_rows > 0:
-                safe_input_ids[start : start + prompt_rows] = 0
-        input_embeddings = self.model.embed_input_ids(safe_input_ids)
-        self.remote_inputs_embeds[:num_tokens].copy_(input_embeddings)
         view = LwdCloudBatchView(
             req_ids=list(input_batch.req_ids),
             idx_mapping_np=input_batch.idx_mapping_np,
@@ -123,11 +111,28 @@ class LwdCloudModelStateMixin(DefaultModelState):
             prompt_len_np=prompt_len_np,
             query_start_loc_np=input_batch.query_start_loc_np,
         )
+        # The plan is built once and reused by the staging step below. A decode
+        # step has no prompt rows, so it embeds the ids it already holds.
+        plan = self.lwd_input_assembler.prompt_plan(view)
+        if plan:
+            # Prompt rows are replaced by the remote window; keep their local
+            # embedding input from carrying a real token id.
+            safe_input_ids = input_batch.input_ids[:num_tokens].clone()
+            for window in plan:
+                start = int(input_batch.query_start_loc_np[window.req_index])
+                safe_input_ids[start : start + window.rows] = 0
+            input_embeddings = self.model.embed_input_ids(safe_input_ids)
+        else:
+            input_embeddings = self.model.embed_input_ids(
+                input_batch.input_ids[:num_tokens]
+            )
+        self.remote_inputs_embeds[:num_tokens].copy_(input_embeddings)
         self.lwd_input_assembler.stage_prompt_window(
             view,
             self.remote_inputs_embeds,
             self.next_prompt_embeds,
             input_batch.input_ids[:num_tokens],
+            plan=plan,
         )
         return self.remote_inputs_embeds[: input_batch.num_tokens_after_padding]
 
