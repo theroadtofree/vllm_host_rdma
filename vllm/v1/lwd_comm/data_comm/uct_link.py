@@ -153,6 +153,7 @@ def stripe_plan(size: int, n_eps: int, align: int = 4096) -> list[tuple[int, int
     plan.append((chunk * (n_active - 1), size - chunk * (n_active - 1)))
     return plan
 
+
 # generous bound for a packed rkey (rc_verbs rkeys are small); the exact
 # size comes from md_attr.rkey_packed_size at link construction
 _RKEY_MAX = 64

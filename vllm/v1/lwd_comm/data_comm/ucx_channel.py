@@ -101,6 +101,7 @@ def make_cfg(backend: Any = DEFAULT_BACKEND, **fields: Any) -> Any:
     names = {f.name for f in dataclasses.fields(cls)}
     return cls(**{k: v for k, v in fields.items() if k in names})
 
+
 # module-level convenience aliases: code that reaches through the module
 # (ucx_channel.logger, monkeypatched loggers in tests) sees the UCT
 # implementation's objects

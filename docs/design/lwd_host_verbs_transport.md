@@ -65,11 +65,11 @@ put/doorbell/ACK 协议本来就是 verbs 语义（`_put_send` 注释明确依�
 
 沿用 UHC1 的"固定头 + body"单往返结构，字段替换：
 
-<<<<<<< HEAD
-```
-=======
 ```text
+头（网络序）: magic="UHC3\0\0\0\0", max_msg(u64), session(u64),
+             token(u64), n_slots(u32), caps_len(u32), put_thresh(u32)
 body:  tag_qp  { gid(16B), qpn(u32), psn(u32), gid_idx(u32) }
+       data_qp { gid(16B), qpn(u32), psn(u32), gid_idx(u32) }
        caps    { slot_addr(u64) + rkey(u32) + rsvd(u32) } × n_slots
 ```
 
@@ -98,11 +98,7 @@ body:  tag_qp  { gid(16B), qpn(u32), psn(u32), gid_idx(u32) }
 
 ## 6. verbs 资源模型（每条链路）
 
-<<<<<<< HEAD
-```
-=======
 ```text
->>>>>>> wtt/main
 PD (per link) ─┬─ CQ_send ── tag QP ── WR 池（预构建）
                ├─ CQ_send ── data QP ─ WR 池（预构建）
                └─ MR × n_blocks（每块一个 MR：LOCAL_WRITE | REMOTE_WRITE）
@@ -178,11 +174,7 @@ worker/tag 前缀/串行握手/posts 撤回等机制全部不需要）。
 
 ## 附录 A：QP modify 参数表
 
-<<<<<<< HEAD
-```
-=======
 ```text
->>>>>>> wtt/main
 INIT : pkey_index=0, port_num=<TCP 本端口所在 port>, qp_access_flags=0
 RTR  : dest_qp_num=<对端 qpn>, rq_psn=<对端 psn>, max_dest_rd_atomic=1,
        min_rnr_timer=12, path_mtu=<port active_mtu>,
@@ -224,11 +216,7 @@ post_send/post_recv/poll_cq/destroy_*`。
 4. **收发内核**：
    - 小帧（≤64KB 或非 staging 块）：`link.am_bcopy(tag, payload_bytes)`
    - 大帧：`link.put_zcopy(addr, size, blk_index, peer_addr, peer_rkey, comp)`
-<<<<<<< HEAD
-     + doorbell `link.am_bcopy(tag|DOORBELL, _DB pack)`
-=======
      - doorbell `link.am_bcopy(tag|DOORBELL, _DB pack)`
->>>>>>> wtt/main
    - 接收：`uct_iface_set_am_handler(_AM_ID, cb)` 的 cb 里解析 8B tag
      header → 走 `_deliver`/`_on_doorbell`/`_send_ack`（UHC1 机制不变）
 5. **完成派发**：删除全部 UCP ctypes 回调（`_send_cb/_recv_cb` 等），

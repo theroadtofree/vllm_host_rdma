@@ -248,6 +248,7 @@ def main() -> int:
     # module cannot be loaded standalone; execute the SHIPPED helper
     # sources (parsed from the file) in a struct-only sandbox instead
     import ast
+
     link_src = (UCT_PATH.parent / "uct_link.py").read_text(encoding="utf-8")
     tree = ast.parse(link_src)
     keep = []
@@ -274,6 +275,7 @@ def main() -> int:
     ns = {"struct": struct}
     exec(compile(ast.Module(body=keep, type_ignores=[]), "uct_link.py", "exec"), ns)
     from types import SimpleNamespace
+
     uct_link = SimpleNamespace(**ns)
 
     # ---- stripe plan (multi-lane slice computation) ------------------
