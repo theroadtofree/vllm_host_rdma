@@ -43,8 +43,6 @@ from ..lwd_types import ConnectionId, LwdChannelType, LwdTransferRequest
 from .lwd_host_channels import lwd_get_host_io, lwd_init_host_channels
 from .ucx_io import LwdBaseUcxChannelIo
 
-_WAIT_UP_WIRE = False
-
 
 class LwdHostTransferQueue(LwdBaseTransferQueue):
     """One FIFO of pending requests for one DP connection, channel and op,
@@ -63,6 +61,7 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
         super().__init__(connection, channel_type, op)
         self.device = device
         self._ucx_io: LwdBaseUcxChannelIo | None = None
+        self._wait_up_wire = False
 
     def skip_seqno(self, seqno: int, *, count_abort: bool = True) -> None:
         # Inherited bookkeeping first (held-future failing, hole advance),
@@ -196,7 +195,7 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
                 lwd_get_payload_scrambler().descramble(tensor, seed=_seed)
 
         future = into or LwdTransferFuture(req, [], None)
-        wire_event = threading.Event() if _WAIT_UP_WIRE else None
+        wire_event = threading.Event() if self._wait_up_wire else None
         if wire_event is not None:
             future.set_wire_event(wire_event)
         io.submit_recv(

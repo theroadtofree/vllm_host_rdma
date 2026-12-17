@@ -228,7 +228,6 @@ _HS_SESSION = int.from_bytes(os.urandom(8), "little")
 
 _STATE_SNAPSHOT_S = 10.0
 _EXPECTS_STUCK_S = 5.0
-_SLOT_WAIT_STUCK_S = 5.0
 
 # default TL if the config does not pin one
 _DEFAULT_TL = "rc_verbs"
@@ -963,19 +962,6 @@ class LwdUcxChannel:
                     break
                 if gen == self._gen and not self._broken:
                     self._send_ack(tag)
-                elif gen != self._gen:
-                    # Diagnostic for the put-slot deadlock hunt: an ACK
-                    # queued before a link re-adopt is dropped by its
-                    # generation; a peer still waiting on that tag's
-                    # slot would deadlock silently.
-                    logger.error(
-                        "[ucx-chan] %s ACK dropped: tag=%d queued under gen=%d, "
-                        "current gen=%d (a peer may still wait on this slot)",
-                        self._name,
-                        tag,
-                        gen,
-                        self._gen,
-                    )
             with contextlib.suppress(queue.Empty):
                 link = self._linkq.get_nowait()
                 if link is not None:
@@ -1275,32 +1261,12 @@ class LwdUcxChannel:
             )
             return
         slot = tag % link.peer_n_slots
-        wait_t0 = time.monotonic()
-        next_log = wait_t0 + _SLOT_WAIT_STUCK_S
         while (
             slot in self._slot_last
             and self._slot_acked.get(slot, -1) < self._slot_last[slot]
         ):
             if self._broken or self._stopped or self._link is not link:
                 raise RuntimeError(f"put slot {slot} wait aborted (link changed)")
-            now = time.monotonic()
-            if now >= next_log:
-                next_log = now + _STATE_SNAPSHOT_S
-                logger.error(
-                    "[ucx-chan] %s put slot wait stuck %.1fs: tag=%d waits on "
-                    "slot=%d acked=%d < last=%d (peer_n_slots=%d gen=%d "
-                    "peer_session=%s): the peer never ACKs tag=%d",
-                    self._name,
-                    now - wait_t0,
-                    tag,
-                    slot,
-                    self._slot_acked.get(slot, -1),
-                    self._slot_last[slot],
-                    link.peer_n_slots,
-                    self._gen,
-                    getattr(link, "peer_session", None),
-                    self._slot_last[slot],
-                )
             if not link.progress():
                 time.sleep(0.0002)
         self._slot_last[slot] = tag
