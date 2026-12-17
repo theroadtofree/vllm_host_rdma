@@ -537,9 +537,6 @@ class LwdBaseUcxChannelIo:
         tag_str = self.tag
 
         def cb(op) -> None:  # noqa: ANN001 - LwdUcxOp (lib IO thread)
-            # Wire segment end: the host block is fully written at callback
-            # entry, before any H2D.  Release the WAIT_UP_WIRE waiter first
-            # so the ordering holds even if the handling below raises.
             if wire_event is not None:
                 wire_event.set()
             if self._device_index is not None:
