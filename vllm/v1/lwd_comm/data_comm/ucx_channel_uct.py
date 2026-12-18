@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import os
 import queue
 import socket as _pysock
@@ -243,6 +244,37 @@ _HS_MAGIC = b"UHC3\0\0\0\0"
 _HS_FMT = "!8sQQQIII"  # magic, max_msg, session, token, n_slots, caps_len, am_max
 _HS_HEADER = struct.Struct(_HS_FMT)
 _HS_SESSION = int.from_bytes(os.urandom(8), "little")
+
+# Peer-not-ready-yet failures (deployment start-sequence overlap, peer
+# restart): the listener is not up yet, the route is not ready, or a
+# half-started peer stalls/resets mid-handshake. The connect supervisor
+# retries these BY DESIGN, so they never get a traceback (see
+# _build_link/_build_from_fd): its every-10th one-line warning is the
+# operator signal, and a full dump per retry during the normal startup
+# overlap would bury real problems in noise.
+_TRANSIENT_HS_ERRNOS = frozenset(
+    (
+        errno.ECONNREFUSED,
+        errno.ETIMEDOUT,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+        errno.EAGAIN,
+        errno.EPIPE,
+    )
+)
+
+
+def _is_transient_hs_exc(exc: BaseException) -> bool:
+    """Whether a handshake failure is peer-not-ready-yet. TimeoutError
+    covers the socket timeouts of a half-started peer (SO_RCVTIMEO fires
+    with errno unset). Deliberately errno-based beyond that: a token
+    mismatch raised as a bare ConnectionError (errno None) is a REAL
+    error and stays loud."""
+    if isinstance(exc, TimeoutError):
+        return True
+    return isinstance(exc, OSError) and exc.errno in _TRANSIENT_HS_ERRNOS
 
 _STATE_SNAPSHOT_S = 10.0
 _EXPECTS_STUCK_S = 5.0
@@ -914,20 +946,31 @@ class LwdUcxChannel:
                 self._name,
             )
             link.tcp_fd = fd  # the channel owns the fd (keepalive)
-        except Exception:
-            # transient by nature: the peer is mid-startup / mid-restart
-            # during the connect window and the supervisor retries with
-            # backoff (its every-10th warning is the operator signal).
-            # The per-attempt detail -- with traceback -- goes to the
-            # opt-in lwd log so the default error log stays clean during
-            # the normal startup overlap.
-            lwd_logger.warning(
-                "[ucx-chan][hs] %s: handshake with %s:%d failed",
-                self._name,
-                host,
-                port,
-                exc_info=True,
-            )
+        except Exception as exc:
+            # Split by failure class: peer-not-ready-yet (refused/timeout/
+            # unreachable, or a half-started peer stalling the hello) is
+            # transient -- the connect supervisor retries it by design and
+            # its every-10th one-line warning is the operator signal, so
+            # these carry no traceback and only a debug trace per attempt.
+            # Anything else is a real half-built-link error: full detail,
+            # because a silently-retrying supervisor must leave a trace.
+            if _is_transient_hs_exc(exc):
+                lwd_logger.debug(
+                    "[ucx-chan][hs] %s: %s:%d not ready yet (%r); "
+                    "supervisor retries",
+                    self._name,
+                    host,
+                    port,
+                    exc,
+                )
+            else:
+                lwd_logger.warning(
+                    "[ucx-chan][hs] %s: handshake with %s:%d failed",
+                    self._name,
+                    host,
+                    port,
+                    exc_info=True,
+                )
             with contextlib.suppress(Exception):
                 _sock.c_close(fd)
             link.close()
@@ -984,11 +1027,25 @@ class LwdUcxChannel:
                 self._name,
             )
             link.tcp_fd = fd
-        except Exception:
-            logger.exception(
-                "[ucx-chan][hs] %s: handshake on accepted fd failed",
-                self._name,
-            )
+        except Exception as exc:
+            # Same split as _build_link: a restarting peer's half-handshake
+            # (recv timeout, reset) is transient -- the accept loop moves on
+            # to the next connection, so no traceback, debug trace only.
+            # Real errors (token mismatch, caps parse, ep connect) keep the
+            # full detail: this is the standard logger, they are visible in
+            # default deployments and MUST stay loud.
+            if _is_transient_hs_exc(exc):
+                lwd_logger.debug(
+                    "[ucx-chan][hs] %s: accepted peer went away mid-handshake "
+                    "(%r); accepting next",
+                    self._name,
+                    exc,
+                )
+            else:
+                logger.exception(
+                    "[ucx-chan][hs] %s: handshake on accepted fd failed",
+                    self._name,
+                )
             with contextlib.suppress(Exception):
                 _sock.c_close(fd)
             link.close()
