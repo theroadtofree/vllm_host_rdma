@@ -100,6 +100,7 @@ from vllm.v1.lwd_comm.data_comm.ucx_ucp import (
     _SendCb,
 )
 from vllm.v1.lwd_comm.data_comm.uct import _dev_to_bind_ip, _net_devices_entries
+from vllm.v1.lwd_comm.data_comm.uct_link import dev_addr_ipv4
 
 logger = init_logger(__name__)
 
@@ -1055,13 +1056,19 @@ class LwdUcxChannel:
                 # backend): the route lookup then carries the address, so a
                 # "from <ip>" policy rule matches instead of main's default
                 # route. libucp does not expose the device it picked, so the
-                # derived source is the first UCX_NET_DEVICES entry's device
-                # (unset / negate / "all" -> no bind, kernel routing).
+                # derived source is the first UCX_NET_DEVICES entry's device:
+                # first via a throwaway UCT iface's device address (the GID
+                # UCX itself selected -- deterministic for the same device,
+                # so it equals libucp's ifaces'; cached, see uct_link), then
+                # the sysfs ndev fallback (unset / negate / "all" -> no
+                # bind, kernel routing).
                 bind_ip = self._cfg_bind_host
                 if not bind_ip:
                     negate, entries = _net_devices_entries()
                     if not negate and entries:
-                        bind_ip = _dev_to_bind_ip(entries[0])
+                        bind_ip = (
+                            dev_addr_ipv4(entries[0]) or _dev_to_bind_ip(entries[0])
+                        )
                 if bind_ip:
                     try:
                         _sock.c_bind(fd, bind_ip, 0)

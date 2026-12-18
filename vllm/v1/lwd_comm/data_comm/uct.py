@@ -66,7 +66,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-18 rev19 (handshake-TCP source-IP bind: device-derived or bind_host)"
+_REV = "2026-12-18 rev20 (dev-address GID parse for handshake source)"
 
 _rev_logged = False
 
@@ -900,6 +900,24 @@ def _dev_matches(resource_dev: str, want: str) -> bool:
 # carry that address, so one device choice (UCX_NET_DEVICES / dev_name)
 # drives the egress of BOTH planes.
 
+# Linux SIOCGIFADDR (asm-generic/sockios.h): uniform on x86/arm/aarch64;
+# alpha/mips/ppc/sparc use different values, non-Linux POSIX (macOS/BSD)
+# too -- every mismatch fails the ioctl and degrades to None.
+_SIOCGIFADDR = 0x8915
+_IFNAMSIZ = 16  # Linux interface-name limit including NUL
+_SIN_ADDR_OFF = 20  # ifr_name[16] + sin_family(2) + sin_port(2)
+
+# uct_ib_address_t wire constants (vendored UCX 1.22, ib_device.h:115-153
+# / ib_iface.c:433-446): [flags(1B)][selected GID(16B)][optional tail].
+# NOT a stable ABI -- re-verify against the vendored tree on a UCX
+# upgrade (this layout doubles as the UHC3 handshake wire format, so a
+# mismatch breaks the link loudly, not silently).
+_IB_ADDR_FLAG_LINK_LAYER_ETH = 0x08  # UCS_BIT(3)
+_IB_ADDR_HDR_LEN = 1  # the flags byte
+_GID_LEN = 16
+# ::ffff:0:0/96 -- the RFC 4291 IPv4-mapped prefix.
+_V4_MAPPED_PREFIX = bytes(10) + b"\xff\xff"
+
 
 def _ifaddr_ipv4(if_name: str) -> str | None:
     """First IPv4 address of a netdev (SIOCGIFADDR ioctl); None on any
@@ -912,11 +930,13 @@ def _ifaddr_ipv4(if_name: str) -> str | None:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             packed = fcntl.ioctl(
-                s.fileno(), 0x8915, struct.pack("256s", if_name[:15].encode())
+                s.fileno(),
+                _SIOCGIFADDR,
+                struct.pack("256s", if_name[: _IFNAMSIZ - 1].encode()),
             )
         finally:
             s.close()
-        return socket.inet_ntoa(packed[20:24])
+        return socket.inet_ntoa(packed[_SIN_ADDR_OFF : _SIN_ADDR_OFF + 4])
     except OSError:
         return None
 
@@ -949,6 +969,30 @@ def _dev_to_bind_ip(dev_name: str) -> str | None:
             if ip:
                 return ip
     return None
+
+
+def _dev_addr_ipv4(dev_addr: bytes) -> str | None:
+    """UCT device-address bytes -> the source IPv4 UCX actually selected.
+
+    The bytes are uct_iface_get_device_address output -- uct_ib_address_t
+    (ib_device.h:138, packed by ib_iface.c:433): [flags(1B)][selected GID
+    (16B)][optional path_mtu/gid_index/pkey]. flags bit3 = Ethernet link
+    layer, bit4 = RoCE IPv6; the GID is the one uct_ib_device_select_gid
+    picked for this iface, so a v4-mapped GID's low 32 bits ARE the RDMA
+    source -- byte-exact on multi-IP netdevs too, unlike the sysfs
+    first-IPv4 derivation. None = nothing derivable (IB link layer,
+    IPv6/link-local GID, short buffer): the caller falls back to sysfs.
+    """
+    hdr = _IB_ADDR_HDR_LEN
+    if (
+        len(dev_addr) < hdr + _GID_LEN
+        or not (dev_addr[0] & _IB_ADDR_FLAG_LINK_LAYER_ETH)
+    ):
+        return None
+    gid = dev_addr[hdr : hdr + _GID_LEN]
+    if not gid.startswith(_V4_MAPPED_PREFIX):
+        return None  # not IPv4-mapped (link-local fe80::, IB, real IPv6)
+    return ".".join(str(b) for b in gid[len(_V4_MAPPED_PREFIX):])
 
 
 def uct_find_resource(dev_name: str, tl_name: str) -> dict:

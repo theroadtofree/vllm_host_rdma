@@ -74,7 +74,7 @@ from typing import Any
 from vllm.logger import init_logger
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import sock as _sock
-from vllm.v1.lwd_comm.data_comm.uct import _UCS_OK, _dev_to_bind_ip
+from vllm.v1.lwd_comm.data_comm.uct import _UCS_OK, _dev_addr_ipv4, _dev_to_bind_ip
 from vllm.v1.lwd_comm.data_comm.uct_link import (
     _ADDR_HDR as _ADDR_HDR_MIN,
 )
@@ -811,13 +811,15 @@ class LwdUcxChannel:
             # Source-IP bind BEFORE connect: the route lookup then carries
             # this address, so a "from <ip>" policy rule (ip rule) matches
             # instead of falling through to main's default route. Priority:
-            # explicit cfg, else derived from the SELECTED device
-            # (link._link holds the discovery winner -- its GID netdev's
-            # IPv4 is the same source the RDMA QPs use). A derivation
-            # failure only skips the bind (kernel routing, today's
-            # behavior), never the link.
-            bind_ip = self._cfg_bind_host or _dev_to_bind_ip(
-                link._link.dev_name
+            # explicit cfg, else the DEVICE ADDRESS's selected GID (the
+            # exact source UCX's QPs use -- the address bytes are already
+            # in hand, zero cost; multi-IP netdevs included), else the
+            # sysfs ndev fallback. A derivation failure only skips the
+            # bind (kernel routing, today's behavior), never the link.
+            bind_ip = (
+                self._cfg_bind_host
+                or _dev_addr_ipv4(bytes(link._link._dev_addr))
+                or _dev_to_bind_ip(link._link.dev_name)
             )
             if bind_ip:
                 try:
