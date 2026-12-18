@@ -125,8 +125,20 @@ class LwdCloudMembershipRuntime:
     def release(self, request: LwdPrepareRequest) -> None:
         key = self.key(request)
         connection = self._connections.get(key)
-        if connection is None or connection.request != request:
-            raise ValueError("[LWD] cannot release a fenced or unknown session")
+        if connection is None:
+            logger.debug(
+                "[LWD] ignoring release for inactive session %s session=%s",
+                key,
+                request.session,
+            )
+            return
+        if connection.request != request:
+            logger.debug(
+                "[LWD] ignoring release for fenced session %s session=%s",
+                key,
+                request.session,
+            )
+            return
         if connection.draining:
             return
         connection.draining = True

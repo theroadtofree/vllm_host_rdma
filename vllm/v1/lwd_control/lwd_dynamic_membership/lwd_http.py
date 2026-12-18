@@ -116,7 +116,10 @@ def create_lwd_dynamic_membership_app(
             parsed = await parse(request)
             previous = cloud.status(parsed).status
             state = cloud.release(parsed)
-            if on_release is not None and previous is not LwdSessionState.DRAINING:
+            if on_release is not None and previous not in (
+                LwdSessionState.DRAINING,
+                LwdSessionState.DOWN,
+            ):
                 _submit(on_release, parsed).add_done_callback(_report_builder_result)
         except (ValueError, LwdMembershipError) as exc:
             return _error(exc)

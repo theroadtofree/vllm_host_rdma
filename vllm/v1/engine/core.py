@@ -2221,6 +2221,11 @@ class EngineCoreProc(EngineCore):
         self, request: EngineCoreRequest, error: VLLMValidationError
     ) -> None:
         logger.info("Request %s failed validation: %s", request.request_id, error)
+        self._send_request_validation_error(request, error)
+
+    def _send_request_validation_error(
+        self, request: EngineCoreRequest, error: VLLMValidationError
+    ) -> None:
         self._send_finish_outputs_to_client(
             [request.request_id],
             request.client_index,

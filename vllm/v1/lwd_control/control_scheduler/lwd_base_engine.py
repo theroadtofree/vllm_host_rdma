@@ -23,6 +23,7 @@ from vllm.config.lwd import (
     LwdTopologyUpdateRejected,
     diff_topology,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.lwd_logger import lwd_logger
 from vllm.multimodal.cache import MultiModalCacheMissError
 from vllm.utils.network_utils import make_zmq_socket
@@ -109,6 +110,13 @@ class _LwdEngineListener:
     def on_fatal(self, reason: str) -> None:
         # The plane has logged the crash.
         self._engine._lwd_fail(reason)
+
+    def on_tick(self) -> None:
+        # Keep the IO thread alive; the hook must never fail the plane.
+        try:
+            self._engine._lwd_on_control_io_tick()
+        except Exception:
+            lwd_logger.exception("[comm] control-plane tick hook failed")
 
 
 class LwdBaseEngineCore(EngineCoreProc):
@@ -563,6 +571,9 @@ class LwdBaseEngineCore(EngineCoreProc):
                                 # drops the stale entry, client resends with data).
                                 self._handle_mm_cache_miss(req, e)
                                 continue
+                            except VLLMValidationError as e:
+                                self._handle_request_validation_error(req, e)
+                                continue
                             except Exception:
                                 self._handle_request_preproc_error(req)
                                 continue
@@ -626,6 +637,13 @@ class LwdBaseEngineCore(EngineCoreProc):
 
     def _lwd_handle_peer_registered(self, peer: LwdPeer) -> None:
         """Engine thread: `peer` completed the handshake."""
+
+    def _lwd_on_control_io_tick(self) -> None:
+        """Control-plane IO thread, ~100ms cadence: the plane's periodic
+        poll point. The base owns nothing; the edge overrides it to drive
+        the heartbeat sweep of an idle engine (verdicts, logs and teardown
+        then no longer wait for traffic)."""
+        return None
 
     # ------------------------------------------------------------------ #
     # Engine interface overrides                                         #

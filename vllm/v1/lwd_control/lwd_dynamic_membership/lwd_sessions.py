@@ -22,6 +22,14 @@ class LwdSessionState(str, Enum):
     DOWN = "DOWN"
 
 
+class LwdSessionVerdict(str, Enum):
+    """Edge-side reconciliation verdict for a READY cloud session."""
+
+    LIVE = "LIVE"
+    GONE = "GONE"
+    UNKNOWN = "UNKNOWN"
+
+
 @dataclass(frozen=True)
 class LwdPrepareResponse:
     status: LwdSessionState

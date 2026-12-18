@@ -17,7 +17,8 @@ The data plane spans two repositories:
 
 With the default `device` transport, HCCL builds a communicator from a world that every rank joins, so the edge and cloud instances form one HCCL world whose ranks are the global ranks in the topology (`hccl_world_size`, `dp[].ranks`). Inside that world:
 
-- each edge instance DP and each cloud instance DP runs like a centralized pp=1 deployment: its ranks are one TP group, and the PP, DCP, PCP and DP groups are singletons;
+- each edge instance DP runs like a centralized pp=1 deployment: its ranks are one TP group, and the PP, DCP, PCP and DP groups are singletons;
+- each cloud instance DP does the same unless the instance sets `prefill_context_parallel_size` in the topology: its ranks are then a `[pcp, tp]` grid with one TP group per PCP rank and one PCP group per TP position, as in the native layout ([lwd_cloud_pcp.md](lwd_cloud_pcp.md));
 - the EP and MC2 groups equal the TP groups;
 - each DP connection adds two groups, UP and DOWN, over its endpoint pair: the first edge rank and the first cloud rank (`cloud_leader_rank`).
 

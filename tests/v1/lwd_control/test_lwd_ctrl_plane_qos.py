@@ -59,6 +59,9 @@ class _Recorder:
     def on_fatal(self, reason: str) -> None:
         return None
 
+    def on_tick(self) -> None:
+        return None  # the periodic poll point; nothing to drive here
+
 
 def test_lwd_ctrl_tos_derives_from_the_topology_qos_block() -> None:
     marked = LwdQoS(ctrl_plane=LwdQosCtrlPlane(dscp=48))

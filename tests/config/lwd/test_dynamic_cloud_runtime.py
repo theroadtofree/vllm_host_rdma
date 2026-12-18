@@ -244,6 +244,41 @@ def test_engine_commands_drive_one_ready_and_release_state_machine() -> None:
     assert not runtime.is_draining(key)
 
 
+def test_duplicate_release_command_is_ignored_after_session_is_down() -> None:
+    runtime, adapter, request = _runtime()
+    key = runtime.key(request)
+    runtime.handle({"type": "prepare", "request": request})
+    runtime.handle({"type": "release", "request": request})
+    adapter.idle = True
+    runtime.poll()
+    assert not runtime.is_draining(key)
+    retired = list(adapter.retired)
+
+    runtime.handle({"type": "release", "request": request})
+
+    assert adapter.retired == retired
+    assert not runtime.is_draining(key)
+
+
+def test_stale_release_does_not_drain_a_replacement_session() -> None:
+    runtime, adapter, first = _runtime()
+    key = runtime.key(first)
+    adapter.report_released = lambda request, dp_idx: False
+    runtime.prepare(first)
+    runtime.release(first)
+    adapter.idle = True
+    runtime.poll()
+    replacement = prepare(
+        descriptor(), edge_boot_id="edge-boot-new", session="session-new"
+    )
+    runtime.prepare(replacement)
+
+    runtime.handle({"type": "release", "request": first})
+
+    assert adapter.retired == [key]
+    assert not runtime.is_draining(key)
+
+
 def test_report_result_for_another_dp_is_ignored() -> None:
     runtime, adapter, request = _runtime()
     key = runtime.key(request)

@@ -50,6 +50,7 @@ def _config() -> SimpleNamespace:
     return SimpleNamespace(
         lwd_config=SimpleNamespace(
             instance_id=0,
+            coordination=SimpleNamespace(source_ip=None),
             connections=[
                 SimpleNamespace(
                     connection_id=CONNECTION,

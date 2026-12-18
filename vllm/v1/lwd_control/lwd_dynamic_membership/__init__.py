@@ -21,6 +21,7 @@ from .lwd_sessions import (
     LwdLocalCloud,
     LwdMembershipError,
     LwdSessionState,
+    LwdSessionVerdict,
 )
 
 __all__ = [
@@ -37,6 +38,7 @@ __all__ = [
     "LwdMembershipError",
     "LwdPrepareRequest",
     "LwdSessionState",
+    "LwdSessionVerdict",
     "create_lwd_dynamic_membership_app",
     "lwd_get_json",
     "lwd_local_dps",

@@ -48,6 +48,9 @@ class _Recorder:
     def on_fatal(self, reason: str) -> None:
         raise AssertionError(reason)
 
+    def on_tick(self) -> None:
+        return None
+
 
 class _ParkedRecorder(_Recorder):
     """Parks the IO thread inside its first dispatch until released."""

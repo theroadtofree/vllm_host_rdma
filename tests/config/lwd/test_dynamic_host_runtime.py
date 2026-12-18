@@ -106,7 +106,7 @@ def _load_host_channels() -> types.SimpleNamespace:
         package.__path__ = []
         sys.modules[package_name] = package
     hook_module = types.ModuleType(hook_name)
-    hook_module.register_cloud_restart_hook = lambda hook: None
+    hook_module.register_cloud_restart_hook = lambda hook: None  # type: ignore[attr-defined]
     sys.modules[hook_name] = hook_module
     namespace = host.__dict__
     namespace.update(
@@ -154,7 +154,7 @@ def _load_host_channels() -> types.SimpleNamespace:
         }
     )
     exec(compile(module, str(SOURCE), "exec"), namespace)
-    return host
+    return host  # type: ignore[return-value]
 
 
 @pytest.fixture
@@ -245,7 +245,9 @@ def test_dynamic_cloud_without_edges_binds_its_local_shared_listener(
             listeners.append(self)
 
     host.LwdUcxListener = Listener
-    host._my_dp_identity = lambda: (1, 0)
+    host._my_dp_rank = lambda: 1
+    host._my_instance_rank = lambda: 0
+    host.lwd_dp_endpoint_rank = lambda: 0
     host.get_current_vllm_config = lambda: _dynamic_vllm_config("cloud")
 
     host.lwd_init_host_channels()
@@ -273,7 +275,9 @@ def test_dynamic_cloud_listener_outlives_connection_replacement(
             self.closed = True
 
     host.LwdUcxListener = Listener
-    host._my_dp_identity = lambda: (1, 0)
+    host._my_dp_rank = lambda: 1
+    host._my_instance_rank = lambda: 0
+    host.lwd_dp_endpoint_rank = lambda: 0
     host.get_current_vllm_config = lambda: _dynamic_vllm_config("cloud")
     host.lwd_init_host_channels()
     listener = listeners[0]
@@ -297,7 +301,9 @@ def test_dynamic_cloud_listener_outlives_connection_replacement(
 def test_dynamic_edge_without_clouds_finishes_empty_host_initialization(
     host: types.SimpleNamespace,
 ) -> None:
-    host._my_dp_identity = lambda: (0, 0)
+    host._my_dp_rank = lambda: 0
+    host._my_instance_rank = lambda: 0
+    host.lwd_dp_endpoint_rank = lambda: 0
     host.get_current_vllm_config = lambda: _dynamic_vllm_config("edge")
     host.lwd_warm_up_host_channels = lambda: pytest.fail(
         "an edge with no discovered clouds must not warm up"
@@ -474,9 +480,12 @@ def test_connection_reset_recovers_sequence_and_failure_state() -> None:
             pass
 
     queues: list[_Queue] = []
-    scope["_queue_factory"] = lambda connection, channel, op: (
-        queues.append(_Queue()) or queues[-1]
-    )
+
+    def next_queue(connection, channel, op) -> _Queue:
+        queues.append(_Queue())
+        return queues[-1]
+
+    scope["_queue_factory"] = next_queue
     plane = scope["LwdDataPlane"]()
     connection = LwdConnectionId("edge-a", "cloud-a", 0)
     request = types.SimpleNamespace(

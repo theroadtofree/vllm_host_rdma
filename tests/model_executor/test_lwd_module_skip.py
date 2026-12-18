@@ -14,16 +14,18 @@ from typing import Any
 
 import pytest
 import torch
-from transformers import DeepseekV2Config
+from transformers import DeepseekV2Config, Qwen3_5MoeTextConfig
 from transformers import Qwen3Config as Qwen3TextConfig
 from transformers.models.qwen3_vl.configuration_qwen3_vl import (
     Qwen3VLConfig,
     Qwen3VLVisionConfig,
 )
-from vllm.transformers_utils.configs.qwen3_5_moe import Qwen3_5MoeTextConfig
 
 from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.model_executor.models.deepseek_v2 import DeepseekV2Model
+from vllm.model_executor.models.deepseek_v2 import (
+    DeepseekV2Model,
+    make_topk_indices_buffer,
+)
 from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
 from vllm.model_executor.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from vllm.model_executor.models.utils import (
@@ -174,7 +176,7 @@ def test_lwd_cloud_budget_is_empty_without_building_the_processor(
 
     vllm_config = VllmConfig()
     vllm_config.lwd_config = _lwd_config("cloud")
-    budget = MultiModalBudget(vllm_config)
+    budget = MultiModalBudget(vllm_config, MultiModalRegistry())
 
     assert budget.cache is None
     assert budget.encoder_compute_budget == 0
@@ -289,6 +291,28 @@ def test_deepseek_v2_norm_guard(role: str | None, dist_init: None) -> None:
         assert norm_params
         assert layer_params
     assert embed_params
+
+
+@pytest.mark.parametrize("role", ["edge", "cloud", None])
+def test_deepseek_v2_topk_buffer_guard(role: str | None) -> None:
+    """The edge allocates no sparse index top-k buffer: it has no layer that
+    reads it. Cloud and non-LWD allocate one row per token of a step."""
+    vllm_config = VllmConfig()
+    vllm_config.lwd_config = _lwd_config(role)
+
+    buffer = make_topk_indices_buffer(vllm_config, SimpleNamespace(index_topk=4), "cpu")
+
+    if role == "edge":
+        assert buffer is None
+    else:
+        assert buffer is not None
+        assert buffer.dtype == torch.int32
+        assert buffer.shape == (
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            4,
+        )
+    # A model without a sparse indexer never gets the buffer.
+    assert make_topk_indices_buffer(vllm_config, SimpleNamespace(), "cpu") is None
 
 
 def _make_qwen3_5_config() -> Qwen3_5MoeTextConfig:

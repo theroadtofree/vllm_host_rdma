@@ -510,6 +510,43 @@ def test_device_layout_requires_ranks_and_world_size(fault: str, match: str) -> 
         LwdTopology.from_dict(raw)
 
 
+@pytest.mark.parametrize(
+    "fault,match",
+    [
+        ("cloud_grid", "multiple of prefill_context_parallel_size"),
+        ("edge_pcp", "cloud instances only"),
+        ("host_pcp", "omit it when data_plane_comm=host"),
+    ],
+)
+def test_prefill_context_parallel_size_must_fit_the_layout(
+    fault: str, match: str
+) -> None:
+    """The PCP size must split the ranks of every cloud DP; edges and host
+    comm, which have no topology ranks, cannot declare one."""
+    if fault == "host_pcp":
+        raw = host_payload()
+        raw["clouds"][0]["prefill_context_parallel_size"] = 2
+    else:
+        raw = topology_payload("s1_pair_1dp.yaml")
+        side = "edges" if fault == "edge_pcp" else "clouds"
+        raw[side][0]["prefill_context_parallel_size"] = 2 if fault == "edge_pcp" else 3
+    with pytest.raises(ValueError, match=match):
+        LwdTopology.from_dict(raw)
+
+
+def test_default_prefill_context_parallel_size_keeps_the_topology_digest() -> None:
+    raw = topology_payload("s1_pair_1dp.yaml")
+    legacy = LwdTopology.from_dict(raw)
+
+    raw["clouds"][0]["prefill_context_parallel_size"] = 2
+    pcp = LwdTopology.from_dict(raw)
+    assert pcp.clouds[0].prefill_context_parallel_size == 2
+    assert pcp.digest != legacy.digest
+
+    raw["clouds"][0]["prefill_context_parallel_size"] = 1
+    assert LwdTopology.from_dict(raw).digest == legacy.digest
+
+
 def test_omitted_links_derive_deterministic_full_mesh_and_digest() -> None:
     implicit = LwdTopology.from_dict(cloud_reuse(1))
     explicit_raw = cloud_reuse(1)
@@ -685,6 +722,22 @@ def test_probe_poll_budget_yaml_config() -> None:
     assert LwdTopology.from_dict(raw).clouds[0].coordination.probe_poll_budget == 2
     coordination["probe_poll_budget"] = 0
     with pytest.raises(ValueError):
+        LwdTopology.from_dict(raw)
+
+
+def test_coordination_source_ip_syntax() -> None:
+    raw = cloud_reuse(1)
+    coordination = raw["clouds"][0]["coordination"]
+    coordination["source_ip"] = "10.1.0.1"
+    parsed = LwdTopology.from_dict(raw)
+    assert parsed.clouds[0].coordination.source_ip == "10.1.0.1"
+    coordination["source_ip"] = None
+    assert LwdTopology.from_dict(raw).clouds[0].coordination.source_ip is None
+    coordination["source_ip"] = "not-an-ip"
+    with pytest.raises(ValueError, match="not a valid IP address"):
+        LwdTopology.from_dict(raw)
+    coordination["source_ip"] = "0.0.0.0"
+    with pytest.raises(ValueError, match="unicast endpoint IP"):
         LwdTopology.from_dict(raw)
 
 

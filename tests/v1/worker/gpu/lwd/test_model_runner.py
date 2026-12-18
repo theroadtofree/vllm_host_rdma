@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -14,7 +16,9 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.config.engram import model_has_engram_layers
 from vllm.config.model import ModelConfig
+from vllm.config.multimodal import MultiModalConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.distributed.parallel_state import (
     destroy_model_parallel,
@@ -26,13 +30,15 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
-from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.lwd import model_runner as lwd_model_runner_module
 from vllm.v1.worker.gpu.lwd.model_runner import (
     LwdCloudModelRunnerV2,
     _validate_lwd_v2_config,
 )
 from vllm.v1.worker.gpu.lwd.model_state import LwdCloudModelState
 from vllm.v1.worker.gpu.lwd.mtp_speculator import LwdCloudMTPSpeculator
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.worker_base import WorkerBase
 
@@ -158,12 +164,126 @@ def distributed_runtime(monkeypatch):
         destroy_model_parallel()
 
 
-def test_lwd_v2_rejects_deferred_context_parallelism() -> None:
-    config = VllmConfig()
+def test_lwd_v2_allows_pcp_for_text_models(tmp_path) -> None:
+    config = VllmConfig(model_config=_model_config(tmp_path))
     config.parallel_config.prefill_context_parallel_size = 2
 
-    with pytest.raises(ValueError, match="PCP support is deferred"):
+    _validate_lwd_v2_config(config)
+
+
+def test_lwd_v2_pcp_rejects_dspark(tmp_path) -> None:
+    """DSpark with PCP is not analysed for LWD yet; standard MTP is."""
+    config = _dspark_config(tmp_path)
+    config.parallel_config.prefill_context_parallel_size = 2
+
+    with pytest.raises(ValueError, match="DSpark with PCP is deferred"):
         _validate_lwd_v2_config(config)
+
+
+def test_lwd_v2_pcp_rejects_dynamic_membership(tmp_path) -> None:
+    """Dynamic membership picks the early-recv endpoint by TP rank alone, which
+    under PCP names the TP0 rank of every PCP group: not analysed for LWD."""
+    config = VllmConfig(model_config=_model_config(tmp_path))
+    config.parallel_config.prefill_context_parallel_size = 2
+    topology = SimpleNamespace(dynamic_membership=True)
+    config.lwd_config = SimpleNamespace(topology=topology)
+
+    with pytest.raises(
+        ValueError, match="dynamic membership with cloud PCP is deferred"
+    ):
+        _validate_lwd_v2_config(config)
+
+    topology.dynamic_membership = False
+    _validate_lwd_v2_config(config)
+
+
+def _multimodal_pcp_config(tmp_path, *, language_model_only: bool) -> VllmConfig:
+    config = VllmConfig(model_config=_model_config(tmp_path))
+    config.model_config.multimodal_config = MultiModalConfig(
+        language_model_only=language_model_only
+    )
+    config.parallel_config.prefill_context_parallel_size = 2
+    return config
+
+
+def test_lwd_v2_pcp_rejects_multimodal_inputs(tmp_path) -> None:
+    config = _multimodal_pcp_config(tmp_path, language_model_only=False)
+
+    with pytest.raises(ValueError, match="language-model-only"):
+        _validate_lwd_v2_config(config)
+
+
+def test_lwd_v2_pcp_allows_a_multimodal_model_run_as_language_model(
+    tmp_path,
+) -> None:
+    # --language-model-only sets every modality limit to 0: the model has no
+    # way to receive an MM input under PCP.
+    config = _multimodal_pcp_config(tmp_path, language_model_only=True)
+
+    _validate_lwd_v2_config(config)
+
+
+def test_lwd_v2_pcp_allows_engram_layers(tmp_path) -> None:
+    """V4.1 under PCP: the Ascend cloud hashes its rank-local rows and takes
+    the edge's prompt hashes per rank, so Engram layers are no longer a
+    reason to reject the configuration. Qwen4-Exp is the text-only model
+    `model_has_engram_layers` recognizes with the fewest config fields."""
+    config_cls = type(
+        "_TestEngramConfig", (PreTrainedConfig,), {"model_type": "qwen4_exp"}
+    )
+    hf_config = config_cls(
+        architectures=["Qwen4ExpForCausalLM"],
+        hidden_size=2,
+        vocab_size=8,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        text_config={"num_hidden_layers": 1, "ple_layer_ids": [1], "eos_token_id": 2},
+    )
+    hf_config.save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), enable_prompt_embeds=True, max_model_len=16
+        )
+    )
+    config.parallel_config.prefill_context_parallel_size = 2
+    assert model_has_engram_layers(config.model_config)
+
+    _validate_lwd_v2_config(config)
+
+
+def test_lwd_sample_collects_down_payload_on_the_pcp0_tp0_rank_only(
+    monkeypatch,
+) -> None:
+    """Under PCP every PCP rank restores the global hidden states. Only
+    (PCP 0, TP 0), the rank the executor reports and the endpoint sends from,
+    collects the DOWN payload; the other ranks still sample."""
+    pcp_group = SimpleNamespace(rank_in_group=1)
+    monkeypatch.setattr(lwd_model_runner_module, "get_pcp_group", lambda: pcp_group)
+    monkeypatch.setattr(
+        lwd_model_runner_module,
+        "get_tp_group",
+        lambda: SimpleNamespace(rank_in_group=0),
+    )
+    native_sample = mock.Mock(return_value=(None, None, None))
+    monkeypatch.setattr(GPUModelRunner, "sample", native_sample)
+    runner = LwdCloudModelRunnerV2.__new__(LwdCloudModelRunnerV2)
+    runner.model_state = mock.Mock()
+    runner.model_state.take_lwd_sample_logits.return_value = None
+    runner._lwd_pending_down_payload = "collected earlier"
+    batch = InputBatch.make_dummy(1, 2, InputBuffers(1, 2, torch.device("cpu")))
+
+    # The TP0 rank of another PCP slice samples and leaves the payload alone.
+    runner.sample(torch.zeros(2, 1), batch, None)
+    native_sample.assert_called_once()
+    runner.model_state.clear_lwd_sample_logits.assert_not_called()
+    assert runner._lwd_pending_down_payload == "collected earlier"
+
+    # (PCP 0, TP 0) collects: it clears the captured logits first.
+    pcp_group.rank_in_group = 0
+    runner.sample(torch.zeros(2, 1), batch, None)
+    runner.model_state.clear_lwd_sample_logits.assert_called_once()
+    assert runner._lwd_pending_down_payload is None
 
 
 def test_lwd_v2_rejects_batch_sharded_sampling() -> None:
@@ -207,6 +327,7 @@ def test_lwd_v2_dspark_allows_cudagraphs(tmp_path) -> None:
 
 def test_lwd_v2_rejects_dspark_adaptive_verification(tmp_path) -> None:
     config = _dspark_config(tmp_path)
+    assert config.speculative_config is not None
     config.speculative_config.enable_adaptive_verification = True
 
     with pytest.raises(ValueError, match="adaptive verification is deferred"):

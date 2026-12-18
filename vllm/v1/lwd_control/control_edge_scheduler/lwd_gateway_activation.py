@@ -22,6 +22,7 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_gateway_client import (
 )
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_probe_runtime import (
     LwdProbeRuntime,
+    validate_source_ip,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import lwd_instance_identity
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import LWD_SAMPLING_DEFAULTS
@@ -49,6 +50,10 @@ class LwdGatewayActivationManager:
     def __init__(self, vllm_config: Any, wakeup: Callable[[], None]) -> None:
         self._vllm_config = vllm_config
         self._wakeup = wakeup
+        coordination = vllm_config.lwd_config.coordination
+        self._source_ip = validate_source_ip(
+            coordination.source_ip if coordination is not None else None
+        )
         self._runtime: LwdProbeRuntime | None = None
         self._done: queue.Queue[tuple[str, int, Any]] = queue.Queue()
         self._inflight: dict[str, _LwdInflightGateway] = {}
@@ -242,7 +247,7 @@ class LwdGatewayActivationManager:
         url = self._vllm_config.lwd_config.topology.gateway.url
         assert url is not None
         if self._runtime is None:
-            self._runtime = LwdProbeRuntime()
+            self._runtime = LwdProbeRuntime(source_ip=self._source_ip)
         runtime = self._runtime
         coordination = self._vllm_config.lwd_config.coordination
         self._generation += 1

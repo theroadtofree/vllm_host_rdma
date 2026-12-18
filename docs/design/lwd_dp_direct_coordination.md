@@ -120,6 +120,7 @@ LwdConnectionId(edge_id, cloud_id, dp_idx)
 - **`instance_links` 改为可选。** 未配置时，对所有场景都按现有 `edges × clouds` 自动派生全互联；显式配置时完全使用配置值，不自动补链。生成或读取后的规范化连接表继续供候选展开、ZMQ、HCCL 和拓扑 digest 使用。
 - 云监听地址为 `listen_host:coord_port`；边访问地址为 `coord_url`。
 - `coord_url` 未配置时默认由 `http(s)://dp.addr:coord_port` 派生；NAT、DNS、代理或不同地址族场景显式配置 `coord_url`。
+- 边侧可选配置 `coordination.source_ip` 显式指定 coordination HTTP 的 TCP 源地址；省略时内核按去往 `coord_url` 的路由自动选源。显式值必须在拓扑解析期通过 IP 语法校验，并在边侧引擎启动期通过本机 UDP bind 校验；只作用于 HTTP 协调面，ZMQ 控制面与数据面不受影响。`source_ip` 是机器本地字段，多实例共享的 YAML 锚点块不能一并复用同一取值，须逐实例按本机地址配置。
 - 有网关时，多个 DP 可以共享同一个 `coord_url`，其外部端口可以与各 DP 的 `coord_port` 不同。网关必须按 `cloud_id/dp_idx` 请求头确定性转发到对应 DP 的后端地址，不能随机或轮询选择后端。
 
 建议字段：
@@ -164,63 +165,43 @@ else:
 
 ### 4.2 配置示例
 
-以下片段只展示协调面字段，rank 等其他必填字段沿用现有拓扑：
+以下片段只展示协调面字段（静态部署保持 `edges[]/clouds[]` 结构，直连协调暂无动态形态；示例为 host 数据面，host 模式不写 `ranks`）：
 
 ```yaml
+# source_ip 是机器本地字段：不能放进共享锚点，逐实例按本机地址配置
 edges:
   - id: 0
-    coordination: &edge_coord
+    coordination:
       enabled: true
-      placement_only: false
       tenant_key_file: /etc/lwd/tenant.key
       consumer_id: consumer-a
-      probe_timeout: 25.0
-      enforce_mm_abi_match: true
+      source_ip: 10.0.0.1
     dp:
-      - {dp_idx: 0, addr: 10.0.0.1, ranks: [0]}
-      - {dp_idx: 1, addr: 10.0.0.1, ranks: [0]}
+      - {dp_idx: 0, addr: 10.0.0.1}
+      - {dp_idx: 1, addr: 10.0.0.1}
   - id: 1
-    coordination: *edge_coord
+    coordination:
+      enabled: true
+      tenant_key_file: /etc/lwd/tenant.key
+      consumer_id: consumer-a
+      source_ip: 10.0.0.2
     dp:
-      - {dp_idx: 0, addr: 10.0.0.2, ranks: [1]}
-      - {dp_idx: 1, addr: 10.0.0.2, ranks: [1]}
+      - {dp_idx: 0, addr: 10.0.0.2}
+      - {dp_idx: 1, addr: 10.0.0.2}
 
 clouds:
   - id: 0
     coordination: &cloud_coord
       enabled: true
       listen_host: 0.0.0.0
-      probe_poll_budget: 32
-      probe_timeout: 25.0
-      enforce_mm_abi_match: true
     dp:
-      - dp_idx: 0
-        addr: 10.1.0.1
-        ctrl_port: 5550
-        coord_port: 8100
-        coord_url: http://10.1.0.1:8100
-        ranks: [2, 3, 4, 5]
-      - dp_idx: 1
-        addr: 10.1.0.1
-        ctrl_port: 5551
-        coord_port: 8101
-        coord_url: http://10.1.0.1:8101
-        ranks: [6, 7, 8, 9]
+      - {dp_idx: 0, addr: 10.1.0.1, ctrl_port: 5550, coord_port: 8100, data_port: 5560}
+      - {dp_idx: 1, addr: 10.1.0.1, ctrl_port: 5551, coord_port: 8101, data_port: 5561}
   - id: 1
     coordination: *cloud_coord
     dp:
-      - dp_idx: 0
-        addr: 10.1.0.2
-        ctrl_port: 5550
-        coord_port: 8100
-        coord_url: http://10.1.0.2:8100
-        ranks: [10, 11, 12, 13]
-      - dp_idx: 1
-        addr: 10.1.0.2
-        ctrl_port: 5551
-        coord_port: 8101
-        coord_url: http://10.1.0.2:8101
-        ranks: [14, 15, 16, 17]
+      - {dp_idx: 0, addr: 10.1.0.2, ctrl_port: 5550, coord_port: 8100, data_port: 5560}
+      - {dp_idx: 1, addr: 10.1.0.2, ctrl_port: 5551, coord_port: 8101, data_port: 5561}
 
 # lwd_cluster 未配置 instance_links：
 # 自动派生 edge0/1 × cloud0/1 的四条全互联实例连接。

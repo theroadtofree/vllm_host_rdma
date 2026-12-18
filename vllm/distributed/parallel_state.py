@@ -2514,12 +2514,21 @@ def _lwd_initialize_model_parallel(
             f"[LWD] tensor parallel size {tensor_model_parallel_size} != "
             f"{len(tp_group)} ranks {list(tp_group)} of rank {rank} in the topology"
         )
+    pcp_group = spec.pcp_group_of(rank)
+    launched_pcp_size = parallel_config.prefill_context_parallel_size
+    if len(pcp_group) != launched_pcp_size:
+        raise ValueError(
+            f"[LWD] prefill context parallel size {launched_pcp_size} != "
+            f"{len(pcp_group)} ranks {list(pcp_group)} of rank {rank} in the "
+            "topology"
+        )
 
     global _TP, _ETP, _DCP, _PCP, _PP, _DP, _EP, _EPLB, _ENGRAM_DP
     assert _TP is None, "tensor model parallel group is already initialized"
     backend = backend or torch.distributed.get_backend(get_world_group().device_group)
     local_rank = get_world_group().local_rank
     tp_groups = [list(group) for group in spec.tp_groups]
+    pcp_groups = [list(group) for group in spec.pcp_groups]
     singleton_groups = [list(group) for group in spec.singleton_groups]
     dp_groups = [list(group) for group in spec.dp_groups]
     ep_groups = [list(group) for group in spec.ep_groups]
@@ -2538,9 +2547,7 @@ def _lwd_initialize_model_parallel(
         use_message_queue_broadcaster=True,
         group_name="dcp",
     )
-    _PCP = init_model_parallel_group(
-        singleton_groups, local_rank, backend, group_name="pcp"
-    )
+    _PCP = init_model_parallel_group(pcp_groups, local_rank, backend, group_name="pcp")
     _PP = init_model_parallel_group(
         singleton_groups, local_rank, backend, group_name="pp"
     )
@@ -2554,14 +2561,15 @@ def _lwd_initialize_model_parallel(
         backend,
         group_name="dp",
     )
-    # The Engram group is the host-local part of the DP group: co-located
-    # replicas map one host table instead of one each, which keeps the
-    # driver's pinned pool from holding a copy per replica. One replica per
-    # host has nothing to share, so the table is split by TP alone and no
-    # group is built -- an absent group is how the native path below
-    # `engram_dp_size > 1` says that, and the readers rely on it: a lookup
-    # takes the gathering path whenever the group exists, where it needs the
-    # DP token metadata that vLLM only publishes above one DP replica.
+    # The Engram group joins the ranks of one host that share a TP position,
+    # its DP replicas and PCP ranks: they map one host table instead of one
+    # each, which keeps the driver's pinned pool from holding a copy per
+    # rank. One rank per host and position has nothing to share, so the table
+    # is split by TP alone and no group is built -- an absent group is how the
+    # native path below `engram_dp_size > 1` says that, and the readers rely on
+    # it: a lookup takes the gathering path whenever the group exists, where it
+    # needs the DP token metadata that vLLM only publishes above one DP
+    # replica.
     #
     # The decision reads the whole topology rather than this rank's own
     # group: group creation is a world collective, so one side finding its
@@ -2595,11 +2603,12 @@ def _lwd_initialize_model_parallel(
             )
     engram_config = vllm_config.engram_config
     lwd_logger.info(
-        "[LWD] rank %d in world size %d: TP group %s, DP group %s, Engram "
-        "group %s (built=%s, shared=%s), EP group %s, data-plane channels %s",
+        "[LWD] rank %d in world size %d: TP group %s, PCP group %s, DP group %s, "
+        "Engram group %s (built=%s, shared=%s), EP group %s, data-plane channels %s",
         rank,
         world_size,
         list(tp_group),
+        list(pcp_group),
         spec.dp_group_of(rank),
         spec.engram_dp_group_of(rank),
         engram_dp_shares_a_host,

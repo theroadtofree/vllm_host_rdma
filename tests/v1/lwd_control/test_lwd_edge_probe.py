@@ -51,6 +51,7 @@ def _config(prefix_enabled: bool) -> SimpleNamespace:
                 connect_timeout=1.0,
                 probe_timeout=1.0,
                 tenant_key_file=None,
+                source_ip=None,
             ),
             topology=SimpleNamespace(deployment=SimpleNamespace(scene="lwd_cluster")),
             instance_id=0,
@@ -555,3 +556,67 @@ def test_gateway_silent_verdict_cached_until_recovered() -> None:
     manager.set_silent_clouds(frozenset({0, 1}))
     assert manager.silent_clouds == frozenset({0, 1})
     manager.close()
+
+
+def test_managers_refuse_source_ip_absent_from_host() -> None:
+    """Fail fast at engine start: a source_ip no interface owns must not
+    surface later as probe cooldowns on the first request."""
+    config = _gateway_config()
+    config.lwd_config.coordination.source_ip = "203.0.113.9"
+    with pytest.raises(ValueError, match="not assigned to any local interface"):
+        LwdEdgeProbeManager(config, lambda: None)
+    with pytest.raises(ValueError, match="not assigned to any local interface"):
+        LwdGatewayActivationManager(config, lambda: None)
+
+
+@pytest.mark.parametrize(
+    ("source_ip", "expected_local_addr"),
+    [("127.0.0.1", ("127.0.0.1", 0)), (None, None)],
+)
+def test_probe_runtime_binds_configured_source_ip(
+    source_ip: str | None, expected_local_addr: tuple[str, int] | None
+) -> None:
+    runtime = LwdProbeRuntime(source_ip=source_ip)
+    try:
+        session = runtime.submit(runtime.ensure_session()).result(timeout=1)
+        assert session.connector._local_addr == expected_local_addr
+    finally:
+        runtime.stop()
+
+
+def test_direct_manager_threads_source_ip_into_probe_runtime() -> None:
+    config = _config(True)
+    config.lwd_config.coordination.source_ip = "127.0.0.1"
+    manager = LwdEdgeProbeManager(config, lambda: None)
+    calls: list[tuple[int, int]] = []
+    clients = {
+        target: _Client(target, calls, {"active": 0, "max_active": 0})
+        for target in manager._targets
+    }
+    manager._client = lambda target, _block_size: clients[target]
+    try:
+        assert manager.submit(_request()) is LwdProbeSubmission.SUBMITTED
+        _drain(manager)
+        assert manager._runtime is not None
+        assert manager._runtime._source_ip == "127.0.0.1"
+    finally:
+        manager.close()
+
+
+def test_gateway_manager_threads_source_ip_into_probe_runtime() -> None:
+    config = _gateway_config()
+    config.lwd_config.coordination.source_ip = "127.0.0.1"
+    manager = LwdGatewayActivationManager(config, lambda: None)
+    client = _GatewayClient(LwdConnectionId(0, 0, 1), [], {})
+    manager._client = lambda _url, _block_size: client
+    try:
+        assert manager.submit(_request()) is LwdProbeSubmission.SUBMITTED
+        _drain(manager, activated=True)
+        assert manager._runtime is not None
+        assert manager._runtime._source_ip == "127.0.0.1"
+        drain_task = manager._inflight["req"].drain_task
+        manager.abort("req")
+        assert not drain_task.done()
+        manager._runtime.cancel_task(drain_task)
+    finally:
+        manager.close()

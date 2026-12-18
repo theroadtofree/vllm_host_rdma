@@ -2,9 +2,9 @@
 
 > 状态：**方案 B 主路径已实现并通过轻量 Python UT，尚未完成生产验收**。本文同时记录目标协议与当前实现；第13章给出实际代码映射、已交付范围和未交付边界，不能用 UT 通过替代真实 UCX、同机多云、跨机多 DP 或长稳验证。
 >
-> 基线：vllm `c73d93d03b623c6a2a96386c3cca76d77debe8b3`；vllm-ascend `863029e970a71637ec785368e02b695638f04152`。开发分支：两仓均为 `feat/lwd-dynamic-membership`。
+> 基线：vllm `e475022d887fa90d05954b5f8ca5a7acad7db001`；vllm-ascend `9ec3a40643d940400870719871f420e13ce4442e`（动态成员配套提交 `b694985879af8008307bce2a0825d600e06b3ee1` 已合入）。开发分支：`feat/lwd-dynamic-membership`。
 >
-> 适用范围：`scene=lwd_cluster`、`deployment.data_plane_comm=host`、UCX `in_process`、保留外部 API 网关。动态成员只支持这一组合；静态 HCCL/Host 保持原有拉起方式。HCCL device 数据面的动态建组和 sidecar 的按连接拆除不在本文范围内。
+> 适用范围：`scene=lwd_cluster/edge_share`、`deployment.data_plane_comm=host`、UCX `in_process`、保留外部 API 网关。动态成员只支持这两种 scene 的 Host 组合；动态 `edge_share` 沿用与 `lwd_cluster` 相同的独立边 Engine、名称身份和发现建链，不启用旧共享 Engine。静态 HCCL/Host 保持原有拉起方式。HCCL device 数据面的动态建组和 sidecar 的按连接拆除不在本文范围内。
 
 ## 1. 目标、边界与核心结论
 
@@ -596,13 +596,15 @@ sequenceDiagram
 
 动态模式继续使用现有 `lwd_config.path/role` 启动入口和拓扑 YAML 的通用块，不另建一套平行配置体系。除本文统一删除 `deployment.mode` 外，静态模式的其余解析和行为保持不变；动态模式只取消全量实例清单投影。
 
-下表覆盖本文边云 YAML 示例中的字段及动态改造直接使用的现有可选字段。“必需”以本文的 `lwd_cluster + host + API网关` 部署形态为准，不改变其他静态 scene 的既有语义。
+下表覆盖本文边云 YAML 示例中的字段及动态改造直接使用的现有可选字段。“必需”以本文的 `lwd_cluster/edge_share + host + API网关` 部署形态为准，不改变其他静态 scene 的既有语义。
+
+动态 `edge_share` 仅保留 scene 字段兼容，不继承静态共享 Engine 语义：每个动态边使用独立 Engine 和自己的 `edge_name`，通过发现与所有云预建连接；不配置一对一 `instance_links`，不使用 frontend attach，也不以请求 `client_index` 作为边身份。静态 `edge_share` 继续保留共享边 Engine、一对一 links 和 `client_index` 路由；静态 `lwd_cluster`（包括单对边云布局）的 HCCL rank/channel 推导也不变。
 
 | 字段 | 必需性与默认值 | 含义、用途和约束 |
 | --- | --- | --- |
 | `lwd_config.path/role` | 启动入口必需 | 这是 `--additional-config` 中的入口字段，不是节点 YAML 内部的键；`path` 指向节点 YAML，`role=edge/cloud` 决定本节点角色。只有静态模式继续要求 `instance_id` |
 | `deployment.mode` | **已删除，不允许配置** | `LwdDeployment` 不再定义该字段；静态和动态 YAML 传入时都按未知字段拒绝，不保留默认值或兼容分支 |
-| `deployment.scene` | 必需；本文固定 `lwd_cluster` | 选择边云集群拓扑语义；`edge_share` 不属于本文动态成员设计范围。它与已删除的 `mode` 不是同一个字段 |
+| `deployment.scene` | 必需；本文支持 `lwd_cluster` 或 `edge_share` | 动态两种 scene 都使用独立边 Engine、名称身份、发现和全连接，不启用静态 `edge_share` 的共享 Engine。它与已删除的 `mode` 不是同一个字段 |
 | `deployment.dynamic_membership` | 动态部署必需为 `true`；缺省按静态模式 | 显式选择动态成员解析，防止把漏写 `edges/clouds` 的静态配置误判为动态配置 |
 | `deployment.data_plane_comm` | 必需；本文固定 `host` | 使用 Host/UCX 数据面，边云是独立通信域；本文不支持 `device/HCCL` 动态建组 |
 | `deployment.data_plane_host.deployment` | 可选，默认 `in_process`；本文只用该值 | UCX transport 运行在 Engine 进程内；`sidecar` 的按连接拆除不在首期范围 |
@@ -868,7 +870,7 @@ P(h) = 3 × D(h)
 
 | 代码位置 | 已实现职责 |
 | --- | --- |
-| `vllm/config/lwd/entry.py`、`topology.py` | `deployment.dynamic_membership` 显式选择动态模式；本地 `name/dp[]/coordination/discovery`；云完整 DP、边本地 DP0、云无 discovery、边无监听端口、Host UCX `in_process` 限定；`deployment.mode` 已从静态和动态模型及样例中删除。动态云允许 `gateway.enabled=true` 且不配置 `gateway.url`，动态边启用网关仍必须配置全局 URL |
+| `vllm/config/lwd/entry.py`、`topology.py` | `deployment.dynamic_membership` 显式选择动态模式；本地 `name/dp[]/coordination/discovery`；云完整 DP、边本地 DP0、云无 discovery、边无监听端口、`lwd_cluster/edge_share` 的 Host UCX `in_process` 限定；`deployment.mode` 已从静态和动态模型及样例中删除。动态云允许 `gateway.enabled=true` 且不配置 `gateway.url`，动态边启用网关仍必须配置全局 URL。动态 `edge_share` 不加载全量一对一 links 或 frontend attach，保持独立边 Engine |
 | `lwd_dynamic_membership/lwd_protocol.py` | `LwdCloudDescriptor`、`LwdConnectionKey`、`LwdPrepareRequest`、`LwdDPReport`；严格字段、名称/端口/完整 DP 校验、描述摘要和按边命名空间包装 request ID |
 | `lwd_dynamic_membership/lwd_sessions.py` | 云 `PRECONNECTING/READY/DRAINING/DOWN` 本地会话，边逐云逐 DP READY 视图；双边 boot、descriptor、session fencing；同名新 boot 等旧会话释放后接管；释放后的原 session 由 STATUS 幂等返回 `200 DOWN`，新 PREPARE 后旧 session 不能再查询或复活 |
 | `lwd_dynamic_membership/lwd_runtime.py` | `LwdCloudStartup` 收齐全部预期 DP 后才开放云描述；`lwd_local_dps` 按全局起始 rank 和本机 DP 数选择共享配置条目 |
@@ -883,7 +885,7 @@ P(h) = 3 × D(h)
 - `lwd_dynamic_membership/lwd_edge_driver.py`：HTTP 在发现线程，连接命令通过 WAKEUP 进入 Engine 线程；Host open 后由 Engine 每次 step 以零超时短轮询 Worker readiness，发现线程不阻塞等待 UCX 建链。发现层并行提交同一云所有 DP，只有每个 DP 都完成 ZMQ 注册和 CloudParams 交换后才逐个开放路由并完成对应 future；部分 DP READY 不放流。连接/激活命令等待 Engine 确认最多60秒，若启动握手配置更短则沿用短值；释放命令与远程 DOWN 轮询最多等待10秒；对端不可达时抛出独立远程释放结果，由发现层完成本地强制释放。
 - `lwd_dynamic_membership/lwd_edge_runtime.py`：从描述构造本边到云各 DP 的 `LwdDPConnection`，实际执行 Worker Host build/wait、ZMQ 注册、CloudParams/prefix 校验和 seat-pool 路由开放。启动日志分别打印 discovery HTTP、长握手、Engine 命令确认和 release 超时。
 - `lwd_dynamic_membership/lwd_cloud_adapter.py`、`lwd_cloud_runtime.py`、`lwd_membership_reporter.py`：云 Engine 执行 Worker build/wait/remove、MQ 装配、请求归属排空、ZMQ allow/revoke，以及跨机 DP READY/RELEASED 回报；每个 DP 按认证帧 `last_seen` 和 `control_plane.peer_liveness_timeout_s` 检测失联边，经现有 DP report 通道推进 DRAINING/DOWN 和资源回收。PREPARE 已创建 Host 资源但一直未收到合法 HELLO 的半建链也按同一超时回收，复用 retire/expire/remove/revoke 和超时回报，不强删仍可能 busy 的资源。已经 DRAINING 的连接也持续参与失联判断；控制通道因撤销或不可达被移除后仍保留该 peer 的待回收身份，新 PREPARE 授权接受新 incarnation 时才清除上一 incarnation 的断连判定，避免新数据面在新 HELLO 前被误回收；相同 registration 的幂等重试不清除当前 incarnation 的有效断连判定。确认对端死亡后清理无法再完成的 seqno/C2E 并同步 abort 活跃请求，但保留迟到 ADD tombstone，随后仍复用 Host/D2H 安全回收。
-- `vllm/v1/lwd_control/control_edge_scheduler/`、`control_cloud_scheduler/`：动态事件接入、按连接调度与路由摘除、请求终止/排空、probe/gateway/heartbeat/prefix 状态清理；外部 API 网关仍处理真实请求的选云、prefix 和 usage。
+- `vllm/v1/lwd_control/control_edge_scheduler/`、`control_cloud_scheduler/`：动态事件接入、按连接调度与路由摘除、请求终止/排空、probe/gateway/heartbeat/prefix 状态清理；外部 API 网关仍处理真实请求的选云、prefix 和 usage。动态 `lwd_cluster/edge_share` 统一以本机 `edge_name` 路由；只有静态 `edge_share` 的共享 Engine 使用请求 `client_index`，该旧行为保留不变。
 - `vllm/v1/lwd_control/lwd_comm/`：动态握手使用字符串名称、双边 boot、descriptor/session；边 DEALER 可零云启动，云 ROUTER 动态 allow。HELLO 校验、session 更新和 peer 注册与 Engine 侧 revoke 共用状态锁，网络回复在锁外发送，避免已撤销会话被并发 HELLO 复活；ZMQ 单链删除通过 IO 线程 Event 同步，最多等待30秒。静态数值身份和静态握手路径保留。
 - `vllm/distributed/lwd/host/lwd_host_channels.py`、`ucx_io.py`、`vllm/v1/lwd_comm/data_comm/`：云按本进程 DP 预绑定共享 UCX listener，允许零边启动；边只主动 connect；按连接 open/wait/remove，并归还内存账本。单链 remove 只关闭 IO 并注销 listener token，不 unbind 共享 listener；只有进程级 `lwd_destroy_host_channels()` 才关闭 listener。Host sender、UCT/UCP IO/supervisor/accept 或 daemon dispatcher 未在 join 超时内退出时，关闭操作抛错并保留 link、控制连接、共享内存和内存账本，后续重试完成全部线程退出后才释放；部分 IO 已关闭的连接可重入清理。bind/unbind 均记录地址、端口和原因。动态功能不要求 HCCL 动态建组。
 - `vllm-ascend/vllm_ascend/worker/lwd_edge_model/lwd_edge_worker.py` 和 `lwd_cloud_model/lwd_cloud_worker.py`：TP0 执行实际 Host build/wait/remove；云各 TP 更新连接簿。会话替换时 endpoint 先关闭旧 Host IO、取消预投 receive 并丢弃缓存 FIFO，再等待 D2H 事件安全释放 early-recv/stager，最后回收 MQ；新会话重新建立 FIFO 并解除失败隔离。动态模式下全部连接永久失败时 early-recv 线程保留以接受后续新会话；若线程已退出，等待循环持续执行退役连接 drain，直到 D2H 完成或超时，避免只检查一次就释放 busy 资源。非所属 DP/TP 返回 `None`，Engine 要求恰好一个 Worker 拥有该 Host endpoint。
@@ -895,9 +897,10 @@ P(h) = 3 × D(h)
 持续缺席删除的语义是：
 
 1. 只有完整扫描成功，才计算本轮哪些已发现云缺席；扫描失败不推进缺席计时，也不删除任何云。
-2. 云重新出现在成功扫描中即清除缺席计时；连续缺席达到 `remove_missing_after_s` 后，复用正常 release 路径。
+2. 云重新出现在成功扫描中即清除缺席计时；连续缺席达到 `remove_missing_after_s` 后，复用正常 release 路径。已 READY 的云每轮成功扫描还向 DP0 核对当前会话状态（`/v1/lwd/connections/status`）：返回 `DOWN`/`DRAINING` 或 409（会话未知/被 fence）时视同会话失效，复用同一 release 路径并以新 session 重新 PREPARE；返回 `READY` 或无法确定时不改变成员状态，心跳静默本身也不直接触发 release。
 3. release 开始时立即摘除该云所有 DP 的路由，并让整朵云在入口准入中不可用，不能等某一个 DP 本地释放完成后才摘其他 DP；只终止发往该云的请求，并在后台执行。对端不可达或 DOWN 等待超时只放弃远程确认，本地成员和资源仍完成释放；本地资源回收失败才保留视图并指数退避重试，期间该云保持不可调度。
 4. 同名云新描述先释放旧 incarnation，再以新 session 建链；旧 STATUS/HELLO/DP 回报受 tombstone 和 fencing 保护。
+5. 公开 RELEASE 对已 `DRAINING`/`DOWN` 会话仍返回 `202` 和当前状态，但不重复向各 DP 下发释放命令；DP 内部收到已释放 session 或已被新 session 替换的旧 session 释放命令时幂等忽略，迟到命令不能终止云 Engine。
 
 实际删链顺序为：整云摘路由/seat pool → 终止归属请求 → 等 scheduler 和 batch queue 空闲 → Worker 标记 early-recv 退役并关闭 Host 单链 → 取消预投 receive、abort 并清除缓存 FIFO → 等 D2H 完成后释放 stager/MQ → ZMQ 单链 remove（IO 线程 Event 同步，最多30秒）→ 清 probe/gateway/heartbeat/prefix 与 CloudParams → 请求云 DOWN。云侧正常 RELEASE 同样先退休请求并等待 C2E/seqno 空闲，再关闭 Host 和清 FIFO，安全回收 early-recv/stager 后 revoke ZMQ，收齐各 DP RELEASED 后才进入 DOWN。若云已按 peer-liveness 确认边死亡，即使连接早已进入 DRAINING，也会清除该边无法再完成的 pending seqno 和 C2E、同步 abort 活跃请求并继续原有安全释放；`retired_pending_add` 不在此时删除，迟到的旧 ADD 仍由 nonce tombstone 拦截，其他边的 seqno/C2E 保持不变。控制通道撤销或不可达只删除活跃路由，不删除该 peer 的待回收身份；即使旧会话已经进入 DRAINING，后续 poll 仍可据此执行上述超时回收，新 PREPARE 授权接受新 incarnation 时，清除该边上一 incarnation 的断连判定，使新数据面能够等到自己的首个合法 HELLO；相同 registration 的幂等重试必须保留当前 incarnation 的有效断连判定。边侧连接/激活命令等待 Engine 确认使用独立上限 `min(60s, handshake_timeout_s)`，不再让 discovery 线程阻塞1800秒；该上限不缩短 Engine 内部实际 UCX 建链等待。边侧 Engine 的释放命令和远程 DOWN 等待最多10秒；远程不可达不阻塞本地强制释放。D2H 未安全完成时保持 DRAINING，不能超时强行复用仍可能 busy 的 slot。释放后若仍有旧连接的迟到 UP send watermark，边只忽略该连接的结算，不访问已删除的 scheduler account，也不等待已不可达的云返回 ACK；其他健康云的水位线仍按原路径结算。
 
@@ -907,7 +910,7 @@ P(h) = 3 × D(h)
 
 ### 13.4 验证范围与未交付边界
 
-代码级验证为不依赖 NPU/UCX 设备的轻量 Python UT：动态配置、HTTP、扫描/重试、状态机、Worker/Engine 边界、单链释放、名称路由，以及原静态八种布局和 HCCL ranks/world 回归。测试位于 `vllm/tests/config/lwd/test_dynamic*.py`、`test_topology*.py`、`vllm/tests/v1/lwd_control/test_lwd_handshake.py`，以及 `vllm-ascend/tests/ut/worker/test_lwd_edge_worker_runtime.py`、`test_lwd_cloud_worker_dp_guard.py`。
+代码级验证为不依赖 NPU/UCX 设备的轻量 Python UT：动态配置、HTTP、扫描/重试、状态机、Worker/Engine 边界、单链释放、名称路由，以及原静态八种布局和 HCCL ranks/world 回归。动态 `edge_share` 另有边云本地配置和 `edge_name` 身份回归，静态 `edge_share` 另有 `client_index` 身份回归；动态 scene 兼容不改变静态共享 Engine 语义。测试位于 `vllm/tests/config/lwd/test_dynamic*.py`、`test_topology*.py`、`vllm/tests/v1/lwd_control/test_lwd_handshake.py`，以及 `vllm-ascend/tests/ut/worker/test_lwd_edge_worker_runtime.py`、`test_lwd_cloud_worker_dp_guard.py`。
 
 黄区目标环境已在两云两边拓扑完成基线、加边、加云、减边、减云、重启云和连续三次重启边共8个场景，均通过 chat 与小 bench；该结果覆盖了小规模真实 UCX 增删和重启路径，但不替代下述生产验收。
 

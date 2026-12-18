@@ -5,6 +5,7 @@
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 import torch
 
 from vllm.config import VllmConfig
@@ -14,14 +15,22 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.lwd.cloud_input import (
     LwdCloudBatchView,
     LwdCloudInputAssembler,
+    LwdPcpRowLayout,
     LwdPromptStage,
 )
+from vllm.v1.worker.gpu.lwd.pinned_staging import LwdPinnedStaging
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.states import RequestState
 
 
 class LwdCloudModelStateMixin(DefaultModelState):
+    pcp_manager: PCPManager | None = None
+    """The runner's PCP manager, attached at KV cache initialization."""
+    global_prompt_embeds: torch.Tensor | None = None
+    """Prompt embeddings in global-batch rows; allocated under PCP only."""
+
     def init_lwd_cloud_state(self, enable_lookahead: bool) -> None:
         self.prompt_embeds_state = None
         self.remote_inputs_embeds = torch.zeros(
@@ -42,6 +51,23 @@ class LwdCloudModelStateMixin(DefaultModelState):
         )
         self._lwd_sample_logits: torch.Tensor | None = None
         self._lwd_req_indices: dict[str, int] = {}
+        self._lwd_prompt_row_staging: LwdPinnedStaging | None = None
+        if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            self._init_lwd_pcp_buffers()
+
+    def _init_lwd_pcp_buffers(self) -> None:
+        """PCP plans and consumes the prompt window on the global batch, then
+        maps its rows into the rank-local batch."""
+        self.global_prompt_embeds = torch.zeros(
+            (self.max_num_tokens, self.inputs_embeds_size),
+            dtype=self.dtype,
+            device=self.device,
+        )
+        self._lwd_prompt_row_staging = LwdPinnedStaging(
+            dtype=torch.bool,
+            min_capacity=self.max_num_tokens,
+            device=self.device,
+        )
 
     def bind_lwd_prompt_stage(
         self,
@@ -89,6 +115,15 @@ class LwdCloudModelStateMixin(DefaultModelState):
     def dummy_inputs_embeds(self, num_tokens: int) -> torch.Tensor:
         return self.remote_inputs_embeds[:num_tokens]
 
+    @property
+    def prompt_embeds_by_batch_rows(self) -> torch.Tensor:
+        """This step's prompt embeddings in the rows a speculator's batch uses:
+        the global batch rows under PCP, which is where the window is staged
+        and where a replicated draft runs."""
+        if self.global_prompt_embeds is not None:
+            return self.global_prompt_embeds
+        return self.remote_inputs_embeds
+
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
         model_inputs["inputs_embeds"] = self.dummy_inputs_embeds(num_tokens)
@@ -101,6 +136,9 @@ class LwdCloudModelStateMixin(DefaultModelState):
         req_states: RequestState,
     ) -> torch.Tensor:
         del scheduled_encoder_inputs
+        pcp_manager = self.pcp_manager
+        if pcp_manager is not None:
+            return self._prepare_pcp_inputs_embeds(input_batch, pcp_manager)
         num_tokens = input_batch.num_tokens
         prompt_len_np = req_states.prompt_len.np[input_batch.idx_mapping_np]
         view = LwdCloudBatchView(
@@ -135,6 +173,69 @@ class LwdCloudModelStateMixin(DefaultModelState):
             plan=plan,
         )
         return self.remote_inputs_embeds[: input_batch.num_tokens_after_padding]
+
+    def _prepare_pcp_inputs_embeds(
+        self,
+        input_batch: InputBatch,
+        pcp_manager: PCPManager,
+    ) -> torch.Tensor:
+        """Stage the prompt window on the PCP global batch and map its rows.
+
+        The host stage accounts rows of the whole prompt, so the window is
+        planned and consumed on the global batch; the rank-local rows then
+        take theirs from it with the mapping the token ids were gathered
+        with. Token ids stay rank-local: under PCP x TP vocabulary sharding
+        the embedding lookup is a collective over each rank's own rows.
+        """
+        num_tokens = input_batch.num_tokens
+        num_tokens_after_padding = input_batch.num_tokens_after_padding
+        prompt_len_np = input_batch.prompt_len_np
+        if prompt_len_np is None:
+            raise ValueError("[LWD] the PCP batch carries no original prompt lengths")
+        is_prompt_row = np.zeros(num_tokens_after_padding, dtype=np.bool_)
+        safe_input_ids = input_batch.input_ids[:num_tokens].clone()
+        for index, req_id in enumerate(input_batch.req_ids):
+            del req_id
+            start = int(input_batch.query_start_loc_np[index])
+            end = int(input_batch.query_start_loc_np[index + 1])
+            prompt_len = int(prompt_len_np[index])
+            computed = int(input_batch.num_computed_tokens_np[index])
+            prompt_rows = min(max(prompt_len - computed, 0), end - start)
+            if prompt_rows > 0:
+                safe_input_ids[start : start + prompt_rows] = 0
+                is_prompt_row[start : start + prompt_rows] = True
+        input_embeddings = self.model.embed_input_ids(safe_input_ids)
+        self.remote_inputs_embeds[:num_tokens].copy_(input_embeddings)
+        global_prompt_embeds = self.global_prompt_embeds
+        assert global_prompt_embeds is not None
+        view = LwdCloudBatchView.from_input_batch(
+            pcp_manager.global_batch,
+            LwdPcpRowLayout(pcp_manager.local_gather_idx, num_tokens),
+        )
+        self.lwd_input_assembler.stage_prompt_window(
+            view,
+            global_prompt_embeds,
+            self.next_prompt_embeds,
+            input_batch.input_ids[:num_tokens],
+        )
+        self._scatter_lwd_prompt_rows(input_batch, is_prompt_row)
+        return self.remote_inputs_embeds[:num_tokens_after_padding]
+
+    def _scatter_lwd_prompt_rows(
+        self, input_batch: InputBatch, is_prompt_row: np.ndarray
+    ) -> None:
+        """Overwrite the rank-local prompt rows with the staged global rows."""
+        pcp_manager = self.pcp_manager
+        global_prompt_embeds = self.global_prompt_embeds
+        staging = self._lwd_prompt_row_staging
+        assert pcp_manager is not None and global_prompt_embeds is not None
+        assert staging is not None
+        num_tokens_after_padding = input_batch.num_tokens_after_padding
+        staged = global_prompt_embeds.index_select(0, pcp_manager.local_gather_idx)
+        assert staged.shape[0] == num_tokens_after_padding
+        local_rows = self.remote_inputs_embeds[:num_tokens_after_padding]
+        prompt_row = staging.stage_to_device(is_prompt_row, num_tokens_after_padding)
+        local_rows.copy_(torch.where(prompt_row.unsqueeze(1), staged, local_rows))
 
     def capture_sample_logits(self, logits: torch.Tensor) -> None:
         self._lwd_sample_logits = logits

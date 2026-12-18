@@ -11,36 +11,56 @@
 
 ## 配置
 
-以下片段仅展示本模式相关字段，其余 deployment、rank、数据面字段不变：
+以下片段展示本模式相关字段在节点 YAML（方案 B 动态部署结构：顶层 `name/coordination/dp` 平铺、无实例清单）中的写法；静态部署保持 `edges[]/clouds[]` 结构，`gateway/coordination` 字段语义不变：
 
 ```yaml
+# 边侧节点
+deployment:
+  scene: lwd_cluster
+  dynamic_membership: true
+  data_plane_comm: host
+  data_plane_host:
+    deployment: in_process
+
+name: edge-xxx
+
+discovery:
+  cloud_cidrs: [10.30.0.0/24]
+  coord_ports: [18000, 18001]
+
 gateway:
   enabled: true
   url: https://gateway.example.com/cloud-a/v1/chat/completions
   connect_timeout: 10.0
 
-edges:
-  - id: 0
-    coordination:
-      enabled: true
-      tenant_key_file: /etc/lwd/tenant.key
-      placement_only: false
-      probe_timeout: 25.0
-    dp:
-      - {dp_idx: 0, addr: 10.0.0.1, ranks: [0]}
+coordination:
+  enabled: true
+  tenant_key_file: /etc/lwd/tenant.key
+  consumer_id: enterprise-a  # 可选
+  source_ip: 10.0.0.31       # 本节点 coordination HTTP 出流量的源 IP（可选）
 
-clouds:
-  - id: 0
-    coordination:
-      enabled: true
-      listen_host: 0.0.0.0
-      probe_timeout: 25.0
-    dp:
-      - dp_idx: 0
-        addr: 10.1.0.1
-        ranks: [1, 2, 3, 4, 5, 6, 7, 8]
-        ctrl_port: 5550
-        coord_port: 8100
+dp:
+  - {dp_idx: 0, addr: 10.10.0.31}
+
+# 云侧节点
+deployment:
+  scene: lwd_cluster
+  dynamic_membership: true
+  data_plane_comm: host
+  data_plane_host:
+    deployment: in_process
+
+name: cloud-a
+
+gateway:
+  enabled: true              # 云侧只开 enabled；url 是边侧字段，云侧省略
+
+coordination:
+  enabled: true
+  listen_host: 0.0.0.0
+
+dp:
+  - {dp_idx: 0, addr: 10.30.0.23, coord_port: 18000, ctrl_port: 18100, data_port: 18200}
 ```
 
 约束：
@@ -49,6 +69,7 @@ clouds:
 - URL 不允许空白、用户信息或 fragment。启用 gateway 时必须配置 `url`。
 - 启用 gateway 时，每个 Edge 和 Cloud 实例都必须启用 coordination；Cloud 仍通过 `coord_port` 提供本 DP 的监听。
 - `coord_url` 只服务 direct 模式。gateway 模式不读取它，也不根据它选择 Cloud。
+- `coordination.source_ip`（可选）显式指定边侧 coordination HTTP（probe/activate/usage drain）的 TCP 源地址；省略时由去往网关地址的路由自动选源。显式值在拓扑解析期校验 IP 语法，并在边侧引擎启动期做本机 UDP bind 校验——地址不在本机任何接口上时拒绝启动。它只作用于 HTTP 协调面，ZMQ 控制面与数据面不受影响。
 - 平台鉴权凭证继续使用 `VLLM_LWD_CLOUD_API_KEY`，不写入拓扑 YAML。
 
 回退到 direct 模式：
@@ -98,6 +119,7 @@ Edge 收到并完整校验启动消息后才准入和发送 `RequestNotify`。�
 - `vllm/config/lwd/topology.py`：`LwdGateway`、完整 URL 和跨实例模式校验；拓扑 digest 包含有效 gateway 配置。
 - `control_edge_scheduler/lwd_gateway_client.py`：完整 URL 单流请求、分片 content 重同步和启动解析。
 - `control_edge_scheduler/lwd_gateway_activation.py`：唯一网关入口、启动后 Cloud/DP 绑定和 drain 生命周期。
+- `control_edge_scheduler/lwd_probe_runtime.py`：两个 manager 共享的 probe session；`validate_source_ip` 在引擎启动期用 UDP bind 证明源地址在本机，session 的 TCPConnector 统一携带该源地址。
 - `control_cloud_scheduler/lwd_gateway_control.py`：Cloud 五事件合同、心跳、usage 与不可用收流。
 - `tools/gen_lwd_topology.py`：`--gateway-url` 生成顶层 `gateway` 块，并为原本未协调的场景补齐实例 `coordination`。
 - 原 `lwd_edge_probe.py`、`lwd_edge_client.py` 的 direct probe/activate 和 `create_lwd_cloud_control_app()` 的 direct 路由继续服务未启用 gateway 的部署。

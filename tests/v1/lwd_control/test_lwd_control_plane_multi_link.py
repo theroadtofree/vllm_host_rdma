@@ -47,6 +47,9 @@ class _Recorder:
     def on_fatal(self, reason: str) -> None:
         self.fatal.append(reason)
 
+    def on_tick(self) -> None:
+        return None  # the periodic poll point; nothing to drive here
+
 
 def _cloud(dp_rank: int, port: int, dp_size: int) -> LwdCloudControlPlane:
     return LwdCloudControlPlane(

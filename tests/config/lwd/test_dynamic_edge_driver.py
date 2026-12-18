@@ -10,10 +10,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.error import HTTPError
 
 import pytest
 from lwd_dynamic_membership_under_test import lwd_edge_driver
-from lwd_dynamic_membership_under_test.lwd_sessions import LwdLocalCloud
+from lwd_dynamic_membership_under_test.lwd_sessions import (
+    LwdEdgeView,
+    LwdLocalCloud,
+    LwdSessionVerdict,
+)
 from test_dynamic_membership import descriptor, prepare
 
 
@@ -682,3 +687,104 @@ def test_params_wait_for_every_dp_before_opening_cloud_routes() -> None:
     connector.note_cloud_params(commands[1].key)
     assert runtime.routes == [command.key for command in commands]
     assert all(command.future.result(timeout=0) is None for command in commands)
+
+
+def _http_error(code: int) -> HTTPError:
+    return HTTPError("http://cloud-a.test", code, "status error", None, None)
+
+
+def _prepared_session_driver(
+    *,
+    status_name: str | None = None,
+    response: Any = None,
+    error: Exception | None = None,
+) -> tuple[Any, Any, Any]:
+    desc = descriptor()
+    request = prepare(desc)
+
+    def post_json(addr: str, port: int, path: str, payload: Any, timeout: float) -> Any:
+        if path.endswith("/prepare"):
+            return {"status": "PRECONNECTING", "session": request.session}
+        assert path.endswith("/connections/status")
+        if error is not None:
+            raise error
+        if status_name is not None:
+            return {"status": status_name, "session": request.session}
+        return response
+
+    driver = lwd_edge_driver.LwdEdgeConnectionDriver(
+        lambda command: None, post_json=post_json, timeout_s=1
+    )
+    driver.prepare(desc, request)
+    return driver, desc, request
+
+
+@pytest.mark.parametrize(
+    ("status_name", "expected"),
+    [
+        ("READY", LwdSessionVerdict.LIVE),
+        ("DOWN", LwdSessionVerdict.GONE),
+        ("DRAINING", LwdSessionVerdict.GONE),
+        ("PRECONNECTING", LwdSessionVerdict.UNKNOWN),
+        ("UNSUPPORTED", LwdSessionVerdict.UNKNOWN),
+    ],
+)
+def test_session_status_maps_cloud_session_state(
+    status_name: str, expected: LwdSessionVerdict
+) -> None:
+    driver, desc, request = _prepared_session_driver(status_name=status_name)
+
+    assert driver.check_session(LwdEdgeView(desc, request.session)) is expected
+
+
+def test_session_status_conflict_is_gone() -> None:
+    driver, desc, request = _prepared_session_driver(error=_http_error(409))
+
+    assert (
+        driver.check_session(LwdEdgeView(desc, request.session))
+        is LwdSessionVerdict.GONE
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError("status timed out"),
+        OSError("cloud unreachable"),
+        ValueError("invalid status body"),
+        _http_error(500),
+    ],
+)
+def test_session_status_failures_are_unknown(error: Exception) -> None:
+    driver, desc, request = _prepared_session_driver(error=error)
+
+    assert (
+        driver.check_session(LwdEdgeView(desc, request.session))
+        is LwdSessionVerdict.UNKNOWN
+    )
+
+
+def test_session_status_session_mismatch_is_unknown() -> None:
+    driver, desc, request = _prepared_session_driver(
+        response={"status": "DOWN", "session": "another-session"}
+    )
+
+    assert (
+        driver.check_session(LwdEdgeView(desc, request.session))
+        is LwdSessionVerdict.UNKNOWN
+    )
+
+
+def test_session_status_without_prepared_session_is_unknown() -> None:
+    desc = descriptor()
+    request = prepare(desc)
+    driver = lwd_edge_driver.LwdEdgeConnectionDriver(
+        lambda command: None,
+        post_json=lambda *args: {"status": "READY", "session": request.session},
+        timeout_s=1,
+    )
+
+    assert (
+        driver.check_session(LwdEdgeView(desc, request.session))
+        is LwdSessionVerdict.UNKNOWN
+    )

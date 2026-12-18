@@ -98,6 +98,7 @@ def _request(
         max_tokens=20,
         is_prefill_chunk=computed < prompt,
         block_hashes=[],
+        status=RequestStatus.FINISHED_STOPPED,
         skip_reading_prefix_cache=skip,
         lwd_resume_cap_tokens=floor,
         is_finished=lambda: False,

@@ -23,7 +23,12 @@ from .lwd_protocol import (
     LwdPrepareRequest,
     LwdRemoteReleaseError,
 )
-from .lwd_sessions import LwdEdgeMembership, LwdEdgeView, LwdMembershipError
+from .lwd_sessions import (
+    LwdEdgeMembership,
+    LwdEdgeView,
+    LwdMembershipError,
+    LwdSessionVerdict,
+)
 
 if TYPE_CHECKING:
     from vllm.config.lwd.topology import LwdDiscovery
@@ -36,6 +41,10 @@ class LwdCloudScanner:
     def __init__(self, discovery: LwdDiscovery, get_json: LwdJsonGetter) -> None:
         self._discovery = discovery
         self._get_json = get_json
+
+    @property
+    def connect_concurrency(self) -> int:
+        return self._discovery.connect_concurrency
 
     def scan_once(self) -> tuple[LwdCloudDescriptor, ...]:
         targets = self._targets()
@@ -126,6 +135,8 @@ class LwdEdgeConnectionDriver(Protocol):
 
     def on_ready(self, view: LwdEdgeView) -> None: ...
 
+    def check_session(self, view: LwdEdgeView) -> LwdSessionVerdict: ...
+
     def release(self, view: LwdEdgeView) -> None: ...
 
 
@@ -175,6 +186,11 @@ class LwdEdgeDiscovery:
         self._reap_releases()
         descriptors = self._scanner.scan_once()
         present = {descriptor.cloud_name for descriptor in descriptors}
+        ready_views: dict[str, LwdEdgeView] = {}
+        for descriptor in descriptors:
+            view = self._membership.view(descriptor.cloud_name)
+            if view is not None and self._cloud_ready(descriptor.cloud_name):
+                ready_views[descriptor.cloud_name] = view
         for descriptor in descriptors:
             if descriptor.cloud_name in self._releasing:
                 continue
@@ -212,12 +228,73 @@ class LwdEdgeDiscovery:
                 self._missing_since.pop(cloud_name, None)
             else:
                 self._release_missing(cloud_name, now)
+        self._reconcile_ready_views(ready_views)
         self._reap_releases()
         return tuple(
             name
             for name in self._membership.discovered_clouds
             if self._cloud_ready(name)
         )
+
+    def _reconcile_ready_views(self, ready_views: dict[str, LwdEdgeView]) -> None:
+        logger = logging.getLogger(__name__)
+        items = [
+            (cloud_name, view)
+            for cloud_name, view in ready_views.items()
+            if cloud_name not in self._releasing
+            and self._membership.view(cloud_name) == view
+            and self._cloud_ready(cloud_name)
+        ]
+        if not items:
+            return
+        concurrency = min(len(items), getattr(self._scanner, "connect_concurrency", 1))
+        if concurrency <= 1:
+            for cloud_name, view in items:
+                try:
+                    verdict = self._driver.check_session(view)
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "[LWD] cloud session check failed cloud=%s", cloud_name
+                    )
+                    continue
+                self._handle_session_verdict(cloud_name, view, verdict)
+            return
+        with ThreadPoolExecutor(
+            max_workers=concurrency, thread_name_prefix="lwd-edge-session-check"
+        ) as executor:
+            checks = [
+                (
+                    cloud_name,
+                    view,
+                    executor.submit(self._driver.check_session, view),
+                )
+                for cloud_name, view in items
+            ]
+            for cloud_name, view, future in checks:
+                try:
+                    verdict = future.result()
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "[LWD] cloud session check failed cloud=%s", cloud_name
+                    )
+                    continue
+                self._handle_session_verdict(cloud_name, view, verdict)
+
+    def _handle_session_verdict(
+        self, cloud_name: str, view: LwdEdgeView, verdict: LwdSessionVerdict
+    ) -> None:
+        if cloud_name in self._releasing:
+            return
+        current = self._membership.view(cloud_name)
+        if current != view or not self._cloud_ready(cloud_name):
+            return
+        if verdict is LwdSessionVerdict.GONE:
+            logging.getLogger(__name__).warning(
+                "[LWD] cloud session invalid cloud=%s session=%s; scheduling release",
+                cloud_name,
+                view.session,
+            )
+            self._schedule_release(view, "session_invalid")
 
     def _release_missing(self, cloud_name: str, now: float) -> None:
         view = self._membership.view(cloud_name)

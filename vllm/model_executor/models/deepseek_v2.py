@@ -125,6 +125,7 @@ from .utils import (
     get_spec_layer_idx_from_weight_name,
     is_pp_missing_parameter,
     lwd_role,
+    lwd_role_of,
     lwd_skips_module,
     make_empty_intermediate_tensors_factory,
     make_layers,
@@ -1425,6 +1426,26 @@ class DeepseekV2DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def make_topk_indices_buffer(
+    vllm_config: VllmConfig, config: typing.Any, device: str
+) -> torch.Tensor | None:
+    """The buffer the sparse indexer writes its top-k into, one row per token
+    of a step.
+
+    ``None`` for a model without a sparse indexer, and on the LWD edge: the
+    edge builds no decoder layer, so nothing there reads the buffer.
+    """
+    topk_tokens = getattr(config, "index_topk", None)
+    if topk_tokens is None or lwd_role_of(vllm_config) == "edge":
+        return None
+    return torch.empty(
+        vllm_config.scheduler_config.max_num_batched_tokens,
+        topk_tokens,
+        dtype=torch.int32,
+        device=device,
+    )
+
+
 @support_torch_compile
 class DeepseekV2Model(nn.Module):
     fall_back_to_pt_during_load = False
@@ -1439,16 +1460,7 @@ class DeepseekV2Model(nn.Module):
         self.hidden_size = config.hidden_size
         self.vocab_size = config.vocab_size
         self.is_v32 = hasattr(config, "index_topk")
-        if self.is_v32:
-            topk_tokens = config.index_topk
-            topk_indices_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
-                topk_tokens,
-                dtype=torch.int32,
-                device=self.device,
-            )
-        else:
-            topk_indices_buffer = None
+        topk_indices_buffer = make_topk_indices_buffer(vllm_config, config, self.device)
         index_group_builder = (
             SparseMLAIndexGroupBuilder(
                 topk_indices_buffer,

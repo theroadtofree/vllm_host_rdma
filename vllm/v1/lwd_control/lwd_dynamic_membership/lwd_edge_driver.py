@@ -10,6 +10,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol
+from urllib.error import HTTPError
 
 from .lwd_discovery import LwdJsonPoster, lwd_post_json
 from .lwd_protocol import (
@@ -19,7 +20,7 @@ from .lwd_protocol import (
     LwdPrepareRequest,
     LwdRemoteReleaseError,
 )
-from .lwd_sessions import LwdEdgeView
+from .lwd_sessions import LwdEdgeView, LwdSessionVerdict
 
 if TYPE_CHECKING:
     from vllm.config.lwd import LwdDPConnection
@@ -341,6 +342,41 @@ class LwdEdgeConnectionDriver:
         command.future.result(timeout=self._command_timeout_s)
         with self._lock:
             self._activated.add(view.descriptor.cloud_name)
+
+    def check_session(self, view: LwdEdgeView) -> LwdSessionVerdict:
+        cloud_name = view.descriptor.cloud_name
+        with self._lock:
+            descriptor = self._descriptors.get(cloud_name)
+            request = self._requests.get(cloud_name)
+        if (
+            descriptor is None
+            or request is None
+            or descriptor != view.descriptor
+            or request.session != view.session
+        ):
+            return LwdSessionVerdict.UNKNOWN
+        try:
+            response = self._post_json(
+                descriptor.coord_addr,
+                descriptor.coord_port,
+                "/v1/lwd/connections/status",
+                request.to_dict(),
+                self._timeout_s,
+            )
+        except HTTPError as exc:
+            if exc.code == 409:
+                return LwdSessionVerdict.GONE
+            return LwdSessionVerdict.UNKNOWN
+        except (OSError, TimeoutError, ValueError):
+            return LwdSessionVerdict.UNKNOWN
+        if not isinstance(response, dict) or response.get("session") != request.session:
+            return LwdSessionVerdict.UNKNOWN
+        status = response.get("status")
+        if status in ("DOWN", "DRAINING"):
+            return LwdSessionVerdict.GONE
+        if status == "READY":
+            return LwdSessionVerdict.LIVE
+        return LwdSessionVerdict.UNKNOWN
 
     def release(self, view: LwdEdgeView) -> None:
         descriptor = view.descriptor

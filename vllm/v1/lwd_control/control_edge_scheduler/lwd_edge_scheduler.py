@@ -146,7 +146,10 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         lwd_config = self.vllm_config.lwd_config
         assert lwd_config is not None
         self._lwd_instance_id = lwd_instance_identity(lwd_config, 0)
-        self._lwd_edge_share = lwd_config.topology.deployment.scene == "edge_share"
+        self._lwd_edge_share = (
+            lwd_config.topology.deployment.scene == "edge_share"
+            and not lwd_config.topology.dynamic_membership
+        )
         connections = tuple(sorted(c.connection_id for c in lwd_config.connections))
         self._lwd_connections = connections
         # Liveness verdict of the engine's sweep (frozen snapshot,
@@ -298,10 +301,10 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         return self._lwd_route.get(request_id)
 
     def _lwd_edge_id_of(self, request: Request) -> int | str:
-        """Logical edge id owning the request. In edge_share the shared edge
-        engine serves every logical frontend, whose identity is the attach
-        client_index; a standalone edge process owns exactly its
-        instance_id."""
+        """Logical edge id owning the request. In static edge_share the shared
+        edge engine serves every logical frontend, whose identity is the attach
+        client_index; a standalone edge process owns exactly its instance_id,
+        which is its name in dynamic membership."""
         if self._lwd_edge_share:
             return request.client_index
         return self._lwd_instance_id
@@ -1274,10 +1277,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 self.lwd_model_family.release(request_id)
 
     def _lwd_validate_request(self, request: Request) -> None:
-        """Mode boundary validation (edge capability surface): reject
-        client-provided prompt_embeds/pooling/sampling params not carried
-        on the wire; violations raise ValueError and are rejected before
-        enqueueing."""
+        """Validate client-provided embeddings and multimodal inputs."""
         if request.prompt_embeds is not None:
             raise ValueError(
                 f"[LWD] prefill-only mode does not accept client-provided "
@@ -1285,28 +1285,6 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 "is the embedding owner"
             )
         self._lwd_validate_mm_request(request)
-        if request.pooling_params is not None:
-            raise ValueError(
-                "[LWD] prefill-only mode does not support pooling requests "
-                f"(request {request.request_id})"
-            )
-        sp = request.sampling_params
-        unsupported = [
-            name
-            for name, value in (
-                ("logit_bias", sp.logit_bias),
-                ("allowed_token_ids", sp.allowed_token_ids),
-                ("logprobs", sp.logprobs),
-            )
-            if value is not None
-        ]
-        if unsupported:
-            raise ValueError(
-                "[LWD] prefill-only mode does not support sampling "
-                f"param(s) {', '.join(unsupported)} "
-                f"(request {request.request_id}): not carried on the "
-                "edge->cloud wire, cloud would silently sample without them"
-            )
 
     def _lwd_validate_mm_request(self, request: Request) -> None:
         """Multimodal allowlist: image only (the merge/mrope chain is

@@ -312,6 +312,7 @@ steps:
     - vllm/v1/lwd_control/control_edge_scheduler/lwd_edge_engine.py
     - vllm/v1/lwd_control/control_edge_scheduler/lwd_edge_prefix_control.py
     - vllm/v1/lwd_control/control_edge_scheduler/lwd_edge_scheduler.py
+    - vllm/v1/lwd_control/control_edge_scheduler/lwd_heartbeat.py
     - vllm/v1/lwd_control/control_edge_scheduler/lwd_probe_runtime.py
     - vllm/v1/worker/gpu/async_utils.py
     - vllm/v1/worker/gpu/lwd/
@@ -323,10 +324,13 @@ steps:
     - tests/v1/lwd_control/test_lwd_cloud_arrival.py
     - tests/v1/lwd_control/test_lwd_control_plane_burst.py
     - tests/v1/lwd_control/test_lwd_ctrl_plane_qos.py
+    - tests/v1/lwd_control/test_lwd_edge_idle_sweep.py
+    - tests/v1/lwd_control/test_lwd_edge_request_validation.py
     - tests/v1/lwd_control/test_lwd_edge_seat_billing.py
     - tests/v1/lwd_comm/test_lwd_event_contract.py
     - tests/v1/lwd_control/test_lwd_edge_speculative_prefix.py
     - tests/v1/lwd_control/test_lwd_handshake.py
+    - tests/v1/lwd_control/test_lwd_heartbeat.py
     - tests/v1/lwd_control/test_lwd_messages.py
     - tests/v1/lwd_control/test_lwd_probe_replica_hit.py
     - tests/v1/lwd_control/test_lwd_probe_responder.py
@@ -348,9 +352,12 @@ steps:
       v1/lwd_control/test_lwd_cloud_arrival.py
       v1/lwd_control/test_lwd_control_plane_burst.py
       v1/lwd_control/test_lwd_ctrl_plane_qos.py
+      v1/lwd_control/test_lwd_edge_idle_sweep.py
+      v1/lwd_control/test_lwd_edge_request_validation.py
       v1/lwd_control/test_lwd_edge_seat_billing.py
       v1/lwd_control/test_lwd_edge_speculative_prefix.py
       v1/lwd_control/test_lwd_handshake.py
+      v1/lwd_control/test_lwd_heartbeat.py
       v1/lwd_control/test_lwd_messages.py
       v1/lwd_comm/test_lwd_event_contract.py
       v1/lwd_control/test_lwd_probe_replica_hit.py

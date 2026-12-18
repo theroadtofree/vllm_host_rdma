@@ -1,13 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from __future__ import annotations
+
 from collections.abc import Callable
-from typing import NamedTuple, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import numpy as np
 import torch
 
 from vllm.config.lwd import LwdConnectionId
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+
+
+class LwdPcpRowLayout(NamedTuple):
+    """Rows of a PCP rank's local batch in terms of the global batch."""
+
+    local_gather_idx: torch.Tensor
+    """Global-batch row of every rank-local row, graph padding included."""
+    num_local_tokens: int
+    """Rank-local rows before graph padding."""
 
 
 class LwdCloudBatchView(NamedTuple):
@@ -17,6 +31,32 @@ class LwdCloudBatchView(NamedTuple):
     num_computed_tokens_np: np.ndarray
     prompt_len_np: np.ndarray
     query_start_loc_np: np.ndarray
+    pcp_layout: LwdPcpRowLayout | None = None
+    """Set when the batch is the PCP global batch: per-token companions the
+    model consumes (token ids, hash context) live on the rank-local rows it
+    maps to."""
+
+    @classmethod
+    def from_input_batch(
+        cls, input_batch: InputBatch, pcp_layout: LwdPcpRowLayout | None = None
+    ) -> LwdCloudBatchView:
+        """Describe an input batch in its own row space.
+
+        The prompt boundary is the batch's original prompt length: a resumed
+        request carries its output tokens in ``prefill_len_np``.
+        """
+        prompt_len_np = input_batch.prompt_len_np
+        if prompt_len_np is None:
+            raise ValueError("[LWD] the input batch carries no original prompt lengths")
+        return cls(
+            req_ids=list(input_batch.req_ids),
+            idx_mapping_np=input_batch.idx_mapping_np,
+            num_scheduled_tokens=input_batch.num_scheduled_tokens,
+            num_computed_tokens_np=input_batch.num_computed_tokens_np,
+            prompt_len_np=prompt_len_np,
+            query_start_loc_np=input_batch.query_start_loc_np,
+            pcp_layout=pcp_layout,
+        )
 
 
 class LwdPromptWindow(NamedTuple):

@@ -4,12 +4,20 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import save_file
-from transformers import DeepseekV4Config, Glm5NextConfig, Qwen3_5Config
+from transformers import (
+    DeepseekV4Config,
+    Glm5NextConfig,
+    Glm5NextTextConfig,
+    GlmMoeDsaConfig,
+    Qwen3_5Config,
+)
 
 from vllm.config import DeviceConfig, ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.distributed import (
@@ -332,9 +340,11 @@ def test_qwen35_builder_reuses_native_multimodal_surface_without_decoder(
         for marker in ("layers", "norm", "hc_head", "mtp", "mamba")
     )
     token_ids = torch.tensor([1, 3])
-    assert torch.equal(
+    # The tables are not loaded yet and may hold NaN: compare NaN-aware.
+    torch.testing.assert_close(
         model.embed_input_ids(token_ids),
         model.language_model.model.embed_tokens(token_ids),
+        equal_nan=True,
     )
 
 
@@ -391,9 +401,11 @@ def test_glm5next_builder_reuses_native_multimodal_surface_without_decoder(
         for marker in ("layers", "norm", "mtp", "mamba", "moe")
     )
     token_ids = torch.tensor([1, 3])
-    assert torch.equal(
+    # The tables are not loaded yet and may hold NaN: compare NaN-aware.
+    torch.testing.assert_close(
         model.embed_input_ids(token_ids),
         model.language_model.model.embed_tokens(token_ids),
+        equal_nan=True,
     )
 
     image_embeds = torch.randn(2, 4, dtype=model.visual.dtype)
@@ -461,3 +473,110 @@ def test_glm5next_loader_loads_real_checkpoint(
         if name in language_weights:
             actual = actual[: hf_config.text_config.vocab_size]
         torch.testing.assert_close(actual, expected.to(actual.dtype))
+
+
+# (architecture, tiny config, name of the embedding weight in the checkpoint)
+_GLM_CASES = [
+    (
+        "GlmMoeDsaForCausalLM",
+        partial(
+            GlmMoeDsaConfig,
+            architectures=["GlmMoeDsaForCausalLM"],
+            hidden_size=4,
+            vocab_size=8,
+        ),
+        "model.embed_tokens.weight",
+    ),
+    (
+        "Glm5NextForCausalLM",
+        partial(
+            Glm5NextTextConfig,
+            architectures=["Glm5NextForCausalLM"],
+            hidden_size=4,
+            vocab_size=8,
+        ),
+        "model.embed_tokens.weight",
+    ),
+]
+
+
+@pytest.mark.parametrize(("architecture", "config_factory", "embed_name"), _GLM_CASES)
+def test_glm_loader_builds_only_embed_and_head(
+    tmp_path: Path,
+    single_rank: None,
+    architecture: str,
+    config_factory: Callable[[], object],
+    embed_name: str,
+) -> None:
+    vllm_config = _vllm_config(tmp_path, config_factory())
+    assert vllm_config.model_config.architecture == architecture
+    loader = LwdEdgeModelLoader(vllm_config.load_config, vllm_config)
+
+    with set_current_vllm_config(vllm_config):
+        model = loader.create_model(vllm_config, vllm_config.model_config)
+
+    module_names = {name for name, _ in model.named_modules()}
+    assert {"model.embed_tokens", "lm_head"} <= module_names
+    assert not any(
+        marker in name
+        for name in module_names
+        for marker in ("layers", "norm", "moe", "mtp", "visual")
+    )
+    # The tables are not loaded yet: the lookup must be the embedding's.
+    token_ids = torch.tensor([1, 3])
+    torch.testing.assert_close(
+        model.embed_input_ids(token_ids),
+        model.model.embed_tokens(token_ids),
+        rtol=0,
+        atol=0,
+        equal_nan=True,
+    )
+
+
+@pytest.mark.parametrize(("architecture", "config_factory", "embed_name"), _GLM_CASES)
+def test_glm_loader_loads_embed_and_head_only(
+    tmp_path: Path,
+    single_rank: None,
+    monkeypatch: pytest.MonkeyPatch,
+    architecture: str,
+    config_factory: Callable[[], object],
+    embed_name: str,
+) -> None:
+    monkeypatch.setattr("vllm.utils.torch_utils.is_pin_memory_available", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    vllm_config = _vllm_config(tmp_path, config_factory())
+    vllm_config.load_config.load_format = "safetensors"
+    # The loader drops the tensors of the modules the edge does not own the
+    # way it does for a real edge.
+    vllm_config.lwd_config = SimpleNamespace(role="edge")
+    text_config = vllm_config.model_config.hf_text_config
+    dtype = vllm_config.model_config.dtype
+    generator = torch.Generator().manual_seed(0)
+    shape = (text_config.vocab_size, text_config.hidden_size)
+    embed = torch.randn(*shape, dtype=dtype, generator=generator)
+    head = torch.randn(*shape, dtype=dtype, generator=generator)
+    checkpoint = {
+        embed_name: embed,
+        "lm_head.weight": head,
+        # A decoder weight belongs to the cloud.
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(
+            4, 4, dtype=dtype, generator=generator
+        ),
+    }
+    if architecture == "GlmMoeDsaForCausalLM":
+        # The rotation of a draft's input belongs to the cloud's draft model.
+        checkpoint["rot.weight"] = torch.randn(4, 4, dtype=dtype, generator=generator)
+    save_file(checkpoint, str(tmp_path / "model.safetensors"))
+    loader = LwdEdgeModelLoader(vllm_config.load_config, vllm_config)
+
+    with set_current_vllm_config(vllm_config):
+        model = loader.load_model(
+            vllm_config=vllm_config, model_config=vllm_config.model_config
+        )
+
+    # The tables are padded to the default padding size; their first rows
+    # are the checkpoint's.
+    torch.testing.assert_close(
+        model.model.embed_tokens.weight[: text_config.vocab_size], embed
+    )
+    torch.testing.assert_close(model.lm_head.weight[: text_config.vocab_size], head)

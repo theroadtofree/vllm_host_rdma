@@ -64,6 +64,20 @@ def _reject_legacy_coordination_fields(raw: Any) -> Any:
     return raw
 
 
+def _validate_source_ip(value: str | None) -> str | None:
+    if value is None:
+        return value
+    try:
+        address = ip_address(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"[LWD] coordination.source_ip {value!r} is not a valid IP address"
+        ) from exc
+    if address.is_unspecified or address.is_multicast:
+        raise ValueError("[LWD] coordination.source_ip must be a unicast endpoint IP")
+    return value
+
+
 def _validate_coord_url(value: str, coord_port: int | None) -> None:
     if any(char.isspace() for char in value):
         raise ValueError("[LWD] coord_url must not contain whitespace")
@@ -205,13 +219,14 @@ class LwdDeployment:
                 f"setting and must not be configured for scene={self.scene!r}"
             )
         if self.dynamic_membership and (
-            self.scene != "lwd_cluster"
+            self.scene not in ("lwd_cluster", "edge_share")
             or self.data_plane_comm != "host"
             or self.data_plane_host is None
             or self.data_plane_host.deployment != "in_process"
         ):
             raise ValueError(
-                "[LWD] dynamic_membership requires lwd_cluster host in_process"
+                "[LWD] dynamic_membership requires host in_process "
+                "with scene=lwd_cluster or edge_share"
             )
         if not self.dynamic_membership and (self.edges_num < 1 or self.clouds_num < 1):
             raise ValueError("[LWD] static deployment instance counts must be positive")
@@ -337,6 +352,10 @@ class LwdCoordination:
     placement_only: StrictBool = False
     tenant_key_file: LwdString | None = None
     consumer_id: LwdString | None = None
+    source_ip: Annotated[LwdString | None, AfterValidator(_validate_source_ip)] = None
+    """Local IP the edge binds its coordination HTTP connections to; the OS
+    route decides it when omitted. The edge engine refuses to start when the
+    address is not assigned to any local interface."""
     # Cloud-side fields
     listen_host: LwdString = "0.0.0.0"
     probe_poll_budget: Annotated[int, Field(strict=True, gt=0)] = 32
@@ -447,6 +466,13 @@ class LwdInstance:
     whose ``attach`` equals that endpoint; ``attach`` sends this instance's
     frontend to that primary instead of launching a second engine. Omitted =
     no attachment, i.e. an independent engine."""
+    prefill_context_parallel_size: LwdCount = 1
+    """Prefill context parallel size of a cloud instance. Each of its DPs
+    lists ``tensor parallel size x prefill_context_parallel_size`` ranks,
+    ordered as a ``[pcp, tp]`` grid: the TP ranks of PCP rank 0 first, as in
+    the native rank layout. Device comm only; host comm has no topology
+    ranks and the cloud's own launch decides. Edge instances run without
+    PCP, so they must leave this at 1."""
 
     @field_validator("dp")
     @classmethod
@@ -587,6 +613,11 @@ class LwdTopology:
         canonical = asdict(topology)
         canonical.pop("digest", None)
         canonical.pop("frontend_digest", None)
+        # A default PCP size keeps the digest of a topology written before the
+        # field existed, so an unchanged plan keeps its identity.
+        for instance in (*canonical["edges"], *canonical["clouds"]):
+            if instance["prefill_context_parallel_size"] == 1:
+                del instance["prefill_context_parallel_size"]
         canonical["instance_links"] = sorted(
             canonical["instance_links"],
             key=lambda link: (link["edge"], link["cloud"]),
@@ -644,11 +675,10 @@ class LwdTopology:
     def engine_primary(self, role: str, identity: int) -> int:
         """Instance that hosts the engine serving this one.
 
-        A shared edge engine exists only in ``edge_share``: every logical edge
-        is a frontend of the one engine whose primary is edge 0. In every
-        other scene each instance owns its own independent engine; the
-        ``api`` block only names the frontend registration endpoint and never
-        changes which engine serves an instance.
+        A shared edge engine exists only in static ``edge_share``: every logical edge
+        is a frontend of the one engine whose primary is edge 0. Dynamic
+        edge_share and every other scene use independent engines; static
+        ``api`` blocks name frontend endpoints without changing engine ownership.
         """
         if role == "edge" and self.deployment.scene == "edge_share":
             return 0
@@ -815,6 +845,12 @@ class LwdTopology:
                     "data_plane_comm=host (no global comm domain; "
                     "links are established from addr/data_port)"
                 )
+            if instance.prefill_context_parallel_size != 1:
+                raise ValueError(
+                    "[LWD] prefill_context_parallel_size needs topology ranks: "
+                    "omit it when data_plane_comm=host, the cloud's own "
+                    "launch sets its prefill context parallel size"
+                )
         if self.deployment.hccl_world_size is not None:
             raise ValueError(
                 "[LWD] hccl_world_size must be omitted when "
@@ -906,10 +942,22 @@ class LwdTopology:
                 raise ValueError(
                     "[LWD] Edge DPs must share their instance's ranks/address"
                 )
+            if edge.prefill_context_parallel_size != 1:
+                raise ValueError(
+                    "[LWD] prefill_context_parallel_size applies to cloud "
+                    "instances only: the edge embeds the prompt and has no "
+                    "sequence attention to split"
+                )
         for cloud in self.clouds:
             if len({len(dp.ranks) for dp in cloud.dp}) != 1:
                 raise ValueError(
                     "[LWD] Cloud instance must split its ranks equally among DPs"
+                )
+            pcp_size = cloud.prefill_context_parallel_size
+            if len(cloud.dp[0].ranks) % pcp_size:
+                raise ValueError(
+                    "[LWD] ranks per DP of a cloud instance must be a multiple "
+                    f"of prefill_context_parallel_size {pcp_size}"
                 )
         # Edge DPs reuse an allocation; edge_share also reuses it across instances.
         edges = self.edges
@@ -1024,9 +1072,9 @@ class LwdTopology:
                 )
 
     def _validate_api(self) -> None:
-        """Frontend attach endpoints declared in ``edges[].api``.
+        """Validate static frontend attach endpoints declared in ``edges[].api``.
 
-        A shared edge engine exists only in ``edge_share``, so ``rpc_port``
+        A shared edge engine exists only in static ``edge_share``, so ``rpc_port``
         and ``attach`` are rejected outright in every other scene on both
         data planes. Within ``edge_share`` the block is edge-only, has exactly
         one field, one owner per endpoint, and every ``attach`` must resolve

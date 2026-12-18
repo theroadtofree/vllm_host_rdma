@@ -132,6 +132,20 @@ def test_dynamic_edge_discovers_cloud_instead_of_copying_dp_inventory() -> None:
     assert topology.discovery.remove_missing_after_s == 60.0
 
 
+@pytest.mark.parametrize("role", ["edge", "cloud"])
+def test_dynamic_edge_share_loads_only_the_local_instance(role: str) -> None:
+    raw = local_payload(role)
+    raw["deployment"]["scene"] = "edge_share"
+
+    topology = LwdTopology.from_dict(raw)
+    config = LwdConfig.from_topology("node.yaml", role, 0, topology)
+
+    assert config.instance.name == f"{role}-a"
+    assert config.connections == ()
+    assert not config.api.requested
+    assert topology.edges == topology.clouds == ()
+
+
 @pytest.mark.parametrize("field", ["edges", "clouds", "instance_links"])
 def test_dynamic_config_rejects_full_inventory_instead_of_overwriting_it(
     field: str,
@@ -471,8 +485,22 @@ class _DiscoveryDriver:
     def on_ready(self, view: Any) -> None:
         self.operations.append(("ready", view.descriptor.boot_id, view.session))
 
+    def check_session(self, view: Any) -> Any:
+        return membership.LwdSessionVerdict.LIVE
+
     def release(self, view: Any) -> None:
         self.operations.append(("release", view.descriptor.boot_id, view.session))
+
+
+class _StatusDriver(_DiscoveryDriver):
+    def __init__(self, verdict: Any) -> None:
+        super().__init__()
+        self.verdict = verdict
+        self.checks: list[tuple[str, str]] = []
+
+    def check_session(self, view: Any) -> Any:
+        self.checks.append((view.descriptor.cloud_name, view.session))
+        return self.verdict
 
 
 def test_discovery_drains_old_cloud_boot_before_preparing_its_replacement() -> None:
@@ -503,6 +531,67 @@ def test_discovery_drains_old_cloud_boot_before_preparing_its_replacement() -> N
         "prepare",
         "cloud-boot-new",
     )
+
+
+def test_ready_cloud_session_invalid_releases_and_prepares_new_session() -> None:
+    desc = descriptor()
+    scanner = _Scanner([[desc], [desc], [desc]])
+    edge = membership.LwdEdgeMembership("edge-a", "edge-boot-a")
+    driver = _StatusDriver(membership.LwdSessionVerdict.GONE)
+    discovery = membership.LwdEdgeDiscovery(scanner, edge, driver)
+
+    assert discovery.run_once() == ("cloud-a",)
+    old_session = edge.view("cloud-a").session
+    assert driver.checks == []
+
+    assert discovery.run_once() == ()
+    assert driver.checks == [("cloud-a", old_session)]
+    assert [op[:2] for op in driver.operations if op[0] == "release"] == [
+        ("release", desc.boot_id)
+    ]
+    assert edge.view("cloud-a") is None
+
+    assert discovery.run_once() == ("cloud-a",)
+    new_session = edge.view("cloud-a").session
+    assert new_session != old_session
+    assert [op[0] for op in driver.operations].count("prepare") == 2
+    assert driver.checks == [("cloud-a", old_session)]
+
+
+def test_ready_cloud_session_live_or_unknown_does_not_release() -> None:
+    desc = descriptor()
+    scanner = _Scanner([[desc], [desc], [desc]])
+    edge = membership.LwdEdgeMembership("edge-a", "edge-boot-a")
+    driver = _StatusDriver(membership.LwdSessionVerdict.LIVE)
+    discovery = membership.LwdEdgeDiscovery(scanner, edge, driver)
+
+    assert discovery.run_once() == ("cloud-a",)
+    session = edge.view("cloud-a").session
+    assert discovery.run_once() == ("cloud-a",)
+    driver.verdict = membership.LwdSessionVerdict.UNKNOWN
+    assert discovery.run_once() == ("cloud-a",)
+
+    assert driver.checks == [("cloud-a", session), ("cloud-a", session)]
+    assert [op for op in driver.operations if op[0] == "release"] == []
+
+
+def test_ready_cloud_session_checks_use_bounded_concurrency() -> None:
+    first = descriptor()
+    second = descriptor("cloud-b")
+    scanner = _Scanner([[first, second], [first, second]], connect_concurrency=2)
+    edge = membership.LwdEdgeMembership("edge-a", "edge-boot-a")
+    driver = _StatusDriver(membership.LwdSessionVerdict.LIVE)
+    discovery = membership.LwdEdgeDiscovery(scanner, edge, driver)
+
+    assert discovery.run_once() == ("cloud-a", "cloud-b")
+    first_session = edge.view("cloud-a").session
+    second_session = edge.view("cloud-b").session
+    assert discovery.run_once() == ("cloud-a", "cloud-b")
+
+    assert sorted(driver.checks) == sorted(
+        [("cloud-a", first_session), ("cloud-b", second_session)]
+    )
+    assert [op for op in driver.operations if op[0] == "release"] == []
 
 
 def test_discovery_submits_every_dp_before_waiting_for_cloud_routes() -> None:
@@ -601,8 +690,9 @@ def test_released_session_status_is_idempotently_down() -> None:
 
 
 class _Scanner:
-    def __init__(self, results: list[Any]) -> None:
+    def __init__(self, results: list[Any], *, connect_concurrency: int = 1) -> None:
         self.results = results
+        self.connect_concurrency = connect_concurrency
 
     def scan_once(self) -> Any:
         result = self.results.pop(0)

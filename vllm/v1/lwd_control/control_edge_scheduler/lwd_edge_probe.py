@@ -22,6 +22,7 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_client import (
 )
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_probe_runtime import (
     LwdProbeRuntime,
+    validate_source_ip,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import lwd_instance_identity
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import compute_processor_fingerprint
@@ -88,6 +89,10 @@ class LwdEdgeProbeManager:
     def __init__(self, vllm_config: Any, wakeup: Callable[[], None]) -> None:
         self._vllm_config = vllm_config
         self._wakeup = wakeup
+        coordination = vllm_config.lwd_config.coordination
+        self._source_ip = validate_source_ip(
+            coordination.source_ip if coordination is not None else None
+        )
         self._runtime: LwdProbeRuntime | None = None
         self._done: queue.Queue[tuple[str, int, str, Any]] = queue.Queue()
         self._inflight: dict[str, _InflightProbe] = {}
@@ -252,7 +257,7 @@ class LwdEdgeProbeManager:
         if not targets:
             return LwdProbeSubmission.UNAVAILABLE
         if self._runtime is None:
-            self._runtime = LwdProbeRuntime()
+            self._runtime = LwdProbeRuntime(source_ip=self._source_ip)
         runtime = self._runtime
         coordination = self._vllm_config.lwd_config.coordination
         self._nonce += 1

@@ -451,6 +451,13 @@ class PCPManager:
         assert self._global_batch is not None
         return self._global_batch
 
+    @property
+    def local_gather_idx(self) -> torch.Tensor:
+        """Global-batch row of every rank-local row, graph padding included;
+        padding rows point at row 0."""
+        assert self._local_gather_idx is not None
+        return self._local_gather_idx
+
     def partition_batch(
         self, input_batch: InputBatch, batch_desc: "BatchExecutionDescriptor"
     ) -> InputBatch:

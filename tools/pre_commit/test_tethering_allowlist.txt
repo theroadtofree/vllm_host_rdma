@@ -61,6 +61,7 @@ tests/tools/test_config_validator.py  # logic covered by the validate-config pre
 # Pre-existing LWD tests were not collected by an inherited Buildkite job.
 tests/distributed/test_lwd_parallel_groups.py  # pre-existing LWD suite not wired into CI
 tests/scripts/lwd/test_split_lwd_checkpoint.py  # pre-existing LWD suite not wired into CI
+tests/scripts/lwd/test_lwd_pcp_parity.py  # LWD suite; the slow CI lane is tracked in ci-infra#4
 tests/v1/lwd_control/test_lwd_cloud_dp_account.py  # pre-existing LWD suite not wired into CI
 tests/v1/lwd_control/test_lwd_cloud_prefix_engine.py  # pre-existing LWD suite not wired into CI
 tests/v1/lwd_control/test_lwd_config.py  # pre-existing LWD suite not wired into CI
@@ -103,7 +104,6 @@ tests/v1/lwd_control/test_lwd_control_plane_add_link.py  # LWD fast-lane UT; no 
 tests/v1/lwd_control/test_lwd_edge_cloud_adoption.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_edge_hello_reregister.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_handshake_allow_edge.py  # LWD fast-lane UT; no Buildkite job collects this path
-tests/v1/lwd_control/test_lwd_heartbeat.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_liveness.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_topology_watch.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_transfer_containment.py  # LWD fast-lane UT; no Buildkite job collects this path

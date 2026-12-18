@@ -8,7 +8,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.lwd import LwdConnectionId
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import parse_edge_id
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -48,12 +48,49 @@ def _validate_lwd_v2_config(vllm_config: VllmConfig) -> None:
     parallel_config = vllm_config.parallel_config
     if parallel_config.enable_batch_sharded_sampling:
         raise ValueError("[LWD] MRV2 does not support batch-sharded sampling")
-    if parallel_config.prefill_context_parallel_size != 1:
-        raise ValueError("[LWD] MRV2 PCP support is deferred")
+    if parallel_config.prefill_context_parallel_size > 1:
+        _validate_lwd_pcp_config(vllm_config)
     if parallel_config.decode_context_parallel_size != 1:
         raise ValueError("[LWD] MRV2 DCP support is deferred")
     if parallel_config.enable_dbo:
         raise ValueError("[LWD] MRV2 DBO is not supported")
+
+
+def _validate_lwd_pcp_config(vllm_config: VllmConfig) -> None:
+    """First-version scope of PCP on the cloud: text-only inputs, MTP only.
+
+    The PCP manager's own `validate_config` still applies on top; these are
+    the combinations LWD has not analysed.
+    """
+    lwd_config = vllm_config.lwd_config
+    if lwd_config is not None and lwd_config.topology.dynamic_membership:
+        # Dynamic membership names the early-recv endpoint by TP rank alone,
+        # which under PCP is the TP0 rank of every PCP group and not only the
+        # DP's (PCP 0, TP 0) leader that the UP payload is sent to.
+        raise ValueError(
+            "[LWD] MRV2 PCP supports static membership only; dynamic "
+            "membership with cloud PCP is deferred"
+        )
+    speculative_config = vllm_config.speculative_config
+    if speculative_config is not None and speculative_config.method != "mtp":
+        raise ValueError(
+            "[LWD] MRV2 PCP supports standard MTP only; DSpark with PCP is deferred"
+        )
+    model_config = vllm_config.model_config
+    if model_config is None:
+        return
+    if model_config.is_multimodal_model:
+        multimodal_config = model_config.multimodal_config
+        assert multimodal_config is not None
+        # A multimodal model may still run as a language model: with
+        # --language-model-only every per-prompt modality limit is 0, so no
+        # MM input can reach the PCP path.
+        if not multimodal_config.language_model_only:
+            raise ValueError(
+                "[LWD] MRV2 PCP supports text-only inputs; MM inputs are "
+                "deferred. Start a multimodal model with --language-model-only "
+                "to run it text-only"
+            )
 
 
 class LwdCloudModelRunnerMixin(GPUModelRunner):
@@ -117,6 +154,12 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
 
     def _install_lwd_model_wrapper(self) -> None:
         return
+
+    def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
+        super().initialize_kv_cache(*args, **kwargs)
+        # The PCP manager gets its block tables here; the model state plans
+        # the prompt window on the global batch it keeps.
+        self.model_state.pcp_manager = self.pcp_manager
 
     def _lwd_request_connection(self, req_id: str) -> LwdConnectionId:
         stamped = getattr(self, "_lwd_request_connections", {}).get(req_id)
@@ -196,10 +239,16 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
-        # Every TP rank collects the step's payloads: DOWN channel endpoints
-        # rotate across the DP's ranks, so the sending rank is not always the
-        # TP leader. The worker keeps only the connections this rank owns;
-        # the leader's copy still feeds the C2E carriers through the executor.
+        # Under PCP every PCP rank restores the global hidden states, so the
+        # DOWN payload is collected on (PCP 0, TP 0) only: the rank the
+        # executor reports and the data-plane endpoint sends from. The
+        # endpoint of every connection of a DP is that leader rank (see
+        # LwdParallelGroupsSpec), so no other rank has a payload to send.
+        wire_endpoint = (
+            get_tp_group().rank_in_group == 0 and get_pcp_group().rank_in_group == 0
+        )
+        if not wire_endpoint:
+            return super().sample(hidden_states, input_batch, grammar_output)
         sample_hidden_states = hidden_states[input_batch.logits_indices]
         valid_rows = input_batch.idx_mapping_np >= 0
         num_draft = input_batch.num_draft_tokens_per_req

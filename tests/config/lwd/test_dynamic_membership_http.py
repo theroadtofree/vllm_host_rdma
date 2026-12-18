@@ -257,6 +257,9 @@ def test_edge_discovery_driver_builds_clouds_independently_and_idempotently() ->
         def on_ready(self, view: Any) -> None:
             self.ready.append(view.descriptor.cloud_name)
 
+        def check_session(self, view: Any) -> Any:
+            return membership.LwdSessionVerdict.LIVE
+
     scanner = membership.LwdCloudScanner(topology.discovery, get_json)
     edge = membership.LwdEdgeMembership("edge-a", "edge-boot-a")
     driver = Driver()
@@ -306,6 +309,9 @@ def test_edge_discovery_service_runs_in_background_and_stops() -> None:
 
         def on_ready(self, view: Any) -> None:
             pass
+
+        def check_session(self, view: Any) -> Any:
+            return membership.LwdSessionVerdict.LIVE
 
     edge = membership.LwdEdgeMembership("edge-a", "edge-boot-a")
     scanner = membership.LwdCloudScanner(topology.discovery, get_json)
@@ -461,3 +467,62 @@ def test_release_drains_every_dp_before_forgetting_the_session() -> None:
     assert cloud.status(request).status is membership.LwdSessionState.DRAINING
     assert cloud.report_dp_released(request, 1) is membership.LwdSessionState.DOWN
     assert cloud.status(request).status is membership.LwdSessionState.DOWN
+
+
+def test_release_route_notifies_datapaths_for_an_active_session() -> None:
+    cloud = membership.LwdLocalCloud(descriptor())
+    cloud.set_self_ready()
+    request = prepare(cloud.descriptor)
+    cloud.prepare(request)
+    cloud.report_dp_ready(request, 0)
+    cloud.report_dp_ready(request, 1)
+    released: list[Any] = []
+    app = membership.create_lwd_dynamic_membership_app(
+        cloud, on_release=released.append
+    )
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://cloud.test"
+        ) as client:
+            response = await client.post(
+                "/v1/lwd/connections/release", json=request.to_dict()
+            )
+            assert response.status_code == 202
+            assert response.json() == {
+                "status": "DRAINING",
+                "session": request.session,
+            }
+
+    asyncio.run(exercise())
+    assert released == [request]
+
+
+def test_release_route_does_not_redrive_a_down_session() -> None:
+    cloud = membership.LwdLocalCloud(descriptor())
+    cloud.set_self_ready()
+    request = prepare(cloud.descriptor)
+    cloud.prepare(request)
+    cloud.release(request)
+    cloud.report_dp_released(request, 0)
+    cloud.report_dp_released(request, 1)
+    released: list[Any] = []
+    app = membership.create_lwd_dynamic_membership_app(
+        cloud, on_release=released.append
+    )
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://cloud.test"
+        ) as client:
+            response = await client.post(
+                "/v1/lwd/connections/release", json=request.to_dict()
+            )
+            assert response.status_code == 202
+            assert response.json() == {
+                "status": "DOWN",
+                "session": request.session,
+            }
+
+    asyncio.run(exercise())
+    assert released == []
