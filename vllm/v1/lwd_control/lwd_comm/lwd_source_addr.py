@@ -16,12 +16,16 @@ edge→cloud control egress channel:
   * Discovery/driver HTTP: connections opened with
     ``source_address=(ip, 0)`` (lwd_discovery's bound opener).
 
-The source is the local DP's topology addr (``edges.dp[].addr``) — the
-edge-cloud addressing domain — when a local interface actually owns it.
-NAT/gateway deployments may publish an unreachable external address:
-that degrades to a warning and the kernel-chosen source instead of
-breaking the control plane, because libzmq would otherwise silently
-retry forever. None keeps today's behavior (OS routing decides).
+The source of a link is THAT link's edge DP addr. Host comm does not
+force one edge's DPs onto a single addr (the same-addr check is
+device-comm-only — topology._validate_ranks; _validate_host_layout has
+none), so a multi-NIC edge may pair each DP with the cloud through its
+own address; device comm and single-addr edges collapse to the same
+value for every link. A NAT/gateway deployment may publish an
+unreachable external addr: that degrades to a warning and the
+kernel-chosen source instead of breaking the control plane, because
+libzmq would otherwise silently retry forever. None keeps today's
+behavior (OS routing decides).
 
 Scope note (deliberate): ``coordination.source_ip`` is NOT consulted
 here. That knob belongs to the prefix-cache coordination subsystem
@@ -40,6 +44,12 @@ from vllm.config.lwd import LwdConfig
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+# Log once per address: links resolve repeatedly (startup spec, runtime
+# increments, dynamic add_link), and the same DP hits the resolver again
+# on every one of them. Plain sets: idempotent adds only, GIL-atomic.
+_local_addrs: set[str] = set()
+_nonlocal_addrs: set[str] = set()
 
 
 def source_addr_is_local(addr: str) -> bool:
@@ -94,30 +104,50 @@ def validate_source_ip(value: str | None) -> str | None:
     return value
 
 
-def lwd_ctrl_source_addr(lwd_config: LwdConfig) -> str | None:
-    """Source IP for edge→cloud control-plane connections (see module doc).
+def lwd_ctrl_dp_source(addr: str) -> str | None:
+    """Source IP for one edge DP's control-plane egress (see module doc).
 
-    The edge-cloud addressing domain is the local DP's topology addr
-    (``edges.dp[].addr``): the DEALER ctrl links and the discovery/driver
-    membership HTTP dial from it. NOT coordination.source_ip — that is
-    the prefix-cache/gateway subsystem's own knob (its aiohttp pool may
-    ride a different network). Both egress directions of a link never
-    mix resolutions: the edge resolves and binds; the cloud only accepts
-    (its ROUTER binds every interface, cloud-internal HTTP forwards stay
-    unbound).
+    The caller passes THIS link's edge DP addr; the cloud only accepts
+    (its ROUTER binds every interface), so the source is purely a local
+    egress decision.
     """
-    # One edge process serves every DP of its instance and every DP
-    # shares one addr (topology validation), so dp[0].addr is unambiguous.
-    addr = lwd_config.instance.dp[0].addr
+    if addr in _local_addrs:
+        return addr
+    if addr in _nonlocal_addrs:
+        return None
     if source_addr_is_local(addr):
+        _local_addrs.add(addr)
         logger.info(
-            "[LWD] control-plane source IP from dp.addr: %s", addr
+            "[LWD] control-plane source IP from edge dp.addr %s", addr
         )
         return addr
+    _nonlocal_addrs.add(addr)
     logger.warning(
-        "[LWD] dp.addr %s is not assigned to any local interface; "
-        "edge->cloud control connections keep the kernel-chosen source "
-        "(publish a local addr in edges.dp[].addr to pin one)",
+        "[LWD] edge dp.addr %s is not assigned to any local interface; "
+        "its edge->cloud control connections keep the kernel-chosen "
+        "source (publish a local addr in edges.dp[].addr to pin one)",
         addr,
     )
+    return None
+
+
+def lwd_ctrl_http_source(lwd_config: LwdConfig) -> str | None:
+    """Single source for the process-wide membership HTTP session.
+
+    The discovery/driver HTTP has one session for the whole edge process,
+    so a single source only exists when every DP of the instance shares
+    one addr. Distinct addrs (multi-NIC edge) cannot be reduced to one
+    source: warn and keep the kernel-chosen source (today's behavior)
+    rather than stranding clouds reachable only through the other NICs.
+    """
+    addrs = {dp.addr for dp in lwd_config.instance.dp}
+    if len(addrs) == 1:
+        return lwd_ctrl_dp_source(next(iter(addrs)))
+    if addrs:
+        logger.warning(
+            "[LWD] edge DPs carry %d distinct addrs (%s); the single "
+            "membership HTTP session stays unbound (OS routing decides)",
+            len(addrs),
+            ", ".join(sorted(addrs)),
+        )
     return None

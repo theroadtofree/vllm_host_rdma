@@ -13,7 +13,10 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from vllm.v1.lwd_control.lwd_comm.lwd_source_addr import lwd_ctrl_source_addr
+from vllm.v1.lwd_control.lwd_comm.lwd_source_addr import (
+    lwd_ctrl_dp_source,
+    lwd_ctrl_http_source,
+)
 
 from .lwd_discovery import (
     LwdCloudScanner,
@@ -158,11 +161,13 @@ class LwdEdgeRuntimeAdapter:
         cloud = connection.cloud
         assert cloud.ctrl_port is not None
         plane.add_link(
-            # The edge dials the cloud: embed the resolved control-plane
-            # source IP (libzmq 'tcp://src:0;dst:port' connect syntax), the
+            # The edge dials the cloud: THIS connection's edge DP addr as the
+            # source (libzmq 'tcp://src:0;dst:port' connect syntax), the
             # dynamic-membership twin of the engine's increment add_link.
             self._zmq_path(
-                cloud.addr, cloud.ctrl_port, self._engine._lwd_ctrl_source_addr
+                cloud.addr,
+                cloud.ctrl_port,
+                lwd_ctrl_dp_source(connection.edge.addr),
             ),
             connection.connection_id,
             len(request.dp_indices),
@@ -295,8 +300,9 @@ def lwd_start_edge_discovery(
         engine.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, command))
 
     # Bind the edge's control-plane source IP on every discovery/driver
-    # HTTP egress (policy routing): None keeps the kernel-chosen source.
-    source_addr = lwd_ctrl_source_addr(engine.lwd_config)
+    # HTTP egress (policy routing): one source only exists while every DP
+    # of the instance shares one addr — distinct addrs stay unbound.
+    source_addr = lwd_ctrl_http_source(engine.lwd_config)
     driver = LwdEdgeConnectionDriver(
         submit,
         timeout_s=discovery.connect_timeout,
