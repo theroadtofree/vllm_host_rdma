@@ -10,13 +10,17 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
+
+from vllm.v1.lwd_control.lwd_comm.lwd_source_addr import lwd_ctrl_source_addr
 
 from .lwd_discovery import (
     LwdCloudScanner,
     LwdEdgeDiscovery,
     LwdEdgeDiscoveryService,
     lwd_get_json,
+    lwd_post_json,
 )
 from .lwd_edge_driver import (
     LwdEdgeCommand,
@@ -51,10 +55,10 @@ def _lwd_make_connection(command: LwdEdgeCommand) -> LwdDPConnection:
     )
 
 
-def _lwd_make_zmq_path(addr: str, port: int) -> str:
+def _lwd_make_zmq_path(addr: str, port: int, source_addr: str | None = None) -> str:
     from vllm.utils.network_utils import make_zmq_path
 
-    return make_zmq_path("tcp", addr, port)
+    return make_zmq_path("tcp", addr, port, source_addr=source_addr)
 
 
 @dataclass(frozen=True)
@@ -84,7 +88,7 @@ class LwdEdgeRuntimeAdapter:
         connection_factory: Callable[[LwdEdgeCommand], LwdDPConnection] = (
             _lwd_make_connection
         ),
-        zmq_path: Callable[[str, int], str] = _lwd_make_zmq_path,
+        zmq_path: Callable[[str, int, str | None], str] = _lwd_make_zmq_path,
     ) -> None:
         self._engine = engine
         self._connection_factory = connection_factory
@@ -154,7 +158,12 @@ class LwdEdgeRuntimeAdapter:
         cloud = connection.cloud
         assert cloud.ctrl_port is not None
         plane.add_link(
-            self._zmq_path(cloud.addr, cloud.ctrl_port),
+            # The edge dials the cloud: embed the resolved control-plane
+            # source IP (libzmq 'tcp://src:0;dst:port' connect syntax), the
+            # dynamic-membership twin of the engine's increment add_link.
+            self._zmq_path(
+                cloud.addr, cloud.ctrl_port, self._engine._lwd_ctrl_source_addr
+            ),
             connection.connection_id,
             len(request.dp_indices),
             registration=LwdLinkRegistration(
@@ -285,13 +294,28 @@ def lwd_start_edge_discovery(
 
         engine.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, command))
 
+    # Bind the edge's control-plane source IP on every discovery/driver
+    # HTTP egress (policy routing): None keeps the kernel-chosen source.
+    source_addr = lwd_ctrl_source_addr(engine.lwd_config)
     driver = LwdEdgeConnectionDriver(
         submit,
         timeout_s=discovery.connect_timeout,
         command_timeout_s=command_timeout_s,
+        post_json=(
+            partial(lwd_post_json, source_addr=source_addr)
+            if source_addr
+            else lwd_post_json
+        ),
     )
     membership = LwdEdgeMembership(name, uuid.uuid4().hex)
-    scanner = LwdCloudScanner(discovery, lwd_get_json)
+    scanner = LwdCloudScanner(
+        discovery,
+        (
+            partial(lwd_get_json, source_addr=source_addr)
+            if source_addr
+            else lwd_get_json
+        ),
+    )
     service = LwdEdgeDiscoveryService(
         LwdEdgeDiscovery(
             scanner,

@@ -283,7 +283,19 @@ def find_process_using_port(port: int) -> psutil.Process | None:
 
 
 def split_zmq_path(path: str) -> tuple[str, str, str]:
-    """Split a zmq path into its parts."""
+    """Split a zmq path into its parts.
+
+    A tcp connect path may carry libzmq's source syntax (zmq_tcp(7)):
+    ``tcp://<src>:port;<dst>:port`` — the part before the last ';' is
+    bound as the source address by the connecter. Only the destination
+    after the ';' is the connect endpoint, so that is what host/port
+    describe here (the IPv6 detection on the caller side must see the
+    destination, not the source).
+    """
+    scheme_prefix, sep, rest = path.partition("://")
+    if sep and scheme_prefix == "tcp" and ";" in rest:
+        # Non-tcp schemes may legally contain ';' (ipc file names).
+        path = f"tcp://{rest.rsplit(';', 1)[1]}"
     parsed = parse_url(path)
     if not parsed.scheme:
         raise ValueError(f"Invalid zmq path: {path}")
@@ -305,13 +317,22 @@ def split_zmq_path(path: str) -> tuple[str, str, str]:
     return scheme, host, port
 
 
-def make_zmq_path(scheme: str, host: str, port: int | None = None) -> str:
+def make_zmq_path(
+    scheme: str, host: str, port: int | None = None, *, source_addr: str | None = None
+) -> str:
     """Make a ZMQ path from its parts.
 
     Args:
         scheme: The ZMQ transport scheme (e.g. tcp, ipc, inproc).
         host: The host - can be an IPv4 address, IPv6 address, or hostname.
         port: Optional port number, only used for TCP sockets.
+        source_addr: Optional source IP for a TCP **connect** endpoint —
+            emitted in libzmq's source syntax ``tcp://<src>:0;<host>:<port>``
+            (zmq_tcp(7)): the connecter binds this address before connect,
+            so under source-based policy routing the route lookup carries
+            it instead of matching main's default route. Ignored for
+            non-tcp schemes and MUST NOT be used for bind endpoints (the
+            ';' has different meaning there).
 
     Returns:
         A properly formatted ZMQ path string.
@@ -319,6 +340,15 @@ def make_zmq_path(scheme: str, host: str, port: int | None = None) -> str:
     """
     if port is None:
         return f"{scheme}://{host}"
+    if scheme == "tcp" and source_addr is not None:
+        source = (
+            f"[{source_addr}]:0"
+            if is_valid_ipv6_address(source_addr)
+            else f"{source_addr}:0"
+        )
+        if is_valid_ipv6_address(host):
+            return f"tcp://{source};[{host}]:{port}"
+        return f"tcp://{source};{host}:{port}"
     if is_valid_ipv6_address(host):
         return f"{scheme}://[{host}]:{port}"
     return f"{scheme}://{host}:{port}"

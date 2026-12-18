@@ -38,6 +38,7 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_executor_proxy import (
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_prefix_control import (
     LwdEdgePrefixControl,
 )
+from vllm.v1.lwd_control.lwd_comm.lwd_source_addr import lwd_ctrl_source_addr
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_probe import (
     LwdEdgeProbeManager,
     LwdProbeCompletion,
@@ -165,6 +166,11 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             "gateway" if gateway.enabled else "direct",
             gateway.url if gateway.enabled else "-",
         )
+        # Source IP for edge→cloud control-plane egress: the startup DEALER
+        # endpoints get it from the control-plane factory; the runtime
+        # add_link below embeds it here (libzmq 'tcp://src:0;dst:port'
+        # connect syntax — resolved once, None = kernel-chosen source).
+        self._lwd_ctrl_source_addr = lwd_ctrl_source_addr(self.lwd_config)
         manager_cls = (
             LwdGatewayActivationManager if gateway.enabled else LwdEdgeProbeManager
         )
@@ -339,7 +345,12 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             self._lwd_runtime_connections[key] = connection
             self.scheduler.lwd_add_runtime_connection(connection.connection_id)
             plane.add_link(
-                make_zmq_path("tcp", connection.cloud.addr, connection.cloud.ctrl_port),
+                make_zmq_path(
+                    "tcp",
+                    connection.cloud.addr,
+                    connection.cloud.ctrl_port,
+                    source_addr=self._lwd_ctrl_source_addr,
+                ),
                 connection.connection_id,
                 len(
                     increment.new_topology.instance(
