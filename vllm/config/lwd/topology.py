@@ -221,8 +221,10 @@ class LwdDeployment:
         if self.dynamic_membership and (
             self.scene not in ("lwd_cluster", "edge_share")
             or self.data_plane_comm != "host"
-            or self.data_plane_host is None
-            or self.data_plane_host.deployment != "in_process"
+            or (
+                self.data_plane_host is not None
+                and self.data_plane_host.deployment != "in_process"
+            )
         ):
             raise ValueError(
                 "[LWD] dynamic_membership requires host in_process "
