@@ -74,7 +74,7 @@ from typing import Any
 from vllm.logger import init_logger
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import sock as _sock
-from vllm.v1.lwd_comm.data_comm.uct import _UCS_OK
+from vllm.v1.lwd_comm.data_comm.uct import _UCS_OK, _dev_to_bind_ip
 from vllm.v1.lwd_comm.data_comm.uct_link import (
     _ADDR_HDR as _ADDR_HDR_MIN,
 )
@@ -165,6 +165,12 @@ class LwdUcxConfig:
                     "rocep131s0f1" / "rc_verbs"). Empty tl_name selects
                     rc_verbs; empty dev_name requires the caller to set
                     it (the edge derives it from the topology).
+    bind_host:      explicit source IP for the handshake TCP (connect
+                    side). Empty derives it from the SELECTED device's
+                    GID netdev (uct._dev_to_bind_ip), so the handshake
+                    egress follows the data-plane device under
+                    source-based policy routing. Never bound on the
+                    serve side.
     """
 
     block_mb: int = 64
@@ -178,6 +184,7 @@ class LwdUcxConfig:
     dev_name: str = ""
     tl_name: str = "rc_verbs"
     pool_staging: bool = False
+    bind_host: str = ""
 
 
 # --------------------------------------------------------------------- #
@@ -388,6 +395,7 @@ class LwdUcxChannel:
         self._n_blocks = max(2, int(c.n_blocks))
         self._cfg_traffic_class = c.traffic_class
         self._cfg_sl = c.sl
+        self._cfg_bind_host = c.bind_host
         self._dev_name = c.dev_name
         self._tl_name = c.tl_name or _DEFAULT_TL
         self._hs_timeout_s = max(1.0, float(c.hs_timeout_s))
@@ -800,6 +808,35 @@ class LwdUcxChannel:
             raise
         fd = _sock.c_open()
         try:
+            # Source-IP bind BEFORE connect: the route lookup then carries
+            # this address, so a "from <ip>" policy rule (ip rule) matches
+            # instead of falling through to main's default route. Priority:
+            # explicit cfg, else derived from the SELECTED device
+            # (link._link holds the discovery winner -- its GID netdev's
+            # IPv4 is the same source the RDMA QPs use). A derivation
+            # failure only skips the bind (kernel routing, today's
+            # behavior), never the link.
+            bind_ip = self._cfg_bind_host or _dev_to_bind_ip(
+                link._link.dev_name
+            )
+            if bind_ip:
+                try:
+                    _sock.c_bind(fd, bind_ip, 0)
+                    lwd_logger.info(
+                        "[ucx-chan][hs] %s: handshake TCP bound to source %s"
+                        " (selected device %r)",
+                        self._name,
+                        bind_ip,
+                        link._link.dev_name,
+                    )
+                except OSError as exc:
+                    logger.warning(
+                        "[ucx-chan][hs] %s: bind source %s failed %s;"
+                        " connecting with kernel-chosen source",
+                        self._name,
+                        bind_ip,
+                        exc,
+                    )
             if self._cfg_traffic_class is not None:
                 _sock.c_set_tos(fd, self._cfg_traffic_class)
             _sock.c_connect_timeout(fd, host, port, self._hs_timeout_s)

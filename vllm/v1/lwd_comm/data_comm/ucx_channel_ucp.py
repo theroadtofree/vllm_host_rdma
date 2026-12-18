@@ -99,6 +99,7 @@ from vllm.v1.lwd_comm.data_comm.ucx_ucp import (
     _require_ucp,
     _SendCb,
 )
+from vllm.v1.lwd_comm.data_comm.uct import _dev_to_bind_ip, _net_devices_entries
 
 logger = init_logger(__name__)
 
@@ -182,6 +183,11 @@ class LwdUcxConfig:
                  (None = 0). Switch PFC/ETS steering keys on DSCP plus
                  PCP, so this is usually configured together with
                  traffic_class. Same on both peers.
+    bind_host:   explicit source IP for the handshake TCP (connect side).
+                 Empty derives it from UCX_NET_DEVICES' first entry via
+                 uct._dev_to_bind_ip (the UCP layer has no "selected
+                 device" handle, so the derivation is best-effort).
+                 Never bound on the serve side.
     """
 
     block_mb: int = 64
@@ -193,6 +199,10 @@ class LwdUcxConfig:
     early_max: int = 0  # total early-frame store bound (0 = n_blocks)
     traffic_class: int | None = None
     sl: int | None = None
+    bind_host: str = ""  # explicit handshake-TCP source IP; empty derives
+    # it from UCX_NET_DEVICES' first entry (see _build_link -- libucp
+    # exposes no "selected device" handle, so the derivation is
+    # best-effort there)
     pool_staging: bool = False  # True: this channel's pool blocks serve only as
     # send D2H staging (turned around by
     # acquire_staging/release_staging) and no
@@ -517,6 +527,7 @@ class LwdUcxChannel:
         # UCX config names without the UCX_ prefix, written by ucp_config_modify
         # before init.
         self._cfg_traffic_class = c.traffic_class
+        self._cfg_bind_host = c.bind_host
         self._uct_config: dict[str, str] = {}
         if c.traffic_class is not None:
             self._uct_config["IB_TRAFFIC_CLASS"] = str(int(c.traffic_class))
@@ -1040,6 +1051,33 @@ class LwdUcxChannel:
             mine = link.my_address()
             fd = _sock.c_open()
             try:
+                # Source-IP bind BEFORE connect (same rationale as the UCT
+                # backend): the route lookup then carries the address, so a
+                # "from <ip>" policy rule matches instead of main's default
+                # route. libucp does not expose the device it picked, so the
+                # derived source is the first UCX_NET_DEVICES entry's device
+                # (unset / negate / "all" -> no bind, kernel routing).
+                bind_ip = self._cfg_bind_host
+                if not bind_ip:
+                    negate, entries = _net_devices_entries()
+                    if not negate and entries:
+                        bind_ip = _dev_to_bind_ip(entries[0])
+                if bind_ip:
+                    try:
+                        _sock.c_bind(fd, bind_ip, 0)
+                        lwd_logger.info(
+                            "[ucx-chan][hs] %s: handshake TCP bound to source %s",
+                            self._name,
+                            bind_ip,
+                        )
+                    except OSError as exc:
+                        logger.warning(
+                            "[ucx-chan][hs] %s: bind source %s failed %s;"
+                            " connecting with kernel-chosen source",
+                            self._name,
+                            bind_ip,
+                            exc,
+                        )
                 if self._cfg_traffic_class is not None:
                     _sock.c_set_tos(fd, self._cfg_traffic_class)
                 _sock.c_connect_timeout(fd, host, port, self._hs_timeout_s)

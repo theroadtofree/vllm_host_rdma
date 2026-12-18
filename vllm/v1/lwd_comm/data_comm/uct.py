@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import ctypes
 import os
+import socket
+import struct
 import threading
 
 import regex as re
@@ -64,7 +66,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-10 rev18 (slot-view delivery, lease-deferred ACK)"
+_REV = "2026-12-18 rev19 (handshake-TCP source-IP bind: device-derived or bind_host)"
 
 _rev_logged = False
 
@@ -884,6 +886,69 @@ def _dev_matches(resource_dev: str, want: str) -> bool:
     if r_dev != w_dev:
         return False
     return not w_port or not r_port or r_port == w_port
+
+
+# --------------------------------------------------------------------- #
+# Source-IP derivation for the handshake TCP (source-policy routing)    #
+# --------------------------------------------------------------------- #
+# The handshake TCP connects unbound, so the kernel resolves the route
+# with an unspecified source: a "from <ip>" rule (ip rule) never matches
+# and the lookup lands on main's default route -- the handshake exits
+# the wrong NIC while the RDMA data plane (whose GID/neighbor lookups
+# carry the device's own source IP) rides the custom table. Binding the
+# socket to the selected device's source IP makes the connect lookup
+# carry that address, so one device choice (UCX_NET_DEVICES / dev_name)
+# drives the egress of BOTH planes.
+
+
+def _ifaddr_ipv4(if_name: str) -> str | None:
+    """First IPv4 address of a netdev (SIOCGIFADDR ioctl); None on any
+    failure (no IPv4 on the interface, non-Linux platform)."""
+    try:
+        import fcntl  # POSIX-only: lazy so the module imports anywhere
+    except ImportError:
+        return None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            packed = fcntl.ioctl(
+                s.fileno(), 0x8915, struct.pack("256s", if_name[:15].encode())
+            )
+        finally:
+            s.close()
+        return socket.inet_ntoa(packed[20:24])
+    except OSError:
+        return None
+
+
+def _dev_to_bind_ip(dev_name: str) -> str | None:
+    """RDMA resource name ("dev" or "dev:port") -> the source IPv4 the
+    device's RDMA traffic uses, by the same sysfs chain UCX itself walks
+    (ib_device.h UCT_IB_DEVICE_SYSFS_GID_NDEV_FMT): each GID's ndevs file
+    names the netdev behind that GID (a bond's GID names the bond
+    device), and that netdev's IPv4 is the address the QP GRH carries.
+    Binding the handshake TCP to it keeps TCP and RDMA on the same
+    egress under source-based policy routing. None = nothing derivable
+    (bare IB device, unreadable sysfs, no IPv4): the caller skips the
+    bind and keeps kernel routing.
+    """
+    base, _, port = dev_name.partition(":")
+    ndev_dir = f"/sys/class/infiniband/{base}/ports/{port or '1'}/gid_attrs/ndevs"
+    try:
+        gids = sorted((g for g in os.listdir(ndev_dir) if g.isdigit()), key=int)
+    except OSError:
+        return None
+    for gid in gids:
+        try:
+            with open(f"{ndev_dir}/{gid}", encoding="ascii", errors="replace") as f:
+                ndev = f.read().strip()
+        except OSError:
+            continue
+        if ndev:
+            ip = _ifaddr_ipv4(ndev)
+            if ip:
+                return ip
+    return None
 
 
 def uct_find_resource(dev_name: str, tl_name: str) -> dict:

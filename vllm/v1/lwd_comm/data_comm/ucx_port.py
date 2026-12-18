@@ -422,6 +422,11 @@ class LwdUcxDaemonPort:
             # itself. Protocol versioning prevents a mixed-version daemon.
             "traffic_class": cfg.traffic_class,
             "sl": cfg.sl,
+            # Source-IP bind for the daemon's handshake TCP (see
+            # LwdUcxConfig.bind_host); getattr like put_thresh above for
+            # mixed-version robustness. Empty lets the daemon derive it
+            # from the selected device (UCX_NET_DEVICES env is inherited).
+            "bind_host": getattr(cfg, "bind_host", ""),
         }
         reply, fds = self._ctl_roundtrip(req)
         if not reply.get("ok") or len(fds) != 3:
