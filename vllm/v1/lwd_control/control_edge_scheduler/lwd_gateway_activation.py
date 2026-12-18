@@ -22,12 +22,12 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_gateway_client import (
 )
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_probe_runtime import (
     LwdProbeRuntime,
+    validate_source_ip,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import lwd_instance_identity
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import LWD_SAMPLING_DEFAULTS
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import compute_processor_fingerprint
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import PROBE_HEADROOM_S, LwdProbeResult
-from vllm.v1.lwd_control.lwd_comm.lwd_source_addr import lwd_ctrl_source_addr
 
 logger = init_logger(__name__)
 
@@ -50,9 +50,10 @@ class LwdGatewayActivationManager:
     def __init__(self, vllm_config: Any, wakeup: Callable[[], None]) -> None:
         self._vllm_config = vllm_config
         self._wakeup = wakeup
-        # Same unified control-plane source resolution as the probe pool and
-        # the ZMQ/HTTP egress channels (see lwd_source_addr).
-        self._source_ip = lwd_ctrl_source_addr(vllm_config.lwd_config)
+        coordination = vllm_config.lwd_config.coordination
+        self._source_ip = validate_source_ip(
+            coordination.source_ip if coordination is not None else None
+        )
         self._runtime: LwdProbeRuntime | None = None
         self._done: queue.Queue[tuple[str, int, Any]] = queue.Queue()
         self._inflight: dict[str, _LwdInflightGateway] = {}
