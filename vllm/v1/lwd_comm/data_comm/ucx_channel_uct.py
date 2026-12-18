@@ -74,7 +74,12 @@ from typing import Any
 from vllm.logger import init_logger
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import sock as _sock
-from vllm.v1.lwd_comm.data_comm.uct import _UCS_OK, _dev_addr_ipv4, _dev_to_bind_ip
+from vllm.v1.lwd_comm.data_comm.uct import (
+    _UCS_OK,
+    _dev_addr_ipv4,
+    _dev_to_bind_ip,
+    warn_source_mismatch,
+)
 from vllm.v1.lwd_comm.data_comm.uct_link import (
     _ADDR_HDR as _ADDR_HDR_MIN,
 )
@@ -171,6 +176,11 @@ class LwdUcxConfig:
                     egress follows the data-plane device under
                     source-based policy routing. Never bound on the
                     serve side.
+    dp_addr:       the yaml edges.dp[].addr of this link's edge DP --
+                    mismatch-only watchdog, never bound: when the
+                    device-derived source differs from it, a WARNING
+                    fires through the standard vllm logger (see
+                    uct.warn_source_mismatch).
     """
 
     block_mb: int = 64
@@ -185,6 +195,7 @@ class LwdUcxConfig:
     tl_name: str = "rc_verbs"
     pool_staging: bool = False
     bind_host: str = ""
+    dp_addr: str = ""
 
 
 # --------------------------------------------------------------------- #
@@ -396,6 +407,7 @@ class LwdUcxChannel:
         self._cfg_traffic_class = c.traffic_class
         self._cfg_sl = c.sl
         self._cfg_bind_host = c.bind_host
+        self._cfg_dp_addr = c.dp_addr
         self._dev_name = c.dev_name
         self._tl_name = c.tl_name or _DEFAULT_TL
         self._hs_timeout_s = max(1.0, float(c.hs_timeout_s))
@@ -816,11 +828,19 @@ class LwdUcxChannel:
             # in hand, zero cost; multi-IP netdevs included), else the
             # sysfs ndev fallback. A derivation failure only skips the
             # bind (kernel routing, today's behavior), never the link.
-            bind_ip = (
-                self._cfg_bind_host
-                or _dev_addr_ipv4(bytes(link._link._dev_addr))
-                or _dev_to_bind_ip(link._link.dev_name)
-            )
+            bind_ip = self._cfg_bind_host
+            if not bind_ip:
+                bind_ip = (
+                    _dev_addr_ipv4(bytes(link._link._dev_addr))
+                    or _dev_to_bind_ip(link._link.dev_name)
+                )
+                if bind_ip:
+                    # Typical deployment: the yaml edges.dp[].addr IS this
+                    # device's IP; a mismatch means policy routing keyed on
+                    # the yaml address will not match the real egress.
+                    warn_source_mismatch(
+                        bind_ip, self._cfg_dp_addr, link._link.dev_name
+                    )
             if bind_ip:
                 try:
                     _sock.c_bind(fd, bind_ip, 0)

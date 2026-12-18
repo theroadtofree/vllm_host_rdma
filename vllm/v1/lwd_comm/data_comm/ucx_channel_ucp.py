@@ -99,7 +99,11 @@ from vllm.v1.lwd_comm.data_comm.ucx_ucp import (
     _require_ucp,
     _SendCb,
 )
-from vllm.v1.lwd_comm.data_comm.uct import _dev_to_bind_ip, _net_devices_entries
+from vllm.v1.lwd_comm.data_comm.uct import (
+    _dev_to_bind_ip,
+    _net_devices_entries,
+    warn_source_mismatch,
+)
 from vllm.v1.lwd_comm.data_comm.uct_link import dev_addr_ipv4
 
 logger = init_logger(__name__)
@@ -204,6 +208,10 @@ class LwdUcxConfig:
     # it from UCX_NET_DEVICES' first entry (see _build_link -- libucp
     # exposes no "selected device" handle, so the derivation is
     # best-effort there)
+    dp_addr: str = ""  # the yaml edges.dp[].addr of this link's edge DP --
+    # mismatch-only watchdog, never bound: when the device-derived
+    # source differs from it, a WARNING fires through the standard
+    # vllm logger (see uct.warn_source_mismatch)
     pool_staging: bool = False  # True: this channel's pool blocks serve only as
     # send D2H staging (turned around by
     # acquire_staging/release_staging) and no
@@ -529,6 +537,7 @@ class LwdUcxChannel:
         # before init.
         self._cfg_traffic_class = c.traffic_class
         self._cfg_bind_host = c.bind_host
+        self._cfg_dp_addr = c.dp_addr
         self._uct_config: dict[str, str] = {}
         if c.traffic_class is not None:
             self._uct_config["IB_TRAFFIC_CLASS"] = str(int(c.traffic_class))
@@ -1069,6 +1078,14 @@ class LwdUcxChannel:
                         bind_ip = (
                             dev_addr_ipv4(entries[0]) or _dev_to_bind_ip(entries[0])
                         )
+                        if bind_ip:
+                            # Typical deployment: the yaml edges.dp[].addr IS
+                            # this device's IP; a mismatch means policy
+                            # routing keyed on the yaml address will not
+                            # match the real egress.
+                            warn_source_mismatch(
+                                bind_ip, self._cfg_dp_addr, entries[0]
+                            )
                 if bind_ip:
                     try:
                         _sock.c_bind(fd, bind_ip, 0)

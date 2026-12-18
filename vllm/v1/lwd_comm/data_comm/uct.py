@@ -66,7 +66,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-18 rev20 (dev-address GID parse for handshake source)"
+_REV = "2026-12-18 rev21 (dp.addr vs device-derived source mismatch watchdog)"
 
 _rev_logged = False
 
@@ -993,6 +993,44 @@ def _dev_addr_ipv4(dev_addr: bytes) -> str | None:
     if not gid.startswith(_V4_MAPPED_PREFIX):
         return None  # not IPv4-mapped (link-local fe80::, IB, real IPv6)
     return ".".join(str(b) for b in gid[len(_V4_MAPPED_PREFIX):])
+
+
+# Warned (bind_ip, dp_addr) pairs: links rebuild on reconnect and the
+# mismatch would re-print on every rebuild otherwise. Plain set: the
+# idempotent add is GIL-atomic, and a duplicate warning is harmless.
+_SOURCE_MISMATCH_WARNED: set[tuple[str, str]] = set()
+
+
+def warn_source_mismatch(bind_ip: str, dp_addr: str, dev_name: str) -> None:
+    """Mismatch watchdog: the device-derived handshake source vs the yaml
+    ``edges.dp[].addr``.
+
+    In the typical deployment they are the same address, so a mismatch
+    means source-policy routing keyed on the yaml address (ip rule from
+    <dp.addr>) will not match the real egress -- a silent misroute.
+
+    Logged at WARNING through the STANDARD vllm logger (VLLM_LOGGING_
+    LEVEL, default INFO shows it), NOT through lwd_logger: that channel
+    is a debug knob whose default level is disable, which would swallow
+    the warning in every default deployment. Logged once per (bind_ip,
+    dp_addr) pair (links rebuild on reconnect); an empty dp_addr (unset
+    -- embedded callers, older daemons) skips the check.
+    """
+    if not dp_addr or bind_ip == dp_addr:
+        return
+    key = (bind_ip, dp_addr)
+    if key in _SOURCE_MISMATCH_WARNED:
+        return
+    _SOURCE_MISMATCH_WARNED.add(key)
+    logger.warning(
+        "[LWD] data-plane handshake source %s (derived from device %r) "
+        "differs from edges.dp[].addr %r: source-policy routing keyed on "
+        "the yaml address will not match the actual egress -- align them, "
+        "or pin the source explicitly (bind_host / UCX_NET_DEVICES).",
+        bind_ip,
+        dev_name,
+        dp_addr,
+    )
 
 
 def uct_find_resource(dev_name: str, tl_name: str) -> dict:
