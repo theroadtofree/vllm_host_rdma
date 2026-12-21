@@ -64,7 +64,9 @@ from vllm.v1.lwd_observability import lwd_observability
 from ..lwd_types import LwdChannelType, LwdLinkError
 
 # Blocks per channel: absorbs the early frames and provides send backpressure.
-BLOCKS_PER_CHANNEL = 4
+# Temporarily 1 for the [ucx-mr] debug run (was 4): one MR per channel, the
+# put path serializes on a single ACK-gated slot. Restore to 4 afterwards.
+BLOCKS_PER_CHANNEL = 1
 # Early frames that arrived before their receive was pre-posted. The old
 # branch allowed 4096; leaving this at LwdUcxConfig's default caps the store
 # at BLOCKS_PER_CHANNEL and silently drops the oldest frame on overflow.

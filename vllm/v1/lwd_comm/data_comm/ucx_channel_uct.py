@@ -385,7 +385,9 @@ class LwdUcxChannel:
     def __init__(self, cfg: LwdUcxConfig | None = None, *, name: str = "") -> None:
         c = cfg or LwdUcxConfig()
         self._block_bytes = max(1, int(c.block_mb)) << 20
-        self._n_blocks = max(2, int(c.n_blocks))
+        # floor 1 (was 2): the single-MR debug config (BLOCKS_PER_CHANNEL=1)
+        # must not be silently raised, or the [ucx-mr] logs lie about the MR count
+        self._n_blocks = max(1, int(c.n_blocks))
         self._cfg_traffic_class = c.traffic_class
         self._cfg_sl = c.sl
         self._dev_name = c.dev_name
