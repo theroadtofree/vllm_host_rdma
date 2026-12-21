@@ -900,6 +900,10 @@ class UctLink:
     # ------------------------------------------------------------------ #
     def close(self) -> None:
         u = self._u
+        # [ucx-mr] diagnostics: capture before the dereg loops clear them
+        # (cross-check against the register_blocks / target-reg logs)
+        n_pool_rel = len(self.block_memh)
+        n_tgt_rel = len(self._target_regs)
         # nothing can fire after teardown: drop the pending completions
         # (the channel's failure path settles the affected ops)
         self._fail_pending_comps()
@@ -916,6 +920,14 @@ class UctLink:
             with contextlib.suppress(Exception):
                 u.uct_md_mem_dereg(self._md, memh)
         self._target_regs.clear()
+        if n_pool_rel or n_tgt_rel:
+            logger.error(
+                "[ucx-mr] dev=%r link closed: %d pool + %d target MRs "
+                "deregistered",
+                self.dev_name,
+                n_pool_rel,
+                n_tgt_rel,
+            )
         self.block_rkey.clear()
         self.block_addr.clear()
         for ep in getattr(self, "_eps", None) or []:

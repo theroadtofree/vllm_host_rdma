@@ -429,6 +429,17 @@ class LwdUcxChannel:
         self._slot_last: dict[int, int] = {}
         self._slot_acked: dict[int, int] = {}
 
+        # [ucx-mr] diagnostics (ERROR lines): channel-lifetime max MR usage,
+        # "how many MRs does one channel use at peak during inference".
+        # Survive link rebuilds (every new link re-registers the pool MRs
+        # and starts target MRs from zero); the peaks only grow.
+        self._mr_pool_n = 0  # pool MRs on the current link (= _n_blocks)
+        self._mr_target_peak = 0  # peak target MRs held on one link
+        self._mr_total_peak = 0  # peak pool + target MRs
+        self._mr_inflight_peak = 0  # peak concurrent un-ACKed put slots
+        self._mr_slots_used: set[int] = set()  # distinct peer slots ever used
+        self._mr_targeted_used = False  # targeted (zero-copy) put seen
+
         # user callbacks
         self._broken_cb: Callable[[BaseException], None] | None = None
         self._restart_cb: Callable[[], None] | None = None
@@ -1247,6 +1258,14 @@ class LwdUcxChannel:
         # consumed, so there is nothing to wait for or ACK
         target = link.peer_targets.get(tag)
         if target is not None:
+            if not self._mr_targeted_used:
+                self._mr_targeted_used = True
+                logger.error(
+                    "[ucx-mr] %s targeted put MR in use (tag=%d: the peer's "
+                    "consumer buffer, zero-copy, no slot)",
+                    self._name,
+                    tag,
+                )
             t_addr, t_rkey = target
             link.put_zcopy_send(
                 tag,
@@ -1261,6 +1280,15 @@ class LwdUcxChannel:
             )
             return
         slot = tag % link.peer_n_slots
+        if slot not in self._mr_slots_used:
+            self._mr_slots_used.add(slot)
+            logger.error(
+                "[ucx-mr] %s put slot MR %d/%d in use (tag=%d, peer slot MR)",
+                self._name,
+                slot + 1,
+                link.peer_n_slots,
+                tag,
+            )
         while (
             slot in self._slot_last
             and self._slot_acked.get(slot, -1) < self._slot_last[slot]
@@ -1270,6 +1298,23 @@ class LwdUcxChannel:
             if not link.progress():
                 time.sleep(0.0002)
         self._slot_last[slot] = tag
+        # in-flight MRs = slots with a put the peer has not ACKed yet (one
+        # un-ACKed frame max per slot); the peak is the answer to "max MRs
+        # used at once" for the slot path
+        inflight = sum(
+            1
+            for s, last in self._slot_last.items()
+            if last > self._slot_acked.get(s, -1)
+        )
+        if inflight > self._mr_inflight_peak:
+            self._mr_inflight_peak = inflight
+            logger.error(
+                "[ucx-mr] %s slot MRs in flight=%d/%d (new peak, tag=%d)",
+                self._name,
+                inflight,
+                link.peer_n_slots,
+                tag,
+            )
         # stripe the frame across the ep set (UCP lane semantics: lane i
         # rides path i); the slot rotates the starting ep so concurrent
         # slots start on different QPs; the receiving side is
@@ -1552,6 +1597,18 @@ class _Link:
             + pack_caps_mtu(self._link.put_align_mtu)
         )
         self.caps_n_slots = len(ch._pool.blocks)
+        # [ucx-mr] baseline: every new link re-registers the whole pool
+        # (pool MRs = blocks) and target MRs restart from zero
+        ch._mr_pool_n = len(ch._pool.blocks)
+        if ch._mr_pool_n > ch._mr_total_peak:
+            ch._mr_total_peak = ch._mr_pool_n
+        logger.error(
+            "[ucx-mr] %s link up: %d pool MRs x %d B registered (target MRs "
+            "start at 0)",
+            ch._name,
+            ch._mr_pool_n,
+            ch._block_bytes,
+        )
         self._pack_closures: list[Any] = []
 
     @property
@@ -1602,9 +1659,30 @@ class _Link:
         if self.tcp_fd is None:
             return False
         try:
+            # [ucx-mr] diagnostics: detect a NEW registration (cached
+            # (addr, length) hits return without growing the table)
+            n0 = len(self._link._target_regs)
             rkey = self._link.register_target(addr, cap)
             if rkey is None:
                 return False
+            n1 = len(self._link._target_regs)
+            ch = self._ch
+            if n1 > n0:
+                if n1 > ch._mr_target_peak:
+                    ch._mr_target_peak = n1
+                if n1 + ch._mr_pool_n > ch._mr_total_peak:
+                    ch._mr_total_peak = n1 + ch._mr_pool_n
+                logger.error(
+                    "[ucx-mr] %s target MR registered %#x+%d B: target=%d "
+                    "pool=%d total=%d (channel peak total=%d)",
+                    self._name,
+                    addr,
+                    cap,
+                    n1,
+                    ch._mr_pool_n,
+                    n1 + ch._mr_pool_n,
+                    ch._mr_total_peak,
+                )
             _sock.c_send_bytes(self.tcp_fd, _tgt_pack(tag, addr, rkey))
             return True
         except OSError:
