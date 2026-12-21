@@ -102,6 +102,15 @@ class LwdBaseUcxChannelIoConfig:
     classic UCP (UHC1). Both peers of a link must match."""
     traffic_class: int | None = None
     sl: int | None = None
+    bind_host: str = ""
+    """Explicit source IP for the handshake TCP (connect side). Empty:
+    derived from the selected RDMA device (UCT backend) or the first
+    UCX_NET_DEVICES entry (UCP backend), keeping the handshake on the
+    data-plane egress under source-based routing."""
+    dp_addr: str = ""
+    """The yaml edges.dp[].addr of this connection's edge DP. Watchdog
+    only, never bound: a device-derived source that differs from it
+    triggers the vllm-logger WARNING mismatch warning."""
     submit_wait_ready_s: float = 5.0
     """Bounded submit-time wait for the link to leave a reconnect window
     (the shared code constant ``LWD_SUBMIT_WAIT_READY_S`` flows in from the
@@ -164,6 +173,8 @@ class LwdBaseUcxChannelIo:
             pool_staging=(config.op == "send"),
             traffic_class=config.traffic_class,
             sl=config.sl,
+            bind_host=config.bind_host,
+            dp_addr=config.dp_addr,
         )
         # Transport executor: embedded = in-process direct LwdUcxChannel
         # (default); daemon = dedicated transport daemon (ucx_daemon +

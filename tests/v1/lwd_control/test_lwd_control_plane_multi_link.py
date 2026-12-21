@@ -35,11 +35,13 @@ class _Recorder:
 
     def __init__(self) -> None:
         self.peers: list = []
+        self.generations: dict = {}
         self.payloads: list = []
         self.fatal: list[str] = []
 
-    def on_peer_up(self, peer) -> None:
+    def on_peer_up(self, peer, *, session_id: str, boot_id: str) -> None:
         self.peers.append(peer)
+        self.generations[peer] = (session_id, boot_id)
 
     def on_message(self, peer, payload: bytes) -> None:
         self.payloads.append((peer, payload))
@@ -58,6 +60,7 @@ def _cloud(dp_rank: int, port: int, dp_size: int) -> LwdCloudControlPlane:
             dp_rank=dp_rank,
             dp_size=dp_size,
             bind_endpoint=f"tcp://{_LWD_TEST_HOST}:{port}",
+            boot_id=f"boot-{dp_rank}",
         )
     )
 
@@ -69,6 +72,7 @@ def _edge(ports: tuple[int, ...]) -> LwdEdgeControlPlane:
             dp_rank=0,
             dp_size=1,
             cloud_endpoints=tuple(f"tcp://{_LWD_TEST_HOST}:{p}" for p in ports),
+            session_id="edge-session",
         )
     )
 
@@ -94,6 +98,17 @@ def test_edge_serves_every_cloud_dp_rank(monkeypatch: pytest.MonkeyPatch) -> Non
         connections = tuple(sorted(peers))
         assert [connection.dp_rank for connection in connections] == [0, 1]
         assert [r.peers for r in recorders] == [[p] for p in peers.values()]
+        # The generation pair rides with the registration: the edge's
+        # session (from its spec) and each cloud's boot id (from the
+        # cloud's spec) reach BOTH sides' listeners.
+        for i, r in enumerate(recorders):
+            (peer,) = r.peers
+            assert r.generations[peer] == ("edge-session", f"boot-{i}")
+        for connection in connections:
+            assert edge_recorder.generations[peers[connection]] == (
+                "edge-session",
+                f"boot-{connection.dp_idx}",
+            )
 
         cloud_touch = []
         for cloud in clouds:

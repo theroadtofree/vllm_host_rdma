@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import os
 import queue
 import socket as _pysock
@@ -74,7 +75,12 @@ from typing import Any
 from vllm.logger import init_logger
 from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.v1.lwd_comm.data_comm import sock as _sock
-from vllm.v1.lwd_comm.data_comm.uct import _UCS_OK
+from vllm.v1.lwd_comm.data_comm.uct import (
+    _UCS_OK,
+    _dev_addr_ipv4,
+    _dev_to_bind_ip,
+    warn_source_mismatch,
+)
 from vllm.v1.lwd_comm.data_comm.uct_link import (
     _ADDR_HDR as _ADDR_HDR_MIN,
 )
@@ -165,6 +171,17 @@ class LwdUcxConfig:
                     "rocep131s0f1" / "rc_verbs"). Empty tl_name selects
                     rc_verbs; empty dev_name requires the caller to set
                     it (the edge derives it from the topology).
+    bind_host:      explicit source IP for the handshake TCP (connect
+                    side). Empty derives it from the SELECTED device's
+                    GID netdev (uct._dev_to_bind_ip), so the handshake
+                    egress follows the data-plane device under
+                    source-based policy routing. Never bound on the
+                    serve side.
+    dp_addr:       the yaml edges.dp[].addr of this link's edge DP --
+                    mismatch-only watchdog, never bound: when the
+                    device-derived source differs from it, a WARNING
+                    fires through the standard vllm logger (see
+                    uct.warn_source_mismatch).
     """
 
     block_mb: int = 64
@@ -178,6 +195,8 @@ class LwdUcxConfig:
     dev_name: str = ""
     tl_name: str = "rc_verbs"
     pool_staging: bool = False
+    bind_host: str = ""
+    dp_addr: str = ""
 
 
 # --------------------------------------------------------------------- #
@@ -225,6 +244,38 @@ _HS_MAGIC = b"UHC3\0\0\0\0"
 _HS_FMT = "!8sQQQIII"  # magic, max_msg, session, token, n_slots, caps_len, am_max
 _HS_HEADER = struct.Struct(_HS_FMT)
 _HS_SESSION = int.from_bytes(os.urandom(8), "little")
+
+# Peer-not-ready-yet failures (deployment start-sequence overlap, peer
+# restart): the listener is not up yet, the route is not ready, or a
+# half-started peer stalls/resets mid-handshake. The connect supervisor
+# retries these BY DESIGN, so they never get a traceback (see
+# _build_link/_build_from_fd): its every-10th one-line warning is the
+# operator signal, and a full dump per retry during the normal startup
+# overlap would bury real problems in noise.
+_TRANSIENT_HS_ERRNOS = frozenset(
+    (
+        errno.ECONNREFUSED,
+        errno.ETIMEDOUT,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+        errno.EAGAIN,
+        errno.EPIPE,
+    )
+)
+
+
+def _is_transient_hs_exc(exc: BaseException) -> bool:
+    """Whether a handshake failure is peer-not-ready-yet. TimeoutError
+    covers the socket timeouts of a half-started peer (SO_RCVTIMEO fires
+    with errno unset). Deliberately errno-based beyond that: a token
+    mismatch raised as a bare ConnectionError (errno None) is a REAL
+    error and stays loud."""
+    if isinstance(exc, TimeoutError):
+        return True
+    return isinstance(exc, OSError) and exc.errno in _TRANSIENT_HS_ERRNOS
+
 
 _STATE_SNAPSHOT_S = 10.0
 _EXPECTS_STUCK_S = 5.0
@@ -390,6 +441,8 @@ class LwdUcxChannel:
         self._n_blocks = max(1, int(c.n_blocks))
         self._cfg_traffic_class = c.traffic_class
         self._cfg_sl = c.sl
+        self._cfg_bind_host = c.bind_host
+        self._cfg_dp_addr = c.dp_addr
         self._dev_name = c.dev_name
         self._tl_name = c.tl_name or _DEFAULT_TL
         self._hs_timeout_s = max(1.0, float(c.hs_timeout_s))
@@ -813,6 +866,44 @@ class LwdUcxChannel:
             raise
         fd = _sock.c_open()
         try:
+            # Source-IP bind BEFORE connect: the route lookup then carries
+            # this address, so a "from <ip>" policy rule (ip rule) matches
+            # instead of falling through to main's default route. Priority:
+            # explicit cfg, else the DEVICE ADDRESS's selected GID (the
+            # exact source UCX's QPs use -- the address bytes are already
+            # in hand, zero cost; multi-IP netdevs included), else the
+            # sysfs ndev fallback. A derivation failure only skips the
+            # bind (kernel routing, today's behavior), never the link.
+            bind_ip = self._cfg_bind_host
+            if not bind_ip:
+                bind_ip = _dev_addr_ipv4(
+                    bytes(link._link._dev_addr)
+                ) or _dev_to_bind_ip(link._link.dev_name)
+                if bind_ip:
+                    # Typical deployment: the yaml edges.dp[].addr IS this
+                    # device's IP; a mismatch means policy routing keyed on
+                    # the yaml address will not match the real egress.
+                    warn_source_mismatch(
+                        bind_ip, self._cfg_dp_addr, link._link.dev_name
+                    )
+            if bind_ip:
+                try:
+                    _sock.c_bind(fd, bind_ip, 0)
+                    lwd_logger.info(
+                        "[ucx-chan][hs] %s: handshake TCP bound to source %s"
+                        " (selected device %r)",
+                        self._name,
+                        bind_ip,
+                        link._link.dev_name,
+                    )
+                except OSError as exc:
+                    logger.warning(
+                        "[ucx-chan][hs] %s: bind source %s failed %s;"
+                        " connecting with kernel-chosen source",
+                        self._name,
+                        bind_ip,
+                        exc,
+                    )
             if self._cfg_traffic_class is not None:
                 _sock.c_set_tos(fd, self._cfg_traffic_class)
             _sock.c_connect_timeout(fd, host, port, self._hs_timeout_s)
@@ -868,20 +959,30 @@ class LwdUcxChannel:
                 self._name,
             )
             link.tcp_fd = fd  # the channel owns the fd (keepalive)
-        except Exception:
-            # transient by nature: the peer is mid-startup / mid-restart
-            # during the connect window and the supervisor retries with
-            # backoff (its every-10th warning is the operator signal).
-            # The per-attempt detail -- with traceback -- goes to the
-            # opt-in lwd log so the default error log stays clean during
-            # the normal startup overlap.
-            lwd_logger.warning(
-                "[ucx-chan][hs] %s: handshake with %s:%d failed",
-                self._name,
-                host,
-                port,
-                exc_info=True,
-            )
+        except Exception as exc:
+            # Split by failure class: peer-not-ready-yet (refused/timeout/
+            # unreachable, or a half-started peer stalling the hello) is
+            # transient -- the connect supervisor retries it by design and
+            # its every-10th one-line warning is the operator signal, so
+            # these carry no traceback and only a debug trace per attempt.
+            # Anything else is a real half-built-link error: full detail,
+            # because a silently-retrying supervisor must leave a trace.
+            if _is_transient_hs_exc(exc):
+                lwd_logger.debug(
+                    "[ucx-chan][hs] %s: %s:%d not ready yet (%r); supervisor retries",
+                    self._name,
+                    host,
+                    port,
+                    exc,
+                )
+            else:
+                lwd_logger.warning(
+                    "[ucx-chan][hs] %s: handshake with %s:%d failed",
+                    self._name,
+                    host,
+                    port,
+                    exc_info=True,
+                )
             with contextlib.suppress(Exception):
                 _sock.c_close(fd)
             link.close()
@@ -938,11 +1039,25 @@ class LwdUcxChannel:
                 self._name,
             )
             link.tcp_fd = fd
-        except Exception:
-            logger.exception(
-                "[ucx-chan][hs] %s: handshake on accepted fd failed",
-                self._name,
-            )
+        except Exception as exc:
+            # Same split as _build_link: a restarting peer's half-handshake
+            # (recv timeout, reset) is transient -- the accept loop moves on
+            # to the next connection, so no traceback, debug trace only.
+            # Real errors (token mismatch, caps parse, ep connect) keep the
+            # full detail: this is the standard logger, they are visible in
+            # default deployments and MUST stay loud.
+            if _is_transient_hs_exc(exc):
+                lwd_logger.debug(
+                    "[ucx-chan][hs] %s: accepted peer went away mid-handshake "
+                    "(%r); accepting next",
+                    self._name,
+                    exc,
+                )
+            else:
+                logger.exception(
+                    "[ucx-chan][hs] %s: handshake on accepted fd failed",
+                    self._name,
+                )
             with contextlib.suppress(Exception):
                 _sock.c_close(fd)
             link.close()

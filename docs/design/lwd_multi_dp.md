@@ -14,8 +14,9 @@ lwd_cluster（一边一云形态）拓扑可以在一个边进程后面运行多
   （`LwdCloudDPEngineCore` = `LwdCloudEngineCoreMixin` + `DPEngineCoreProc`），
   完整保留 wave 状态机、dummy batch、START_DP_WAVE 与 dp×tp 专家分片；
   非 MoE 云侧跑独立引擎（`LwdCloudEngineCore`）。
-- 边侧是前端替身：用原生 DP 均衡器的评分权重路由请求，并在 wave 暂停时发
-  FIRST_REQ 唤醒（没有别的角色会做：云侧自己没有前端流量）。
+- 边侧负责按健康状态、probe preference 和有序轮询选择连接，通过
+  `LwdRequestNotify` 把请求注入目标云 DP；目标云 DP 经原生
+  `ADD → start_wave` 路径通知 Coordinator 唤醒其他 DP。
 
 一句话：把集中式 DP 部署的前端搬到边侧、把 prefill 的 embedding 环节搬到边侧，
 云侧其余零改动。
@@ -34,7 +35,7 @@ flowchart LR
         subgraph Eng1["dp1 engine process"]
             C1["LwdCloudDPEngineCore<br/>ranks C+1..2C"]
         end
-        COORD["DPCoordinator<br/>stats XPUB - TCP"]
+        COORD["DPCoordinator"]
     end
     API -- "control link i - DEALER i to ROUTER i" --> C0
     API -- "control link 1" --> C1
@@ -44,7 +45,6 @@ flowchart LR
     COORD -.-> C0
     C1 -. "wave / stats" .-> COORD
     COORD -.-> C1
-    API -. "FIRST_REQ via XSUB" .-> COORD
 ```
 
 - 边实例的多个 DP 条目共享同一份 ranks（一个进程服务所有连接），
@@ -93,16 +93,14 @@ flowchart TB
 ```mermaid
 flowchart TB
     subgraph EdgeProc["edge process"]
-        EE["LwdEdgeEngineCore<br/>add_request: admit + route + announce<br/>FIRST_REQ on first admission"]
+        EE["LwdEdgeEngineCore<br/>add_request: admit + route + announce"]
         ES["LwdEdgeScheduler<br/>one batch per step, one engine per batch"]
-        ACC["LwdCloudDpAccount x M<br/>seqno / pending / loads / gate"]
+        ACC["LwdCloudDpAccount x M<br/>seqno / pending / gate"]
         PLANE["LwdEdgeControlPlane<br/>one DEALER per link"]
-        ECOORD["LwdCoordClient x M<br/>FIRST_REQ uplink, stats log"]
         EW["LwdEdgeWorker<br/>embed + unembed"]
         EE --> ES --> ACC
         ES --> EW
         EE --> PLANE
-        EE --> ECOORD
         EW -. "UP send / DOWN recv" .-> DP
         DP -.-> EW
     end
@@ -117,7 +115,7 @@ flowchart TB
         CS --> CW
     end
     PLANE -- "hello/accept + payloads" --> CE
-    ECOORD -.-> COOR["DPCoordinator"]
+    COOR["DPCoordinator"]
     COOR -. "START_DP_WAVE" .-> CE
     subgraph DP["data plane (ascend repo)"]
         CHM["lwd_channels<br/>(dp_idx, channel) groups"]
@@ -134,10 +132,9 @@ flowchart TB
 | --- | --- | --- |
 | `LwdParallelGroupsSpec` | vllm | 两仓共用的唯一 rank 组来源 |
 | `LwdEdgeControlPlane` / `LwdEdgeTransport` | vllm | 每链路一个 DEALER、per-peer 持留、按链路索引归因 |
-| `LwdCloudDpAccount` | vllm | 一个云 DP 的边侧账本（seqno 流、pending 批、负载、闸门） |
+| `LwdCloudDpAccount` | vllm | 一个云 DP 的边侧账本（seqno 流、pending 批、闸门） |
 | `LwdEdgeScheduler` | vllm | 每步选引擎、组批、notify 出口 |
 | `LwdCloudEngineCoreMixin` + 双基座 | vllm | 云侧 LWD 接缝（ingest、参数、pre-recv MQ、c2e 刷出），基座二选一 |
-| `LwdCoordClient` | vllm | 边到 coordinator 的 FIRST_REQ 上行 |
 | `lwd_channels` / `LwdDataPlane` | ascend | 按连接键控的通道组与 FIFO 传输队列 |
 
 ## 边侧进程拓扑：一个引擎、一个 worker
@@ -232,10 +229,10 @@ sequenceDiagram
     EE->>CE1: LwdLinkHello (dp_rank=1, session)
     CE0-->>EE: LwdLinkAccept (版本/身份校验通过)
     CE1-->>EE: LwdLinkAccept
-    CE0-->>EE: LwdCloudParamsNotify (调度参数 + coordinator 地址)
+    CE0-->>EE: LwdCloudParamsNotify (调度参数)
     CE1-->>EE: LwdCloudParamsNotify
     Note over EE: 校验每个引擎的 max_num_batched_tokens/<br/>max_num_seqs 与边一致，不一致立即失败
-    Note over EE: 全部通过 → 建 FIRST_REQ 客户端 → 对外服务
+    Note over EE: 全部通过 → 对外服务
 ```
 
 里程碑顺序与要点：
@@ -246,7 +243,6 @@ sequenceDiagram
 | 通道建立 | 每个云引擎的 worker 在 init_device 时建全部 DP 连接的 UP/DOWN 通道组，并**逐对 warmup**（边发小包、云回小包，把 HCCL 建链挪到空载期） | 非端点卡只参与建组的集体动作，不碰通道 |
 | 边启动 | 向每个云引擎发 hello（每 5s 重试，重试无害——云晚起也没关系）；**等到所有 M 条链路都 accept** | 任一链路在 handshake_timeout（默认 1800s，覆盖云加载权重的分钟级耗时）内没 accept，边启动失败 |
 | 参数校验 | 每个引擎回报自己的 max_num_batched_tokens / max_num_seqs / spec 深度；边逐一比对 | 不一致 fail-fast（会造 成云侧预填永久滞后的静默死锁，宁可当场失败） |
-| coordinator 地址 | 每个引擎在 params notify 里带上自己侧 coordinator 的 TCP 地址（LWD 下强制 TCP，不用本机 IPC 路径） | 边拿不到地址 → 不建 FIRST_REQ 客户端（有 ingest 本地唤醒兜底） |
 | 开始服务 | 边的 READY 才上报前端；**第一条用户请求来时若云在睡，走 Wave 唤醒** | — |
 
 设计要点两条：
@@ -267,8 +263,7 @@ sequenceDiagram
     participant CE as cloud engine (dp_i)
     Client->>EE: POST /chat/completions
     EE->>ES: lwd_admit_request (validate + mrope)
-    ES-->>EE: dp_idx (score 4*prefill + decode, pinned)
-    EE->>EE: FIRST_REQ (if wave paused)
+    ES-->>EE: dp_idx (preferred / healthy round-robin, pinned)
     EE->>CE: LwdRequestNotify(dp_idx)
     EE->>CE: LwdRangeNotify(seqno_i, items)   [gate OPEN only]
     CE->>CW: pre-recv hint (seqno, tokens)
@@ -285,18 +280,15 @@ sequenceDiagram
 
 ```mermaid
 stateDiagram-v2
-    [*] --> PrefillBooks: note_prefill_admitted<br/>route pinned, +prefill_load
-    PrefillBooks --> DecodeBooks: note_prefill_done<br/>first token - membership-gated,<br/>fires exactly once per request
-    DecodeBooks --> [*]: note_request_settled<br/>finish or abort - decode_load, pop route
-    PrefillBooks --> [*]: note_request_settled<br/>abort before first token
+    [*] --> Routed: _lwd_route_request<br/>route pinned
+    Routed --> [*]: _lwd_settle_request<br/>finish or abort, pop route
 ```
 
-- 每次 token 交付都会进入清账入口（不只是首 token），所以 prefill→decode 的迁移以
-  集合成员资格为门、每请求恰好一次：纯计数器会在每个 token 上重复自减变成负数，
-  把全部流量钉死在一个引擎。
-- 路由负载包含等待请求，仅用于负载均衡。已占用槽位数以原生 `running` 队列为准；
-  请求结束或被终止时，必须同时释放原生状态并清理对应的路由账本记录。
-- 迟到 c2e 撞上已完结请求的 stale 分支同样清账，封住进入账本的最后一个入口。
+- 路由在准入时确定，prefill 和 decode 始终使用同一连接，不维护 prefill/decode
+  负载计数，也不在请求存续期间迁移 KV。
+- 已占用槽位数以原生边侧 `running` 队列中属于该连接的请求为准，等待请求不占位；
+  pending chunk 数由连接账本独立维护。
+- 请求结束、abort 以及迟到 c2e 的 stale 分支都通过清账入口释放路由和账本状态。
 
 ## 调度协商：谁决定请求归谁
 
@@ -323,8 +315,8 @@ flowchart LR
 
 | 决策 | 归属 | 说明 |
 | --- | --- | --- |
-| 请求路由到哪个引擎 | **边** | 准入时打分（4×prefill + 1×decode，与原生 DP 负载均衡同权重）、从一而终。云侧不参与：路由变更 = 迁移 KV cache，成本远大于收益 |
-| 引擎是否可以接新活（闸门） | **边** | 边是唯一流量入口，只有它知道全局视角的每引擎负载与未消费 chunk 数。云侧各引擎只看得到自己的队列 |
+| 请求路由到哪个引擎 | **边** | 准入时按健康状态、probe preference 和有序轮询选择，从一而终。云侧不参与：路由变更 = 迁移 KV cache，成本远大于收益 |
+| 引擎是否可以接新活（闸门） | **边** | 边按连接维护原生 running 座位占用与未消费 chunk 数。云侧各引擎只看得到自己的队列 |
 | 每步发什么批 | **边**（派发侧） | 一次一个引擎、批内引擎单一（一条 RangeNotify = 一个 seqno = 一条 UP 通道） |
 | 每步算什么批 | **云**（执行侧） | 收到 notify 后，云引擎自主决定本步混合比（decode 优先、prefill 需过三道闸门：请求已登记、UP 数据已收齐、预算充足） |
 | 引擎间步调 | **云**（原生机制） | 步末 all-reduce 只回答一个问题"还有没有任何引擎有活"，这是锁步与集体暂停的依据，不携带任何路由信息 |
@@ -351,12 +343,12 @@ flowchart TB
 闸门（每个账本，`is_gated` 判定）：
 
 - 在途续传豁免（先把在途 chunk 收完；也避免 `max_num_seqs=1` 的自锁）；
-- 原生边侧运行槽位已满（`len(running) >= max_num_seqs`），或该 DP 的 pending chunk
-  数达到其限额（默认 10）时 HOLD；
-- 边侧只有一个原生调度器，运行槽位上限由所有 DP 路由共享；某个 DP 达到 pending chunk
-  限额时，只阻塞该 DP；
-- 路由 `load` 不用于计算已占用运行槽位，否则等待请求会挡住自己的首次 prefill 准入。
-  选中 DP 的批次最多准入 `max_num_seqs - len(running)` 个新请求。
+- 原生边侧该连接的运行槽位已满（`_lwd_running_on(dp_idx) >= max_num_seqs`），或
+  该 DP 的 pending chunk 数达到其限额（默认 10）时 HOLD；
+- 原生边侧总座位池为单连接座位数乘以连接数，座位占用和 pending chunk 都按连接计算；
+  某个 DP 被 gate 时只阻塞该 DP；
+- 等待请求不占运行座位。选中 DP 的批次最多准入
+  `max_num_seqs - _lwd_running_on(dp_idx)` 个新请求。
   Host Staging 沿用当前每步 token 预算；云侧 W2 根据云侧调度器剩余预算限制 prefill。
 
 ## 云侧步（MoE DP）
@@ -374,7 +366,7 @@ flowchart TB
         B7 --> B1
     end
     WAKE["START_DP_WAVE from coordinator"] -.-> B1
-    ING["ingest thread:<br/>RequestNotify -> ADD<br/>(wakes a paused wave locally)"] -.-> B1
+    ING["RequestNotify:<br/>native ADD / start_wave"] -.-> B1
 ```
 
 锁步是强制的、不是开销：DP_i 的前向需要全部云 rank 参与 MC2 all2all，空闲引擎
@@ -425,22 +417,23 @@ MC2 all2all 只认"到场"，不问"你带来的是真 token 还是零"。所以
 ```mermaid
 sequenceDiagram
     participant E as edge engine
-    participant X as LwdCoordClient (dp i)
+    participant Eng as target cloud DP
     participant C as DPCoordinator
-    participant Eng as cloud engines (paused)
-    Note over Eng: all-reduce consensus: no work anywhere<br/>-> wave paused, dummy-only
-    E->>X: add_request routed to dp i (wave paused)
-    X->>C: FIRST_REQ (dp_idx=i, wave=0)
-    C-->>C: engines paused -> broadcast START_DP_WAVE
-    Note over C: a running wave swallows it guardedly
-    C-->>Eng: START_DP_WAVE
-    Eng-->>Eng: engines_running = true
-    Note over Eng: fallback path: the ingest thread wakes a<br/>paused wave locally on the first RequestNotify,<br/>so a broken FIRST_REQ link cannot wedge startup
+    participant Peer as other cloud DPs
+    Note over Eng,Peer: all-reduce consensus: no work anywhere<br/>-> wave paused, dummy-only
+    E->>Eng: LwdRequestNotify
+    Eng->>Eng: native ADD
+    alt wave paused
+        Eng->>Eng: engines_running = true
+        Eng->>C: start_wave(current_wave)
+        C->>Peer: START_DP_WAVE(wave, exclude target)
+        Peer->>Peer: engines_running = true
+    end
 ```
 
-coordinator 的 stats 端点在 LWD 下必须是云拓扑地址上的可路由 TCP 端点
-（单机内部 LB 形态默认选 IPC 路径，边侧永远拿不到可路由地址——两个引擎停在
-暂停 wave 里，首个请求在 UP 传输完成上报之后挂死，联调踩过）。
+边侧只负责路由并通告请求，不读取或维护云侧 wave 状态。目标云 DP 的原生
+`DPEngineCoreProc.add_request()` 在暂停状态下启动本地 wave 并上报 `start_wave`；
+Coordinator 再唤醒其他 DP。非 MoE 独立引擎没有跨 DP wave，继续使用本地唤醒路径。
 
 ## 部署
 
@@ -467,7 +460,6 @@ instance_links: [{edge: 0, cloud: 0}]
 （共享 world 汇合点；全局 rank 0 是边，store 宿主必须是边）。云引擎间的
 DP gloo store 地址默认 loopback，不回退 master_addr（那是边侧宿主，store
 放那边永远连不通）；跨机云引擎需显式 `--data-parallel-address`。
-`dp_coordinator_addr` 随 `LwdCloudParamsNotify` 传递，改写为云拓扑地址。
 
 云侧显存：每引擎 KV 预算 = 集中式 TP8 预算 − 更大的 MC2/EP 通信域足迹
 （EP=dp×tp 罩两引擎 16 rank，这是共享专家池的代价，参照分支同样存在）。
@@ -486,7 +478,7 @@ gpu_memory_utilization）。
 ## 验证计划
 
 单测（CPU）：组推导（多 DP 拓扑）、多链路控制面（握手、定向发送、按链路归因、
-缺云 fail-fast）、账本与路由闸门（含负负载与完结槽位释放两个回归形态）、
+缺云 fail-fast）、账本与路由闸门（含运行座位、pending chunk 背压和完结清账）、
 picker 回归。
 
 真机 ST（910B）两个里程碑均必须：M1 非 MoE 端到端；M2 MoE（专家跨引擎分片、

@@ -28,7 +28,11 @@ def _hello(edge_id: int, *, session: str = "s1", dp_rank: int = 0) -> LwdLinkHel
 
 def _handshake(*expected: int) -> LwdCloudHandshake:
     return LwdCloudHandshake(
-        instance_id=0, dp_rank=0, dp_size=1, expected_edge_ids=tuple(expected)
+        instance_id=0,
+        dp_rank=0,
+        dp_size=1,
+        boot_id="boot-0",
+        expected_edge_ids=tuple(expected),
     )
 
 

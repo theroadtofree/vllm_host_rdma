@@ -120,7 +120,7 @@ def _payload(instances: int) -> dict[str, Any]:
         },
         "feature_ctrl": {
             "enable_early_recv": False,
-            "scramble": {"enable": False, "device_id": None, "custom_factor": None},
+            "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
             {"id": i, "dp": [{"dp_idx": 0, "addr": "135.150.2.2"}]}
@@ -168,7 +168,7 @@ def _cluster_payload(edges: int, clouds: int) -> dict[str, Any]:
         },
         "feature_ctrl": {
             "enable_early_recv": False,
-            "scramble": {"enable": False, "device_id": None, "custom_factor": None},
+            "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
             {
@@ -765,7 +765,7 @@ def _shared_cloud_write(path: Path, edges: int) -> None:
         },
         "feature_ctrl": {
             "enable_early_recv": False,
-            "scramble": {"enable": False, "device_id": None, "custom_factor": None},
+            "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
             {

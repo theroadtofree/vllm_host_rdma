@@ -17,7 +17,9 @@ from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import (
     LwdLinkHello,
     LwdLinkRegistration,
     LwdLinkReject,
+    lwd_decode_link_message,
     lwd_edge_identity,
+    lwd_encode_link_message,
 )
 
 
@@ -60,7 +62,7 @@ def _dynamic_hello(registration: LwdLinkRegistration) -> LwdLinkHello:
 
 
 def test_handshake_registers_edge() -> None:
-    cloud = LwdCloudHandshake(instance_id=2, dp_rank=0, dp_size=1)
+    cloud = LwdCloudHandshake(instance_id=2, dp_rank=0, dp_size=1, boot_id="boot-2")
     identity = lwd_edge_identity(3, 0, "session-a")
     decision = cloud.on_hello(identity, _hello())
 
@@ -68,8 +70,22 @@ def test_handshake_registers_edge() -> None:
     assert decision.registered is not None
 
 
+def test_accept_carries_the_cloud_boot_id_over_the_wire() -> None:
+    handshake = LwdCloudHandshake(2, 0, 1, "boot-2c4d")
+
+    decision = handshake.on_hello(lwd_edge_identity(3, 0, "session-a"), _hello())
+    assert isinstance(decision.reply, LwdLinkAccept)
+
+    # The edge reads the cloud's generation straight off the settled
+    # accept, so the field must survive the wire codec.
+    decoded = lwd_decode_link_message(lwd_encode_link_message(decision.reply))
+    assert isinstance(decoded, LwdLinkAccept)
+    assert decoded.boot_id == "boot-2c4d"
+    assert decoded.session_id == "session-a"
+
+
 def test_cloud_handshake_accepts_matching_runner_kind() -> None:
-    handshake = LwdCloudHandshake(7, 0, 1, runner_kind="v2")
+    handshake = LwdCloudHandshake(7, 0, 1, "boot-7", runner_kind="v2")
     hello = _hello(runner_kind="v2")
 
     decision = handshake.on_hello(
@@ -83,7 +99,7 @@ def test_cloud_handshake_accepts_matching_runner_kind() -> None:
 
 
 def test_cloud_handshake_rejects_mismatched_runner_kind() -> None:
-    handshake = LwdCloudHandshake(7, 0, 1, runner_kind="v2")
+    handshake = LwdCloudHandshake(7, 0, 1, "boot-7", runner_kind="v2")
     hello = _hello()
 
     decision = handshake.on_hello(
@@ -108,6 +124,7 @@ def test_edge_handshake_rejects_mismatched_runner_kind() -> None:
                 dp_rank=0,
                 dp_size=1,
                 session_id="session-a",
+                boot_id="boot-7",
                 runner_kind="v2",
             )
         )

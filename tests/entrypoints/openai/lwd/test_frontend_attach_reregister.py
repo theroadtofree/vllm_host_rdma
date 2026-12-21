@@ -338,7 +338,6 @@ def _one_pair_edge_share_yaml(
                     "enable_early_recv": False,
                     "scramble": {
                         "enable": False,
-                        "device_id": None,
                         "custom_factor": None,
                     },
                 },

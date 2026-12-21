@@ -695,6 +695,10 @@ def _build_connection_ios(
                     transport_backend=plan.backend,
                     traffic_class=plan.qos.traffic_class,
                     sl=plan.qos.sl,
+                    # Watchdog input: the yaml addr of THIS connection's edge
+                    # DP (per-DP: host comm does not force one addr), for the
+                    # device-derived-source mismatch warning.
+                    dp_addr=conn.edge.addr,
                     submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
                 ),
             )

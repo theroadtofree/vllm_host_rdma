@@ -182,7 +182,7 @@ def build_topology(
         },
         "feature_ctrl": {
             "enable_early_recv": False,
-            "scramble": {"enable": False, "device_id": None, "custom_factor": None},
+            "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": edges,
         "clouds": clouds,
@@ -260,14 +260,10 @@ def main() -> None:
     parser.add_argument("--enable-early-recv", action="store_true")
     parser.add_argument("--enable-scramble", action="store_true")
     parser.add_argument(
-        "--scramble-device-id",
-        default=None,
-        help="Payload scramble: shared device-pair fingerprint",
-    )
-    parser.add_argument(
         "--scramble-custom-factor",
         default=None,
-        help="Payload scramble: business factor shared by both peers",
+        help="Payload scramble: business factor shared by both peers; "
+        "empty selects the built-in default constant",
     )
     parser.add_argument(
         "--tenant-key-file",
@@ -325,7 +321,6 @@ def main() -> None:
             "enable_early_recv": args.enable_early_recv,
             "scramble": {
                 "enable": args.enable_scramble,
-                "device_id": args.scramble_device_id,
                 "custom_factor": args.scramble_custom_factor,
             },
         }

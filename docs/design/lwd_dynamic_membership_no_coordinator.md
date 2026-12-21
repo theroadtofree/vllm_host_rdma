@@ -353,6 +353,8 @@ POST body 的字段全部必填。它们都是运行时协议值，不写入边�
 
 同一个 `session` 重试时，其余字段必须逐字保持相同；若内容不同，DP0 应返回冲突而不是改写原会话。POST 不重复携带各 DP 地址和端口，因为这些事实已经由 `descriptor_revision` 指向的 GET 描述唯一确定。
 
+该 `session` 同时随 `LwdLinkRegistration` 进入该动态链路的 hello，并成为**双端 payload scrambler 注册的 `session_edge`**——云从 hello 读、边 peer-up 记录并每拍心跳重放（见《LWD边云载荷加解扰：全动态因子方案》§3）：两边注册的必须就是这个值，而不是边引擎进程的世代属性，否则加扰种子失配、输出全乱码。
+
 语义：
 
 - 不含用户 prompt，不调用模型，不生成 token。

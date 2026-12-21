@@ -86,6 +86,12 @@ from typing import Any
 from vllm.logger import init_logger
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import sock as _sock
+from vllm.v1.lwd_comm.data_comm.uct import (
+    _dev_to_bind_ip,
+    _net_devices_entries,
+    warn_source_mismatch,
+)
+from vllm.v1.lwd_comm.data_comm.uct_link import dev_addr_ipv4
 from vllm.v1.lwd_comm.data_comm.ucx_link import (
     _UcxLink,
 )
@@ -182,6 +188,11 @@ class LwdUcxConfig:
                  (None = 0). Switch PFC/ETS steering keys on DSCP plus
                  PCP, so this is usually configured together with
                  traffic_class. Same on both peers.
+    bind_host:   explicit source IP for the handshake TCP (connect side).
+                 Empty derives it from UCX_NET_DEVICES' first entry via
+                 uct._dev_to_bind_ip (the UCP layer has no "selected
+                 device" handle, so the derivation is best-effort).
+                 Never bound on the serve side.
     """
 
     block_mb: int = 64
@@ -193,6 +204,14 @@ class LwdUcxConfig:
     early_max: int = 0  # total early-frame store bound (0 = n_blocks)
     traffic_class: int | None = None
     sl: int | None = None
+    bind_host: str = ""  # explicit handshake-TCP source IP; empty derives
+    # it from UCX_NET_DEVICES' first entry (see _build_link -- libucp
+    # exposes no "selected device" handle, so the derivation is
+    # best-effort there)
+    dp_addr: str = ""  # the yaml edges.dp[].addr of this link's edge DP --
+    # mismatch-only watchdog, never bound: when the device-derived
+    # source differs from it, a WARNING fires through the standard
+    # vllm logger (see uct.warn_source_mismatch)
     pool_staging: bool = False  # True: this channel's pool blocks serve only as
     # send D2H staging (turned around by
     # acquire_staging/release_staging) and no
@@ -517,6 +536,8 @@ class LwdUcxChannel:
         # UCX config names without the UCX_ prefix, written by ucp_config_modify
         # before init.
         self._cfg_traffic_class = c.traffic_class
+        self._cfg_bind_host = c.bind_host
+        self._cfg_dp_addr = c.dp_addr
         self._uct_config: dict[str, str] = {}
         if c.traffic_class is not None:
             self._uct_config["IB_TRAFFIC_CLASS"] = str(int(c.traffic_class))
@@ -1040,6 +1061,45 @@ class LwdUcxChannel:
             mine = link.my_address()
             fd = _sock.c_open()
             try:
+                # Source-IP bind BEFORE connect (same rationale as the UCT
+                # backend): the route lookup then carries the address, so a
+                # "from <ip>" policy rule matches instead of main's default
+                # route. libucp does not expose the device it picked, so the
+                # derived source is the first UCX_NET_DEVICES entry's device:
+                # first via a throwaway UCT iface's device address (the GID
+                # UCX itself selected -- deterministic for the same device,
+                # so it equals libucp's ifaces'; cached, see uct_link), then
+                # the sysfs ndev fallback (unset / negate / "all" -> no
+                # bind, kernel routing).
+                bind_ip = self._cfg_bind_host
+                if not bind_ip:
+                    negate, entries = _net_devices_entries()
+                    if not negate and entries:
+                        bind_ip = dev_addr_ipv4(entries[0]) or _dev_to_bind_ip(
+                            entries[0]
+                        )
+                        if bind_ip:
+                            # Typical deployment: the yaml edges.dp[].addr IS
+                            # this device's IP; a mismatch means policy
+                            # routing keyed on the yaml address will not
+                            # match the real egress.
+                            warn_source_mismatch(bind_ip, self._cfg_dp_addr, entries[0])
+                if bind_ip:
+                    try:
+                        _sock.c_bind(fd, bind_ip, 0)
+                        lwd_logger.info(
+                            "[ucx-chan][hs] %s: handshake TCP bound to source %s",
+                            self._name,
+                            bind_ip,
+                        )
+                    except OSError as exc:
+                        logger.warning(
+                            "[ucx-chan][hs] %s: bind source %s failed %s;"
+                            " connecting with kernel-chosen source",
+                            self._name,
+                            bind_ip,
+                            exc,
+                        )
                 if self._cfg_traffic_class is not None:
                     _sock.c_set_tos(fd, self._cfg_traffic_class)
                 _sock.c_connect_timeout(fd, host, port, self._hs_timeout_s)

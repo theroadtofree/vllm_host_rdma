@@ -20,7 +20,6 @@ import pytest
 import zmq
 
 from vllm.config.lwd.topology import LwdQoS, LwdQosCtrlPlane
-from vllm.v1.lwd_control.control_edge_scheduler.lwd_coord_client import LwdCoordClient
 from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
     LwdCloudControlPlane,
     LwdCloudControlPlaneSpec,
@@ -50,7 +49,7 @@ def _config_of(qos: LwdQoS | None) -> NS:
 class _Recorder:
     """Minimal listener for plane.start()."""
 
-    def on_peer_up(self, peer) -> None:
+    def on_peer_up(self, peer, *, session_id: str, boot_id: str) -> None:
         return None
 
     def on_message(self, peer, payload: bytes) -> None:
@@ -177,16 +176,3 @@ def test_plane_passes_the_spec_ctrl_tos_to_the_transport(
     finally:
         plane.shutdown()
     assert seen == [192]
-
-
-@_marks_ip_tos
-def test_coord_client_marks_its_socket_with_the_given_tos() -> None:
-    client = LwdCoordClient(0, f"tcp://{_HOST}:15673", 192)
-    try:
-        # One socket per thread on this design: the engine thread's wake
-        # socket is the deterministic one; the stats thread marks its own
-        # socket from the same stored tos.
-        assert client._ctrl_tos == 192
-        assert client._wake_socket.getsockopt(zmq.TOS) == 192
-    finally:
-        client.shutdown()

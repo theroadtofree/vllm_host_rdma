@@ -249,6 +249,7 @@ def _engine(prompt_lens: dict[str, int] | None = None) -> LwdCloudEngineCoreMixi
     engine._lwd_ledger = LwdCloudLedger(engine.scheduler)
     engine._lwd_ledger.prompt_lens = dict(prompt_lens or {})
     engine._lwd_done_mqs = {_CONNECTION: _DoneMq()}
+    engine._lwd_peer_generations = {_CONNECTION: ("edge-session", "cloud-boot")}
     return engine
 
 
@@ -624,6 +625,8 @@ def test_range_notify_posts_only_extended_hint(monkeypatch: pytest.MonkeyPatch) 
     assert args == (7, 5)
     assert kwargs == {
         "connection_id": _CONNECTION,
+        "session_id": "edge-session",
+        "boot_id": "cloud-boot",
         "req_ids": ["a", "b"],
         "rows": [3, 2],
         "prompt_offsets": [2, 1],
@@ -673,6 +676,8 @@ def test_range_notify_dispatch_queues_and_the_engine_drain_posts_the_hint(
     assert args == (7, 5)
     assert kwargs == {
         "connection_id": _CONNECTION,
+        "session_id": "edge-session",
+        "boot_id": "cloud-boot",
         "req_ids": ["a", "b"],
         "rows": [3, 2],
         "prompt_offsets": [2, 1],

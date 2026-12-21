@@ -35,7 +35,7 @@ def _payload(instances: int) -> dict[str, Any]:
         },
         "feature_ctrl": {
             "enable_early_recv": False,
-            "scramble": {"enable": False, "device_id": None, "custom_factor": None},
+            "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
             {"id": i, "dp": [{"dp_idx": 0, "addr": "135.150.2.2"}]}
@@ -242,7 +242,7 @@ def _shared_cloud_payload(edges: int) -> dict[str, Any]:
         },
         "feature_ctrl": {
             "enable_early_recv": False,
-            "scramble": {"enable": False, "device_id": None, "custom_factor": None},
+            "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
             {

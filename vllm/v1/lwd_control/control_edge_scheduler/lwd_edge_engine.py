@@ -20,23 +20,21 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from collections import deque
 from typing import Any
 
 from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
 from vllm.config.lwd.topology import LwdDPConnection
+from vllm.distributed.lwd.lwd_payload_scrambler import lwd_register_scramble_peer
 from vllm.exceptions import VLLMValidationError
 from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.outputs import RequestError
-from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.engine import (
     EngineCoreOutputs,
     EngineCoreRequest,
     EngineCoreRequestType,
     FinishReason,
-)
-from vllm.v1.lwd_control.control_edge_scheduler.lwd_coord_client import (
-    LwdCoordClient,
 )
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_executor_proxy import (
     LwdEdgeExecutorProxy,
@@ -66,7 +64,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
     LwdEdgeControlPlane,
     LwdPeerNotRegisteredError,
 )
-from vllm.v1.lwd_control.lwd_comm.lwd_control_plane_factory import lwd_ctrl_tos
 from vllm.v1.lwd_control.lwd_comm.lwd_data_plane_hooks import (
     notify_data_plane_added,
 )
@@ -88,6 +85,12 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     lwd_encode_reasoning_parser_kwargs,
     lwd_encode_structured_outputs,
 )
+from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
+    compute_processor_fingerprint,
+    mm_abi_header_value,
+)
+from vllm.v1.lwd_control.lwd_comm.lwd_source_addr import lwd_ctrl_dp_source
+from vllm.v1.lwd_control.lwd_comm.lwd_zmq_path import make_lwd_zmq_path
 from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_discovery import (
     LwdEdgeDiscoveryService,
 )
@@ -157,11 +160,44 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     lwd_role = "edge"
     scheduler: LwdEdgeScheduler
 
+    def __init__(self, *args: Any, lwd_dp_size: int, **kwargs: Any) -> None:
+        # This edge engine process's generation: an engine instance
+        # attribute -- _lwd_assemble passes it into the control-plane
+        # spec (hence into every static hello). The payload scrambler
+        # registers the session the connection's hello carried (a
+        # dynamic link's hello carries its per-cloud session), so both
+        # ends derive the same factors. A fresh UUID per process start
+        # is what rotates them on an edge restart without any operator
+        # action.
+        self._lwd_session_id = uuid.uuid4().hex
+        super().__init__(*args, lwd_dp_size=lwd_dp_size, **kwargs)
+
+    def _lwd_prepare(self, vllm_config: Any) -> None:
+        # Hash the MM identity pre-worker, like the cloud front-end does:
+        # Ascend model construction normalizes hf_config in place.
+        self._lwd_processor_fingerprint: bytes | None = None
+        coordination = vllm_config.lwd_config.coordination
+        if coordination is None or not coordination.enabled:
+            return
+        fingerprint = compute_processor_fingerprint(vllm_config.model_config)
+        lwd_logger.info(
+            "[mm-abi] role=edge instance_id=%s fingerprint=%s",
+            vllm_config.lwd_config.instance_id,
+            mm_abi_header_value(fingerprint),
+        )
+        self._lwd_processor_fingerprint = fingerprint
+
     def _lwd_assemble(self) -> None:
         # Runtime-added connections (elastic scale-out), keyed by
         # (cloud_id, dp_idx): the engine thread puts, the control-plane IO
         # thread only gets — a keyed read cannot observe a half-applied add.
         self._lwd_runtime_connections: dict[tuple[int | str, int], LwdDPConnection] = {}
+        # The session each settled connection's hello actually carried:
+        # the scrambler re-registration (peer-up and heartbeat) must replay
+        # exactly that value, since the cloud registers the same session
+        # from the hello -- a dynamic link's hello carries its per-cloud
+        # session, a static one the engine's own.
+        self._lwd_connection_sessions: dict[LwdConnectionId, str] = {}
         # Only connections whose data-plane links are ready open for service.
         # A refused build keeps the connection control-plane only; the next
         # detected increment retries that half.
@@ -190,6 +226,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self._lwd_probe_manager = manager_cls(
             self.vllm_config,
             lambda: self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None)),
+            processor_fingerprint=self._lwd_processor_fingerprint,
         )
         self._lwd_probe_chains: dict[str, list[bytes]] = {}
         self._lwd_rejection_reasons: dict[str, tuple[int, str]] = {}
@@ -228,8 +265,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # wait below is exactly that arrival), and the params handler
         # adopts into these — same reason the liveness accounts live here.
         self._lwd_clouds: dict[LwdConnectionId, LwdPeer] = {}
-        self._lwd_coord_clients: dict[LwdConnectionId, LwdCoordClient] = {}
-        plane = self._lwd_start_control_plane()
+        plane = self._lwd_start_control_plane(generation=self._lwd_session_id)
         assert isinstance(plane, LwdEdgeControlPlane)
         handshake_timeout_s = plane.spec.config.handshake_timeout_s
         # Assembly-time anchor: while this wait runs the engine serves
@@ -365,7 +401,16 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             self._lwd_runtime_connections[key] = connection
             self.scheduler.lwd_add_runtime_connection(connection.connection_id)
             plane.add_link(
-                make_zmq_path("tcp", connection.cloud.addr, connection.cloud.ctrl_port),
+                # THIS connection's edge DP addr as the source (libzmq
+                # 'tcp://src:0;dst:port' connect syntax): host comm permits
+                # per-DP addrs on one edge, each pairing through its own
+                # egress under source-based policy routing.
+                make_lwd_zmq_path(
+                    "tcp",
+                    connection.cloud.addr,
+                    connection.cloud.ctrl_port,
+                    source_addr=lwd_ctrl_dp_source(connection.edge.addr),
+                ),
                 connection.connection_id,
                 len(
                     increment.new_topology.instance(
@@ -503,12 +548,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         control = getattr(self, "_lwd_prefix_control", None)
         if control is not None:
             control.shutdown()
-        # Reached after a failed assembly too, before the clients exist.
         self._lwd_probe_manager.close()
-        # Snapshot: a late adoption on the IO thread can add a client
-        # while shutdown iterates.
-        for client in tuple(getattr(self, "_lwd_coord_clients", {}).values()):
-            client.shutdown()
         super().shutdown()
 
     def _lwd_decode(self, payload: bytes) -> tuple[LwdMessage, LwdExtra]:
@@ -527,6 +567,19 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             == (peer.instance_id, peer.dp_rank)
         ).connection_id
 
+    def _lwd_handle_peer_registered(
+        self, peer: LwdPeer, *, session_id: str, boot_id: str
+    ) -> None:
+        """Engine thread: bind the settled cloud's generation pair into the
+        payload scrambler, recording the session for the heartbeat
+        re-registration (which must replay the same value the connection's
+        hello carried). The wakeup ordering guarantees this lands before
+        any flight on the connection; a flight that still finds no pair is
+        a wiring bug and fails loudly there."""
+        connection = self._lwd_connection_of(peer)
+        self._lwd_connection_sessions[connection] = session_id
+        lwd_register_scramble_peer(connection, session_id=session_id, boot_id=boot_id)
+
     def _lwd_dispatch_message(
         self, peer: LwdPeer, msg: LwdMessage, extra: LwdExtra
     ) -> bool:
@@ -539,8 +592,19 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         if (peer.instance_id, peer.dp_rank) in self._lwd_draining_connections:
             return True
         if isinstance(msg, LwdCloudHeartbeat):
-            self._lwd_heartbeat.note_activity(
-                self._lwd_connection_of(peer), heartbeat_boot_id=msg.boot_id
+            connection = self._lwd_connection_of(peer)
+            self._lwd_heartbeat.note_activity(connection, heartbeat_boot_id=msg.boot_id)
+            # Every beat re-registers the generation pair: after a cloud
+            # restart the new accept settles no new peer (the cloud is
+            # already in the plane's registered set), so this is the path
+            # that rotates the pair. Same session as at handshake (the
+            # one its hello carried) -> silent.
+            lwd_register_scramble_peer(
+                connection,
+                session_id=self._lwd_connection_sessions.get(
+                    connection, self._lwd_session_id
+                ),
+                boot_id=msg.boot_id,
             )
             return True
         if isinstance(msg, LwdCloudParamsNotify):
@@ -590,9 +654,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self, connection: LwdConnectionId, peer: LwdPeer, params: LwdCloudParamsNotify
     ) -> None:
         """Register one accepted cloud with the runtime engine state:
-        validated scheduling limits, the probe coordinator client when the
-        cloud runs one, prefix hash sizes, the sendable peer, and a
-        liveness account seed.
+        validated scheduling limits, prefix hash sizes, the sendable peer,
+        and a liveness account seed.
 
         Init adopts the accepted subset this way; a cloud that starts
         later is adopted on the control-plane IO thread when its
@@ -602,11 +665,6 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self._lwd_check_cloud_params(connection, params)
         self._lwd_clouds[connection] = peer
         self._lwd_heartbeat.note_adopted(connection)
-        if params.dp_coordinator_addr:
-            tos = lwd_ctrl_tos(self.lwd_config)
-            self._lwd_coord_clients[connection] = LwdCoordClient(
-                connection.dp_idx, params.dp_coordinator_addr, tos
-            )
         if params.prefix_hash_block_size > 0:
             self._lwd_probe_manager._hash_sizes[
                 (connection.cloud_id, connection.dp_idx)
@@ -804,9 +862,6 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                     request, f"cloud unavailable ({dp_idx} not adopted yet)"
                 )
                 return
-            client = self._lwd_coord_clients.get(dp_idx)
-            if client is not None:
-                client.send_first_req()
             self._lwd_notify_request(dp_idx, request)
             self._lwd_probe_manager.mark_admitted(
                 request.request_id, getattr(request, "lwd_prefix_nonce", 0)

@@ -59,7 +59,6 @@ def _topology(
                 "enable_early_recv": False,
                 "scramble": {
                     "enable": False,
-                    "device_id": None,
                     "custom_factor": None,
                 },
             },

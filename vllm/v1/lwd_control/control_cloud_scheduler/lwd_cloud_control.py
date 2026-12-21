@@ -831,7 +831,14 @@ def start_lwd_cloud_control_server(
     )
     bridge.start()
     cloud_probe_timeout = max(coord_cfg.probe_timeout - PROBE_HEADROOM_S, 1.0)
+    # The front-end never builds the model, so its hf_config is still the
+    # pre-worker one the edge snapshots in _lwd_prepare.
     fingerprint = compute_processor_fingerprint(vllm_config.model_config)
+    lwd_logger.info(
+        "[mm-abi] role=cloud instance_id=%s fingerprint=%s",
+        lwd_config.instance_id,
+        mm_abi_header_value(fingerprint),
+    )
     mode = "gateway" if lwd_config.topology.gateway.enabled else "direct"
     app_factory = create_lwd_cloud_control_app
     if lwd_config.topology.gateway.enabled:

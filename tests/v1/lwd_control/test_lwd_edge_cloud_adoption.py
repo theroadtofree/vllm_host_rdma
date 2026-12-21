@@ -47,7 +47,6 @@ def _engine() -> Any:
     engine._lwd_clouds = {CLOUD_0: SimpleNamespace(instance_id=0, dp_rank=0)}
     engine._lwd_cloud_params = {}
     engine._lwd_cloud_params_received = threading.Event()
-    engine._lwd_coord_clients = {}
     engine._lwd_probe_manager = SimpleNamespace(_hash_sizes={})
     return engine
 
@@ -76,7 +75,6 @@ def test_late_cloud_params_adopt_the_connection() -> None:
 
     assert CLOUD_1 in engine._lwd_clouds  # sendable peer adopted
     assert engine._lwd_cloud_params[CLOUD_1] is msg
-    assert engine._lwd_coord_clients == {}  # no coordinator addr -> no client
     assert engine._lwd_probe_manager._hash_sizes[1] == msg.prefix_hash_block_size
     assert CLOUD_1 in engine._lwd_heartbeat._hello_last  # liveness seeded
     assert engine._lwd_cloud_params_received.is_set()

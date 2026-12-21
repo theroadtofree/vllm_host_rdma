@@ -38,17 +38,12 @@ def lwd_init_payload_scrambler(lwd_config: LwdConfig | None) -> None:
     scramble = lwd_config.topology.feature_ctrl.scramble
     if not scramble.enable:
         return
-    if not scramble.device_id or not scramble.custom_factor:
-        raise ValueError(
-            "[LWD] feature_ctrl.scramble.enable requires both "
-            "device_id and custom_factor"
-        )
     from .lwd_payload_scrambler import lwd_get_payload_scrambler
 
-    lwd_get_payload_scrambler(
-        device_id=scramble.device_id,
-        custom_factor=scramble.custom_factor,
-    )
+    # An unset custom_factor (None or empty) selects the scrambler's
+    # built-in default constant, so a deployment aligns without any
+    # configuration; only scramble.enable gates the feature.
+    lwd_get_payload_scrambler(custom_factor=scramble.custom_factor or "")
 
 
 class LwdDataPlane:

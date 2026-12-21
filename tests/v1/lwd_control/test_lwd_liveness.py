@@ -716,7 +716,9 @@ def test_edge_reregistration_resets_the_connection_seqno_books(
     engine._lwd_ledger.complete_seqno(CONNECTION, 3)
     engine._lwd_ledger.failed_connections.add(CONNECTION)
     engine._lwd_seen_connections.add(CONNECTION)
-    engine._lwd_handle_peer_registered(peer)
+    engine._lwd_handle_peer_registered(
+        peer, session_id="edge-session", boot_id="boot-a"
+    )
     assert engine._lwd_ledger.latest_seqnos == {}
     assert engine._lwd_ledger.pending_seqnos == {}
     assert engine._lwd_ledger.request_seqnos == {}
@@ -731,12 +733,16 @@ def test_sidecar_reset_only_runs_after_the_first_registration(
     engine, sent, peer = _cloud_registration_engine(
         monkeypatch, sidecar=True, rpc_result=[None, True, None]
     )
-    engine._lwd_handle_peer_registered(peer)
+    engine._lwd_handle_peer_registered(
+        peer, session_id="edge-session", boot_id="boot-a"
+    )
     assert engine.model_executor.calls == []
 
     engine._lwd_ledger.track_range(CONNECTION, 0, ["old-req"])
     engine._lwd_ledger.complete_seqno(CONNECTION, 0)
-    engine._lwd_handle_peer_registered(peer)
+    engine._lwd_handle_peer_registered(
+        peer, session_id="edge-session", boot_id="boot-a"
+    )
     assert engine.model_executor.calls == [("lwd_reset_peer_connection", (CONNECTION,))]
     assert engine._lwd_ledger.latest_seqnos == {}
     assert engine._lwd_ledger.pending_seqnos == {}
@@ -752,7 +758,9 @@ def test_sidecar_reset_failure_marks_the_connection_failed(
         monkeypatch, sidecar=True, rpc_result=[None]
     )
     engine._lwd_seen_connections.add(CONNECTION)
-    engine._lwd_handle_peer_registered(peer)
+    engine._lwd_handle_peer_registered(
+        peer, session_id="edge-session", boot_id="boot-a"
+    )
     assert CONNECTION in engine._lwd_ledger.failed_connections
     assert len(sent) == 1
 

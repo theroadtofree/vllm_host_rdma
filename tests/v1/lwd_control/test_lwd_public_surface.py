@@ -53,6 +53,7 @@ def test_deleted_modules_gone():
         "vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefill_notify_queue",
         "vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_assemble",
         "vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_awaiting_tracker",
+        "vllm.v1.lwd_control.control_edge_scheduler.lwd_coord_client",
         "vllm.v1.lwd_control.lwd_config",
     ]:
         assert _spec(name) is None, name

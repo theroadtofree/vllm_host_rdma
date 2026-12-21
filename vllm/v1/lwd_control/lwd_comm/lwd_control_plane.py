@@ -16,7 +16,6 @@ plane never stops the engine on its own.
 
 import threading
 import time
-import uuid
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
@@ -93,8 +92,19 @@ class LwdControlPlaneStartupError(RuntimeError):
 class LwdControlListener(Protocol):
     """Callbacks run on the IO thread; they must neither block nor raise."""
 
-    def on_peer_up(self, peer: LwdPeer) -> None:
-        """`peer` is registered; sending to it is now allowed."""
+    def on_peer_up(
+        self,
+        peer: LwdPeer,
+        *,
+        session_id: str,
+        boot_id: str,
+    ) -> None:
+        """`peer` is registered; sending to it is now allowed.
+
+        The generation pair arrives with the registration: `session_id`
+        is the edge engine process's own generation (read from its spec),
+        `boot_id` the registered cloud's (from the wire: the hello for a
+        cloud, the accept for an edge)."""
 
     def on_message(self, peer: LwdPeer, payload: bytes) -> None:
         """A business payload from `peer`, in the order it was sent."""
@@ -154,6 +164,9 @@ class LwdCloudControlPlaneSpec(LwdControlPlaneSpec):
     """Endpoint the cloud listens on, e.g. "tcp://0.0.0.0:5550"."""
     expected_edge_ids: tuple[int | str, ...] = ()
     """Static allowlist; named clouds instead require explicit PREPARE sessions."""
+    boot_id: str = ""
+    """This cloud engine process's generation, wired in by the engine;
+    stamped into every accept."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -163,6 +176,9 @@ class LwdEdgeControlPlaneSpec(LwdControlPlaneSpec):
     connection_ids: tuple[LwdConnectionId, ...] = ()
     cloud_dp_sizes: tuple[int, ...] = ()
     """DP size of each remote cloud, not the total number of connections."""
+    session_id: str = ""
+    """This edge engine process's generation, wired in by the engine;
+    carried in every hello."""
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -595,10 +611,10 @@ class LwdControlPlane(ABC):
             "[LWD][control-plane] %s: peer %s down: %s", self._label, peer, reason
         )
 
-    def _register_peer(self, peer: LwdPeer) -> None:
+    def _register_peer(self, peer: LwdPeer, *, session_id: str, boot_id: str) -> None:
         self._registered_peers.add(peer)
         assert self._listener is not None
-        self._listener.on_peer_up(peer)
+        self._listener.on_peer_up(peer, session_id=session_id, boot_id=boot_id)
 
     def _on_io_crash(self, reason: str) -> None:
         self._registered_peers.clear()
@@ -668,7 +684,8 @@ class LwdEdgeControlPlane(LwdControlPlane):
             for index, connection_id in enumerate(self._connection_ids)
             if connection_id is not None
         }
-        self._session_id = uuid.uuid4().hex
+        self._session_id = spec.session_id
+        # Each DEALER registers with one explicit (edge, cloud, engine) link.
         self._handshakes: dict[LwdConnectionId, LwdEdgeHandshake] = {
             connection_id: LwdEdgeHandshake(
                 LwdLinkHello(
@@ -984,11 +1001,16 @@ class LwdEdgeControlPlane(LwdControlPlane):
                 else:
                     self._fail_handshake(str(e))
                 return
-        self._register_settled_peers()
+        if isinstance(msg, LwdLinkAccept):
+            # A handshake only settles on its own accept, and each accept
+            # settles at most one, so the accept's boot_id is exactly the
+            # newly registered cloud's generation. A repeated accept (cloud
+            # reconnect) re-registers nothing: the peer is already up.
+            self._register_settled_peers(msg.boot_id)
         if all(h.completed for h in self._handshakes.values()):
             self._settled.set()
 
-    def _register_settled_peers(self) -> None:
+    def _register_settled_peers(self, boot_id: str) -> None:
         for handshake in self._handshakes.values():
             cloud = handshake.cloud
             if cloud is None or cloud in self._registered_peers:
@@ -999,7 +1021,13 @@ class LwdEdgeControlPlane(LwdControlPlane):
                 cloud,
                 handshake.hello.session_id,
             )
-            self._register_peer(cloud)
+            # The pair must carry the session this connection's hello
+            # actually sent: the cloud registers the same value from that
+            # hello, and only a dynamic link's hello carries its per-cloud
+            # session instead of the engine's own.
+            self._register_peer(
+                cloud, session_id=handshake.hello.session_id, boot_id=boot_id
+            )
 
     def _fail_handshake(self, reason: str) -> None:
         lwd_logger.error(
@@ -1082,11 +1110,13 @@ class LwdCloudControlPlane(LwdControlPlane):
 
     def __init__(self, spec: LwdCloudControlPlaneSpec) -> None:
         super().__init__(spec, spec.bind_endpoint)
+        self._boot_id = spec.boot_id
         self._state_lock = threading.RLock()
         self._handshake = LwdCloudHandshake(
             spec.instance_id,
             spec.dp_rank,
             spec.dp_size,
+            spec.boot_id,
             spec.expected_edge_ids,
             spec.runner_kind,
         )
@@ -1136,7 +1166,13 @@ class LwdCloudControlPlane(LwdControlPlane):
                     decision.registered,
                     msg.session_id,
                 )
-                self._register_peer(decision.registered)
+                # The edge's generation is read from the hello; this cloud's
+                # own boot_id comes from the spec, not the wire.
+                self._register_peer(
+                    decision.registered,
+                    session_id=msg.session_id,
+                    boot_id=self._boot_id,
+                )
         self._reply(transport, identity, decision)
 
     def _reply(

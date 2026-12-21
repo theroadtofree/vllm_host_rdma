@@ -36,7 +36,7 @@ class _Recorder:
         self.payloads: list = []
         self.fatal: list[str] = []
 
-    def on_peer_up(self, peer) -> None:
+    def on_peer_up(self, peer, *, session_id: str, boot_id: str) -> None:
         self.peers.append(peer)
 
     def on_message(self, peer, payload: bytes) -> None:

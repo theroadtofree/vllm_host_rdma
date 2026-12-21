@@ -22,12 +22,11 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_gateway_client import (
 )
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_probe_runtime import (
     LwdProbeRuntime,
-    validate_source_ip,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import lwd_instance_identity
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import LWD_SAMPLING_DEFAULTS
-from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import compute_processor_fingerprint
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import PROBE_HEADROOM_S, LwdProbeResult
+from vllm.v1.lwd_control.lwd_comm.lwd_source_addr import validate_source_ip
 
 
 @dataclass
@@ -45,7 +44,13 @@ class _LwdInflightGateway:
 class LwdGatewayActivationManager:
     """Run one gateway stream per request and bind the returned Cloud/DP."""
 
-    def __init__(self, vllm_config: Any, wakeup: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        vllm_config: Any,
+        wakeup: Callable[[], None],
+        *,
+        processor_fingerprint: bytes | None = None,
+    ) -> None:
         self._vllm_config = vllm_config
         self._wakeup = wakeup
         coordination = vllm_config.lwd_config.coordination
@@ -58,7 +63,7 @@ class LwdGatewayActivationManager:
         self._generation = 0
         self._clients: dict[tuple[str, int], LwdGatewayClient] = {}
         self._hash_sizes: dict[tuple[int | str, int], int] = {}
-        self._processor_fingerprint: bytes | None = None
+        self._processor_fingerprint = processor_fingerprint
         self._tenant_key: bytes | None = None
         # Cloud-grained liveness verdict cached from the heartbeat monitor.
         # One atomic frozenset swap; the monitor re-pushes the empty set on
@@ -89,13 +94,6 @@ class LwdGatewayActivationManager:
     def _edge_id(self, request: Any) -> int | str:
         return lwd_instance_identity(self._vllm_config.lwd_config, request.client_index)
 
-    def _fingerprint(self) -> bytes:
-        if self._processor_fingerprint is None:
-            self._processor_fingerprint = compute_processor_fingerprint(
-                self._vllm_config.model_config
-            )
-        return self._processor_fingerprint
-
     def _key(self) -> bytes:
         if self._tenant_key is None:
             path = self._vllm_config.lwd_config.coordination.tenant_key_file
@@ -119,7 +117,7 @@ class LwdGatewayActivationManager:
             self._key(),
             consumer_id=coordination.consumer_id,
             connect_timeout=lwd_config.topology.gateway.connect_timeout,
-            processor_fingerprint=self._fingerprint(),
+            processor_fingerprint=self._processor_fingerprint,
             probe_timeout=coordination.probe_timeout,
         )
         self._clients[key] = client

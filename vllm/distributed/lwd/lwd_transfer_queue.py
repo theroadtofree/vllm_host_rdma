@@ -37,6 +37,7 @@ def lwd_scramble_seed_for(request: LwdTransferRequest) -> int | None:
     if not lwd_payload_scrambler_initialized():
         return None
     return lwd_get_payload_scrambler().seed_for(
+        connection=request.connection,
         channel=request.channel.value,
         seqno=request.seqno,
         num_elements=request.num_elements,

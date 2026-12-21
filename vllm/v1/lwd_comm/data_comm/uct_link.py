@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import struct
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -167,6 +168,47 @@ class UctQos:
 
     traffic_class: int | None = None
     sl: int | None = None
+
+
+# --------------------------------------------------------------------- #
+# Device-address source extraction for callers without a UCT iface     #
+# --------------------------------------------------------------------- #
+_DEV_ADDR_IP_LOCK = threading.Lock()
+_DEV_ADDR_IP_CACHE: dict[tuple[str, str], str | None] = {}
+
+
+def dev_addr_ipv4(dev_name: str, tl_name: str = "rc_verbs") -> str | None:
+    """Source IPv4 of a device, read from a throwaway UCT iface's device
+    address -- the public-API path to the GID UCX itself selected (the
+    bytes uct_iface_get_device_address returns are parsed by
+    uct._dev_addr_ipv4 as [flags][selected GID]).
+
+    Meant for the UCP backend, which owns no UCT iface handles: GID
+    selection is deterministic (same device + env + the same
+    uct_ib_device_select_gid rules), so the throwaway iface's selected
+    GID equals the ones inside libucp's ifaces. The iface (eps/QPs
+    included) lives only for this address read and is never connected;
+    the shared discovery md is NOT closed here (UctLink.close knows it).
+    The result is cached per (dev, tl) -- devices are static, and UCP
+    link rebuilds must not reopen an iface on every reconnect. None on
+    anything un-derivable (no libuct, no RoCE/v4 GID): the caller falls
+    back to the sysfs derivation.
+    """
+    with _DEV_ADDR_IP_LOCK:
+        key = (dev_name, tl_name)
+        if key in _DEV_ADDR_IP_CACHE:
+            return _DEV_ADDR_IP_CACHE[key]
+        ip: str | None = None
+        try:
+            link = UctLink(dev_name, tl_name)
+            try:
+                ip = _u._dev_addr_ipv4(bytes(link._dev_addr))
+            finally:
+                link.close()
+        except Exception:
+            ip = None
+        _DEV_ADDR_IP_CACHE[key] = ip
+        return ip
 
 
 class UctLink:

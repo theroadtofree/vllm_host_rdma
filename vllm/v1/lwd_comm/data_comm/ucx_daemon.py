@@ -93,6 +93,8 @@ class _Session:
             pool_staging=bool(req.get("pool_staging", False)),
             traffic_class=req.get("traffic_class"),
             sl=req.get("sl"),
+            bind_host=req.get("bind_host", ""),
+            dp_addr=req.get("dp_addr", ""),
         )
         self._block_bytes = max(1, int(cfg.block_mb)) << 20
         # Send direction: engine D2H lands in staging blocks. Recv direction:

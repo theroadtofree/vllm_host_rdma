@@ -66,9 +66,16 @@ _LWD_TOPOLOGY_RELOAD_TICK = _LwdTopologyReloadTick()
 
 @dataclass(frozen=True)
 class _LwdPeerUp:
-    """`WAKEUP` payload: `peer` completed the control plane handshake."""
+    """`WAKEUP` payload: `peer` completed the control plane handshake.
+
+    The generation pair travels with it so the engine thread registers it
+    (e.g. into the payload scrambler) without racing any request from the
+    peer: input_queue FIFO puts this wakeup before them.
+    """
 
     peer: LwdPeer
+    session_id: str
+    boot_id: str
 
 
 @dataclass(frozen=True)
@@ -84,7 +91,7 @@ class _LwdEngineListener:
     def __init__(self, engine: LwdBaseEngineCore) -> None:
         self._engine = engine
 
-    def on_peer_up(self, peer: LwdPeer) -> None:
+    def on_peer_up(self, peer: LwdPeer, *, session_id: str, boot_id: str) -> None:
         if lwd_observability.enabled:
             lwd_observability.heartbeat(
                 "control_io", progress=True, state=f"peer_up={peer}"
@@ -92,7 +99,7 @@ class _LwdEngineListener:
         # The sender belongs to the engine thread, so registration is handled
         # there; input_queue FIFO puts it before any request from `peer`.
         self._engine.input_queue.put_nowait(
-            (EngineCoreRequestType.WAKEUP, _LwdPeerUp(peer))
+            (EngineCoreRequestType.WAKEUP, _LwdPeerUp(peer, session_id, boot_id))
         )
 
     def on_message(self, peer: LwdPeer, payload: bytes) -> None:
@@ -123,9 +130,11 @@ class LwdBaseEngineCore(EngineCoreProc):
     """EngineCoreProc of an LWD edge or cloud.
 
     Subclasses declare `lwd_scheduler_cls`, injected before `super()`, which
-    builds the scheduler from `scheduler_cls` once. Upstream disables chunked
-    prefill for deployments without KV cache groups, while LWD edge chunks are
-    pure scheduling bookkeeping, so it is restored for LWD engines afterwards.
+    builds the scheduler from `scheduler_cls` once. `_lwd_prepare` also runs
+    before `super()`, i.e. pre-worker: neither the executor and its workers
+    nor the model exist yet. Upstream disables chunked prefill for
+    deployments without KV cache groups, while LWD edge chunks are pure
+    scheduling bookkeeping, so it is restored for LWD engines afterwards.
     `_lwd_assemble` then sets up the role and starts the control plane; READY
     has already reached the frontend by then.
     """
@@ -144,6 +153,7 @@ class LwdBaseEngineCore(EngineCoreProc):
         scheduler_config = vllm_config.scheduler_config
         scheduler_config.scheduler_cls = self.lwd_scheduler_cls
         chunked_prefill_wanted = scheduler_config.enable_chunked_prefill
+        self._lwd_prepare(vllm_config)
         super().__init__(*args, **kwargs)
         if not scheduler_config.enable_chunked_prefill and chunked_prefill_wanted:
             scheduler_config.enable_chunked_prefill = True
@@ -188,6 +198,9 @@ class LwdBaseEngineCore(EngineCoreProc):
                 self.lwd_config.topology.deployment.scene,
                 self.lwd_config.topology.is_host_comm,
             )
+
+    def _lwd_prepare(self, vllm_config: Any) -> None:
+        """Pre-worker role setup, before the engine and its model are built."""
 
     def _lwd_assemble(self) -> None:
         """Role setup once the engine is built, including the control plane."""
@@ -312,9 +325,11 @@ class LwdBaseEngineCore(EngineCoreProc):
             self.lwd_config.role,
         )
 
-    def _lwd_start_control_plane(self) -> LwdControlPlane:
+    def _lwd_start_control_plane(self, *, generation: str) -> LwdControlPlane:
         """Start this DP rank's control plane; the calling (engine) thread
-        owns its sender."""
+        owns its sender. `generation` is this engine process's own
+        generation (the edge's `session_id`, the cloud's `boot_id`); the
+        role engine draws it once at startup and wires it in explicitly."""
         runner_kind: LwdRunnerKind = (
             "v2" if self.vllm_config.use_v2_model_runner else "v1"
         )
@@ -326,7 +341,11 @@ class LwdBaseEngineCore(EngineCoreProc):
             )
         dp_rank = self.vllm_config.parallel_config.data_parallel_index
         plane = lwd_create_control_plane(
-            self.lwd_config, dp_rank, self._lwd_dp_size, runner_kind=runner_kind
+            self.lwd_config,
+            dp_rank,
+            self._lwd_dp_size,
+            runner_kind=runner_kind,
+            generation=generation,
         )
         self._lwd_control_plane = plane
         self._lwd_sender = plane.start(_LwdEngineListener(self))
@@ -635,8 +654,14 @@ class LwdBaseEngineCore(EngineCoreProc):
         """IO thread; must not block. True = handled, False = unknown."""
         raise NotImplementedError
 
-    def _lwd_handle_peer_registered(self, peer: LwdPeer) -> None:
-        """Engine thread: `peer` completed the handshake."""
+    def _lwd_handle_peer_registered(
+        self, peer: LwdPeer, *, session_id: str, boot_id: str
+    ) -> None:
+        """Engine thread: `peer` completed the handshake with the generation
+        pair (`session_id` = the one this connection's hello carried -- the
+        edge engine's own for static links, its per-cloud session for
+        dynamic links; `boot_id` = the cloud engine's; both already
+        exchanged on the wire)."""
 
     def _lwd_on_control_io_tick(self) -> None:
         """Control-plane IO thread, ~100ms cadence: the plane's periodic
@@ -661,7 +686,9 @@ class LwdBaseEngineCore(EngineCoreProc):
         if request_type == EngineCoreRequestType.WAKEUP and isinstance(
             request, _LwdPeerUp
         ):
-            self._lwd_handle_peer_registered(request.peer)
+            self._lwd_handle_peer_registered(
+                request.peer, session_id=request.session_id, boot_id=request.boot_id
+            )
         elif request_type == EngineCoreRequestType.EXECUTOR_FAILED and isinstance(
             request, _LwdControlPlaneFailed
         ):

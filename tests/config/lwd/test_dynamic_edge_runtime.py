@@ -145,7 +145,6 @@ def test_adapter_waits_for_engine_idle_then_removes_host_control_and_probes() ->
     engine._lwd_serviceable_connections.add(("cloud-a", 0))
     engine._lwd_draining_connections = set()
     engine._lwd_clouds = {real_id: object()}
-    engine._lwd_coord_clients = {}
     engine._lwd_probe_manager = SimpleNamespace(unregistered=[])
     engine._lwd_probe_manager.unregister_connection = (
         engine._lwd_probe_manager.unregistered.append

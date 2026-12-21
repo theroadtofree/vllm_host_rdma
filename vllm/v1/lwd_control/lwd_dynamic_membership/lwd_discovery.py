@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import threading
 import time
+import urllib.request
 import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
@@ -100,9 +102,41 @@ class LwdCloudScanner:
         return descriptor
 
 
-def lwd_get_json(addr: str, port: int, path: str, timeout: float) -> Mapping[str, Any]:
+class _SourceAddressHTTPHandler(urllib.request.HTTPHandler):
+    """HTTP handler whose connections bind the source address before
+    connect (http.client HTTPConnection(source_address=...)) — the
+    control-plane twin of libzmq's 'tcp://src:0;dst:port' connect syntax:
+    under source-based policy routing the route lookup then carries this
+    address instead of matching main's default route."""
+
+    def __init__(self, source_address: str) -> None:
+        super().__init__()
+        self._source_address = source_address
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        def connect(host: str, **kwargs: Any) -> http.client.HTTPConnection:
+            kwargs["source_address"] = (self._source_address, 0)
+            return http.client.HTTPConnection(host, **kwargs)
+
+        return self.do_open(connect, req)
+
+
+def _source_bound_open(source_address: str) -> Callable[..., Any]:
+    """``urlopen`` drop-in whose HTTP connections bind ``source_address``."""
+    return urllib.request.build_opener(_SourceAddressHTTPHandler(source_address)).open
+
+
+def lwd_get_json(
+    addr: str,
+    port: int,
+    path: str,
+    timeout: float,
+    *,
+    source_addr: str | None = None,
+) -> Mapping[str, Any]:
     host = f"[{addr}]" if ":" in addr else addr
-    with urlopen(f"http://{host}:{port}{path}", timeout=timeout) as response:
+    open_url = urlopen if source_addr is None else _source_bound_open(source_addr)
+    with open_url(f"http://{host}:{port}{path}", timeout=timeout) as response:
         payload = json.load(response)
     if not isinstance(payload, dict):
         raise ValueError("[LWD] membership response must be a JSON object")
@@ -110,7 +144,13 @@ def lwd_get_json(addr: str, port: int, path: str, timeout: float) -> Mapping[str
 
 
 def lwd_post_json(
-    addr: str, port: int, path: str, payload: Mapping[str, Any], timeout: float
+    addr: str,
+    port: int,
+    path: str,
+    payload: Mapping[str, Any],
+    timeout: float,
+    *,
+    source_addr: str | None = None,
 ) -> Mapping[str, Any]:
     host = f"[{addr}]" if ":" in addr else addr
     request = Request(
@@ -119,7 +159,8 @@ def lwd_post_json(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urlopen(request, timeout=timeout) as response:
+    open_url = urlopen if source_addr is None else _source_bound_open(source_addr)
+    with open_url(request, timeout=timeout) as response:
         result = json.load(response)
     if not isinstance(result, dict):
         raise ValueError("[LWD] membership response must be a JSON object")

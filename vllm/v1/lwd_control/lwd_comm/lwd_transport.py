@@ -19,8 +19,9 @@ from typing import ClassVar
 import zmq
 
 from vllm.lwd_logger import lwd_logger as logger
-from vllm.utils.network_utils import is_valid_ipv6_address, split_zmq_path
+from vllm.utils.network_utils import is_valid_ipv6_address
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdFrameKind
+from vllm.v1.lwd_control.lwd_comm.lwd_zmq_path import split_lwd_zmq_path
 
 # TCP keepalive drops an idle link to a vanished host in about
 # IDLE + INTVL * CNT seconds (~2 min) instead of the OS default (often 2 h).
@@ -102,7 +103,7 @@ class LwdControlTransport(ABC):
             sock.setsockopt(zmq.TCP_KEEPALIVE_INTVL, _LWD_TCP_KEEPALIVE_INTVL_S)
             sock.setsockopt(zmq.TCP_KEEPALIVE_CNT, _LWD_TCP_KEEPALIVE_CNT)
             lwd_apply_ctrl_qos(sock, ctrl_tos)
-            _, host, _ = split_zmq_path(self.endpoint)
+            _, host, _ = split_lwd_zmq_path(self.endpoint)
             if is_valid_ipv6_address(host):
                 sock.setsockopt(zmq.IPV6, 1)
             self._configure(sock)
@@ -263,7 +264,7 @@ class LwdEdgeTransport(LwdControlTransport):
             link.setsockopt(zmq.TCP_KEEPALIVE_INTVL, _LWD_TCP_KEEPALIVE_INTVL_S)
             link.setsockopt(zmq.TCP_KEEPALIVE_CNT, _LWD_TCP_KEEPALIVE_CNT)
             lwd_apply_ctrl_qos(link, self._ctrl_tos)
-            _, host, _ = split_zmq_path(endpoint)
+            _, host, _ = split_lwd_zmq_path(endpoint)
             if is_valid_ipv6_address(host):
                 link.setsockopt(zmq.IPV6, 1)
             link.setsockopt(zmq.IDENTITY, identity)

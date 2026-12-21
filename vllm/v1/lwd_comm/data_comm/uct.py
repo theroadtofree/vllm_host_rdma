@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import ctypes
 import os
+import socket
+import struct
 import threading
 
 import regex as re
@@ -65,7 +67,7 @@ _ucs = _load("libucs.so")
 # WHICH uct.py revision is actually running on the machine (rev 3 adds
 # UCX_NET_DEVICES-aware device selection and serialized one-shot
 # discovery; a log without this line means an older file is in place)
-_REV = "2026-12-10 rev18 (slot-view delivery, lease-deferred ACK)"
+_REV = "2026-12-18 rev21 (dp.addr vs device-derived source mismatch watchdog)"
 
 _rev_logged = False
 
@@ -885,6 +887,150 @@ def _dev_matches(resource_dev: str, want: str) -> bool:
     if r_dev != w_dev:
         return False
     return not w_port or not r_port or r_port == w_port
+
+
+# --------------------------------------------------------------------- #
+# Source-IP derivation for the handshake TCP (source-policy routing)    #
+# --------------------------------------------------------------------- #
+# The handshake TCP connects unbound, so the kernel resolves the route
+# with an unspecified source: a "from <ip>" rule (ip rule) never matches
+# and the lookup lands on main's default route -- the handshake exits
+# the wrong NIC while the RDMA data plane (whose GID/neighbor lookups
+# carry the device's own source IP) rides the custom table. Binding the
+# socket to the selected device's source IP makes the connect lookup
+# carry that address, so one device choice (UCX_NET_DEVICES / dev_name)
+# drives the egress of BOTH planes.
+
+# Linux SIOCGIFADDR (asm-generic/sockios.h): uniform on x86/arm/aarch64;
+# alpha/mips/ppc/sparc use different values, non-Linux POSIX (macOS/BSD)
+# too -- every mismatch fails the ioctl and degrades to None.
+_SIOCGIFADDR = 0x8915
+_IFNAMSIZ = 16  # Linux interface-name limit including NUL
+_SIN_ADDR_OFF = 20  # ifr_name[16] + sin_family(2) + sin_port(2)
+
+# uct_ib_address_t wire constants (vendored UCX 1.22, ib_device.h:115-153
+# / ib_iface.c:433-446): [flags(1B)][selected GID(16B)][optional tail].
+# NOT a stable ABI -- re-verify against the vendored tree on a UCX
+# upgrade (this layout doubles as the UHC3 handshake wire format, so a
+# mismatch breaks the link loudly, not silently).
+_IB_ADDR_FLAG_LINK_LAYER_ETH = 0x08  # UCS_BIT(3)
+_IB_ADDR_HDR_LEN = 1  # the flags byte
+_GID_LEN = 16
+# ::ffff:0:0/96 -- the RFC 4291 IPv4-mapped prefix.
+_V4_MAPPED_PREFIX = bytes(10) + b"\xff\xff"
+
+
+def _ifaddr_ipv4(if_name: str) -> str | None:
+    """First IPv4 address of a netdev (SIOCGIFADDR ioctl); None on any
+    failure (no IPv4 on the interface, non-Linux platform)."""
+    try:
+        import fcntl  # POSIX-only: lazy so the module imports anywhere
+    except ImportError:
+        return None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            packed = fcntl.ioctl(
+                s.fileno(),
+                _SIOCGIFADDR,
+                struct.pack("256s", if_name[: _IFNAMSIZ - 1].encode()),
+            )
+        finally:
+            s.close()
+        return socket.inet_ntoa(packed[_SIN_ADDR_OFF : _SIN_ADDR_OFF + 4])
+    except OSError:
+        return None
+
+
+def _dev_to_bind_ip(dev_name: str) -> str | None:
+    """RDMA resource name ("dev" or "dev:port") -> the source IPv4 the
+    device's RDMA traffic uses, by the same sysfs chain UCX itself walks
+    (ib_device.h UCT_IB_DEVICE_SYSFS_GID_NDEV_FMT): each GID's ndevs file
+    names the netdev behind that GID (a bond's GID names the bond
+    device), and that netdev's IPv4 is the address the QP GRH carries.
+    Binding the handshake TCP to it keeps TCP and RDMA on the same
+    egress under source-based policy routing. None = nothing derivable
+    (bare IB device, unreadable sysfs, no IPv4): the caller skips the
+    bind and keeps kernel routing.
+    """
+    base, _, port = dev_name.partition(":")
+    ndev_dir = f"/sys/class/infiniband/{base}/ports/{port or '1'}/gid_attrs/ndevs"
+    try:
+        gids = sorted((g for g in os.listdir(ndev_dir) if g.isdigit()), key=int)
+    except OSError:
+        return None
+    for gid in gids:
+        try:
+            with open(f"{ndev_dir}/{gid}", encoding="ascii", errors="replace") as f:
+                ndev = f.read().strip()
+        except OSError:
+            continue
+        if ndev:
+            ip = _ifaddr_ipv4(ndev)
+            if ip:
+                return ip
+    return None
+
+
+def _dev_addr_ipv4(dev_addr: bytes) -> str | None:
+    """UCT device-address bytes -> the source IPv4 UCX actually selected.
+
+    The bytes are uct_iface_get_device_address output -- uct_ib_address_t
+    (ib_device.h:138, packed by ib_iface.c:433): [flags(1B)][selected GID
+    (16B)][optional path_mtu/gid_index/pkey]. flags bit3 = Ethernet link
+    layer, bit4 = RoCE IPv6; the GID is the one uct_ib_device_select_gid
+    picked for this iface, so a v4-mapped GID's low 32 bits ARE the RDMA
+    source -- byte-exact on multi-IP netdevs too, unlike the sysfs
+    first-IPv4 derivation. None = nothing derivable (IB link layer,
+    IPv6/link-local GID, short buffer): the caller falls back to sysfs.
+    """
+    hdr = _IB_ADDR_HDR_LEN
+    if len(dev_addr) < hdr + _GID_LEN or not (
+        dev_addr[0] & _IB_ADDR_FLAG_LINK_LAYER_ETH
+    ):
+        return None
+    gid = dev_addr[hdr : hdr + _GID_LEN]
+    if not gid.startswith(_V4_MAPPED_PREFIX):
+        return None  # not IPv4-mapped (link-local fe80::, IB, real IPv6)
+    return ".".join(str(b) for b in gid[len(_V4_MAPPED_PREFIX) :])
+
+
+# Warned (bind_ip, dp_addr) pairs: links rebuild on reconnect and the
+# mismatch would re-print on every rebuild otherwise. Plain set: the
+# idempotent add is GIL-atomic, and a duplicate warning is harmless.
+_SOURCE_MISMATCH_WARNED: set[tuple[str, str]] = set()
+
+
+def warn_source_mismatch(bind_ip: str, dp_addr: str, dev_name: str) -> None:
+    """Mismatch watchdog: the device-derived handshake source vs the yaml
+    ``edges.dp[].addr``.
+
+    In the typical deployment they are the same address, so a mismatch
+    means source-policy routing keyed on the yaml address (ip rule from
+    <dp.addr>) will not match the real egress -- a silent misroute.
+
+    Logged at WARNING through the STANDARD vllm logger (VLLM_LOGGING_
+    LEVEL, default INFO shows it), NOT through lwd_logger: that channel
+    is a debug knob whose default level is disable, which would swallow
+    the warning in every default deployment. Logged once per (bind_ip,
+    dp_addr) pair (links rebuild on reconnect); an empty dp_addr (unset
+    -- embedded callers, older daemons) skips the check.
+    """
+    if not dp_addr or bind_ip == dp_addr:
+        return
+    key = (bind_ip, dp_addr)
+    if key in _SOURCE_MISMATCH_WARNED:
+        return
+    _SOURCE_MISMATCH_WARNED.add(key)
+    logger.warning(
+        "[LWD] data-plane handshake source %s (derived from device %r) "
+        "differs from edges.dp[].addr %r: source-policy routing keyed on "
+        "the yaml address will not match the actual egress -- align them, "
+        "or pin the source explicitly (bind_host / UCX_NET_DEVICES).",
+        bind_ip,
+        dev_name,
+        dp_addr,
+    )
 
 
 def uct_find_resource(dev_name: str, tl_name: str) -> dict:

@@ -314,7 +314,6 @@ def test_admit_marks_usage_drain_only_after_request_notify() -> None:
     request = SimpleNamespace(request_id="r", lwd_prefix_nonce=7)
     engine = object.__new__(LwdEdgeEngineCore)
     engine.scheduler = SimpleNamespace(lwd_admit_request=Mock(return_value=connection))
-    engine._lwd_coord_clients = {}
     engine._lwd_notify_request = lambda _dp, _request: calls.append("notify")
     engine._lwd_probe_manager = Mock()
     engine._lwd_probe_manager.mark_admitted.side_effect = lambda _rid, _nonce: (
@@ -334,7 +333,6 @@ def test_admit_validation_failure_cancels_unadmitted_usage_drain() -> None:
         lwd_admit_request=Mock(side_effect=ValueError("invalid request")),
         lwd_edge_cancel_admission=Mock(),
     )
-    engine._lwd_coord_clients = {}
     engine._lwd_notify_request = Mock()
     engine._lwd_probe_manager = Mock()
 
@@ -355,7 +353,6 @@ def test_admit_failure_cancels_unadmitted_usage_drain() -> None:
         lwd_admit_request=Mock(return_value=connection),
         lwd_edge_cancel_admission=Mock(),
     )
-    engine._lwd_coord_clients = {}
     engine._lwd_notify_request = Mock(side_effect=RuntimeError("notify failed"))
     engine._lwd_probe_manager = Mock()
 

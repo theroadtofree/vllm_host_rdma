@@ -6,43 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import ipaddress
-import socket
 import threading
 from collections.abc import Coroutine
 from concurrent.futures import Future
 from typing import Any
 
 import aiohttp
-
-
-def validate_source_ip(value: str | None) -> str | None:
-    """Fail fast on a coordination.source_ip the edge cannot actually use.
-
-    A malformed address, or one no local interface owns, must abort engine
-    startup instead of surfacing as probe cooldowns on the first request.
-    The unbound UDP socket proves local assignment without sending traffic.
-    """
-    if value is None:
-        return None
-    try:
-        address = ipaddress.ip_address(value)
-    except ValueError as exc:
-        raise ValueError(
-            f"[LWD] coordination.source_ip {value!r} is not a valid IP address"
-        ) from exc
-    family = socket.AF_INET if address.version == 4 else socket.AF_INET6
-    sock = socket.socket(family, socket.SOCK_DGRAM)
-    try:
-        sock.bind((value, 0))
-    except OSError as exc:
-        raise ValueError(
-            f"[LWD] coordination.source_ip {value} is not assigned to any "
-            "local interface; edge HTTP coordination cannot use it"
-        ) from exc
-    finally:
-        sock.close()
-    return value
 
 
 class LwdProbeRuntime:

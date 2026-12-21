@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Build the control plane of one DP rank from `VllmConfig.lwd_config`.
+"""Build the control plane of one DP rank from `VllmConfig.lwd_config`
+plus the engine's per-process generation.
 
 Every cloud DP rank binds its topology `ctrl_port` on all interfaces. One
 edge process serves every DP connection of its instance: the edge plane of
@@ -17,6 +18,8 @@ from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
     LwdEdgeControlPlaneSpec,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdRunnerKind
+from vllm.v1.lwd_control.lwd_comm.lwd_source_addr import lwd_ctrl_dp_source
+from vllm.v1.lwd_control.lwd_comm.lwd_zmq_path import make_lwd_zmq_path
 
 # The topology address may be unreachable from inside the host (NAT,
 # containers), so the cloud binds every interface of the address family.
@@ -29,6 +32,8 @@ def lwd_create_control_plane(
     dp_rank: int,
     dp_size: int,
     runner_kind: LwdRunnerKind = "v1",
+    *,
+    generation: str,
 ) -> LwdControlPlane:
     """Create, not start, the control plane of this engine's DP rank.
 
@@ -39,19 +44,30 @@ def lwd_create_control_plane(
             `ParallelConfig.data_parallel_size` to 1 before the engine is
             built, so read it before that.
         runner_kind: Model runner generation shared by the edge and cloud.
+        generation: This engine process's per-start generation -- the
+            edge's `session_id`, the cloud's `boot_id` -- an engine
+            instance attribute wired in explicitly. It is never parsed
+            from YAML and never carried on `LwdConfig`; the spec (hence
+            every hello/accept) is its only path into the plane.
 
     Raises:
         ValueError: `dp_size` or `dp_rank` does not match the topology or
             the role.
+        ValueError: `generation` is empty.
 
     """
+    if not generation:
+        raise ValueError(
+            "[LWD] the engine must wire its per-process generation into "
+            "the control plane, got an empty one"
+        )
     _lwd_validate_dp(lwd_config, dp_rank, dp_size)
     if lwd_config.role == "cloud":
         return LwdCloudControlPlane(
-            _lwd_cloud_spec(lwd_config, dp_rank, dp_size, runner_kind)
+            _lwd_cloud_spec(lwd_config, dp_rank, dp_size, runner_kind, generation)
         )
     return LwdEdgeControlPlane(
-        _lwd_edge_spec(lwd_config, dp_rank, dp_size, runner_kind)
+        _lwd_edge_spec(lwd_config, dp_rank, dp_size, runner_kind, generation)
     )
 
 
@@ -103,6 +119,7 @@ def _lwd_cloud_spec(
     dp_rank: int,
     dp_size: int,
     runner_kind: LwdRunnerKind,
+    generation: str,
 ) -> LwdCloudControlPlaneSpec:
     local = lwd_config.instance.dp[dp_rank]
     assert local.ctrl_port is not None, "topology requires ctrl_port on clouds"
@@ -125,6 +142,9 @@ def _lwd_cloud_spec(
                 if c.connection_id.dp_idx == dp_rank
             )
         ),
+        # This cloud engine process's generation, wired in by the engine
+        # (a fresh value per start) and advertised in every accept.
+        boot_id=generation,
         runner_kind=runner_kind,
     )
 
@@ -134,11 +154,16 @@ def _lwd_edge_spec(
     dp_rank: int,
     dp_size: int,
     runner_kind: LwdRunnerKind,
+    generation: str,
 ) -> LwdEdgeControlPlaneSpec:
     """Endpoints of the cloud DP ranks this edge engine connects to.
 
     One edge process serves every DP connection of its instance: link i
-    connects to the cloud DP rank of DP index i.
+    connects to the cloud DP rank of DP index i. Each endpoint embeds
+    ITS OWN edge DP's addr as the source (libzmq 'tcp://src:0;dst:port'
+    connect syntax) — host comm does not force one edge's DPs onto a
+    single addr, so a multi-NIC edge pairs each DP through its own
+    egress; None keeps the kernel-chosen source.
     """
     connections = sorted(lwd_config.connections, key=lambda c: c.connection_id)
     cloud_dp_sizes = {cloud.id: len(cloud.dp) for cloud in lwd_config.topology.clouds}
@@ -151,7 +176,12 @@ def _lwd_edge_spec(
         dp_rank=dp_rank,
         dp_size=dp_size,
         cloud_endpoints=tuple(
-            make_zmq_path("tcp", c.cloud.addr, c.cloud.ctrl_port)
+            make_lwd_zmq_path(
+                "tcp",
+                c.cloud.addr,
+                c.cloud.ctrl_port,
+                source_addr=lwd_ctrl_dp_source(c.edge.addr),
+            )
             for c in connections
             if c.cloud.ctrl_port is not None
         ),
@@ -162,4 +192,7 @@ def _lwd_edge_spec(
         config=lwd_config.topology.control_plane,
         runner_kind=runner_kind,
         ctrl_tos=lwd_ctrl_tos(lwd_config),
+        # This edge engine process's generation, wired in by the engine
+        # (a fresh value per start) and carried in every hello.
+        session_id=generation,
     )

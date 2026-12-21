@@ -21,52 +21,77 @@
 The intermediate activations a split model ships between the edge and the
 cloud are the model's *real* hidden states -- not statistics, indices or
 metadata -- so they must not sit on the wire as directly readable bf16/fp16.
-Both peers derive the same seed from the same five factors and apply the
+Both peers derive the same seed from the same six factors and apply the
 inverse transform, so the seed itself never crosses the node boundary.
 
-This module is deliberately a **leaf**: it reads no configuration, imports
-nothing from this project, and only ``hashlib`` from the stdlib (``torch`` is
-imported lazily, so the seed path works without it).  There is exactly one
-public class with three methods, used at four call sites by the caller:
+Factor set (v4, order frozen):
 
-    1. construction        -- the two static factors (read from config by the
-                              caller) are bound here;
-    2. ``seed_for``        -- the three per-flight factors -> one 64-bit seed;
-    3. ``scramble``        -- before the payload is sent;
-    4. ``descramble``      -- after it is received, before it is consumed.
+* ``custom_factor`` -- deployment-level string from the shared topology;
+  an unset / empty value falls back to the built-in default constant, so
+  both peers align without any configuration.  A deployment that needs a
+  secret here distributes it out of band (mounted file, not git) -- with
+  the default constant the factor contributes identity, not secrecy.
+* ``session_edge`` / ``boot_cloud`` -- the edge / cloud process
+  generations, registered per connection after the control-plane
+  handshake via :func:`lwd_register_scramble_peer`.  They isolate pairs
+  from each other in multi-edge / multi-cloud families and rotate the
+  mask automatically on either side's restart.
+* ``channel`` / ``seqno`` / ``num_elements`` -- the per-flight factors.
 
-Scope note: the factors are largely public and travel on the control plane, so
-this is transport-state obfuscation, **not** cryptography -- anyone who knows
-the factors can recompute the seed, and the operator only uses the low 16 bits
-of it.  See ``blog-repo/vllm/加扰与解扰-设计.md``.
+This module is deliberately a **leaf**: it reads no configuration, and
+besides ``vllm.lwd_logger`` only ``hashlib`` / ``threading`` from the
+stdlib (``torch`` is imported lazily, so the seed path works without it).
+The single public class binds ``custom_factor``
+once at construction and keeps a lock-protected per-connection registry
+of ``(session_id, boot_id)`` generation pairs; :meth:`seed_for` looks the
+connection up and raises :class:`LwdScramblePeerUnregisteredError` for an
+unregistered one.  The gate is deliberate: a seed derived from missing
+factors would match nothing on the peer and the payload would arrive as
+silent garbage (bf16 has no CRC), so an unregistered flight -- a wiring
+bug -- must fail loudly instead.
+
+Scope note: the factors are largely public and travel on the control plane,
+so this is transport-state obfuscation, **not** cryptography -- anyone who
+knows the factors can recompute the seed, and the operator only uses the
+low 16 bits of it.  See ``docs/design/LWD边云载荷加解扰：全动态因子方案.md``.
 """
-
-# TODO(lwd): bring the design doc referenced above into the repository; it
-# lives outside it.
 
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+import threading
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Protocol
+
+from vllm.lwd_logger import lwd_logger
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, keeps import weight at zero
     from torch import Tensor
 
 __all__ = [
     "LwdPayloadScrambler",
+    "LwdScramblePeerKey",
+    "LwdScramblePeerUnregisteredError",
     "lwd_get_payload_scrambler",
     "lwd_payload_scrambler_initialized",
+    "lwd_register_scramble_peer",
 ]
 
 # Domain separator: bump the version suffix on any factor-set / canonical-form
-# / order change.  A bump makes two peers running different versions derive
-# different seeds loudly instead of silently deriving the wrong one.
-_LWD_KDF_DOMAIN = b"vllm-ascend/payload-scramble/v3"
+# / order change (and on changing the default custom_factor constant).  A bump
+# makes two peers running different versions derive different seeds loudly
+# instead of silently deriving the wrong one.
+_LWD_KDF_DOMAIN = b"vllm-ascend/payload-scramble/v4"
 _LWD_FIELD_SEPARATOR = b"\x1f"  # unit separator between factor fields
 _LWD_SEED_PERSON = b"ec-scr01"
 _LWD_SEED_BYTES = 8  # seed width (64 bit)
 _LWD_MASK16 = 0xFFFF  # the operator only uses the low 16 bits of the seed
+
+# Versioned default for an unset custom_factor.  Public by design: with it,
+# the factor contributes deployment identity, never secrecy -- security rests
+# on the session/boot generations.  Changing the value requires a KDF domain
+# bump so both peers rotate together.
+_LWD_DEFAULT_CUSTOM_FACTOR = "lwd-dft01"
 
 _LWD_FALLBACK_NONNEG_INT = -1
 
@@ -81,7 +106,7 @@ _LWD_FALLBACK_NONNEG_INT = -1
 def _lwd_canonical_str(v: str | None) -> str:
     """String factor: strip surrounding whitespace, keep everything else.
 
-    The static factors usually come from a config or a mounted file, and a
+    The factors usually come from a config or a mounted file, and a
     trailing newline / CRLF / stray spaces would otherwise differ byte-wise
     between peers.  No case folding: contents must match byte for byte.
 
@@ -111,26 +136,43 @@ def _lwd_canonical_nonneg_int(v: Any) -> int:
 # ---------------------------------------------------------------------------
 
 
+class LwdScramblePeerKey(Protocol):
+    """Structural stand-in for the data-plane connection triple.
+
+    The scrambler is a leaf module and must not import the project's
+    ``ConnectionId``; any hashable object exposing the same three
+    attributes (``LwdConnectionId`` does) satisfies this protocol and
+    serves as a registry key.
+    """
+
+    edge_id: int
+    cloud_id: int
+    dp_idx: int
+
+
 def _lwd_derive_seed(
     *,
-    device_id: str,
     custom_factor: str,
+    session_edge: str,
+    boot_cloud: str,
     channel: str,
     seqno: int | None,
     num_elements: int,
 ) -> int:
-    """Derive the 64-bit seed from the five canonical factors.
+    """Derive the 64-bit seed from the six canonical factors.
 
     Uses ``hashlib`` only: ``hash()`` is salted per process by
     ``PYTHONHASHSEED`` and would silently break peer alignment.  The factor
-    order is frozen and each field is ``\\x1f``-separated so contents cannot be
-    mistaken for a field boundary; reordering is a breaking change on purpose.
+    order is frozen and each field is ``\\x1f``-separated so contents cannot
+    be mistaken for a field boundary; reordering is a breaking change on
+    purpose.
     """
     h = hashlib.blake2b(digest_size=_LWD_SEED_BYTES, person=_LWD_SEED_PERSON)
     h.update(_LWD_KDF_DOMAIN)
     for part in (
-        _lwd_canonical_str(device_id),
         _lwd_canonical_str(custom_factor),
+        _lwd_canonical_str(session_edge),
+        _lwd_canonical_str(boot_cloud),
         _lwd_canonical_str(channel),
         str(_lwd_canonical_nonneg_int(seqno)),
         str(_lwd_canonical_nonneg_int(num_elements)),
@@ -214,59 +256,125 @@ def _lwd_require_scrambleable(t: Tensor, torch: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+class LwdScramblePeerUnregisteredError(RuntimeError):
+    """A flight asked for a seed on a connection whose (session, boot)
+    generation pair was never registered.
+
+    Registration happens on the control-plane handshake / heartbeat paths
+    (:func:`lwd_register_scramble_peer`); hitting this error means a wiring
+    bug put a data-plane flight before the handshake completed.  Failing
+    loudly here is the gate that keeps a seed mismatch from arriving as
+    silent payload garbage.
+    """
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LwdPayloadScrambler:
     """Scramble / descramble of one hidden-state matrix with one seed.
 
-    The two deployment-time factors are bound once at construction (the caller
-    reads them from config and passes the strings); the three per-flight
-    factors are passed per call to :meth:`seed_for`.  The instance is immutable
-    and the seed path is a pure function of the five factors, so a single
-    instance is safe to share between threads and between the virtual workers
-    of one process.
+    ``custom_factor`` is bound once at construction (the caller reads it
+    from the shared config; an unset / empty value falls back to the
+    default constant, so no fail-fast); the per-connection generation
+    pairs live in an instance registry populated by the control plane,
+    and the three per-flight factors are passed per call to
+    :meth:`seed_for`.  The class is frozen and the seed path only reads
+    the registry under its lock, so a single instance is safe to share
+    between threads and between the virtual workers of one process.
     """
 
-    #: Shared fingerprint of the **device pair** -- identical on both peers.
-    #: Not a per-machine ``machine-id`` / NPU serial, which would necessarily
-    #: differ between the two sides.
-    device_id: str
-    #: Business / licensing factor -- identical on both peers.  Prefer a
-    #: mounted file over a command line or config blob so it cannot leak into
-    #: startup logs or version control.
+    #: Deployment-level factor -- identical on both peers (either the
+    #: user-specified topology value or the built-in default constant).
+    #: Prefer a mounted file over a command line or config blob so a real
+    #: secret cannot leak into startup logs or version control.
     custom_factor: str
+
+    #: (session_id, boot_id) generation pair per connection; written by
+    #: the control-plane registration path, read by seed_for.  The frozen
+    #: dataclass immutability covers the factor, not this runtime state.
+    _peers: dict[LwdScramblePeerKey, tuple[str, str]] = field(
+        init=False, compare=False, repr=False, default_factory=dict
+    )
+    _peers_lock: threading.Lock = field(
+        init=False, compare=False, repr=False, default_factory=threading.Lock
+    )
 
     # ---------------------------------------------------------------- construction
     def __post_init__(self) -> None:
-        # Canonicalise once, at construction, so a whitespace-only factor fails
-        # here rather than silently producing a different seed than the peer.
-        object.__setattr__(self, "device_id", _lwd_canonical_str(self.device_id))
-        object.__setattr__(
-            self, "custom_factor", _lwd_canonical_str(self.custom_factor)
+        # Canonicalise once, at construction; an empty / whitespace-only
+        # value selects the default constant so both peers align without
+        # any configuration (the fallback carries no secrecy by design).
+        custom_factor = _lwd_canonical_str(self.custom_factor)
+        if not custom_factor:
+            custom_factor = _LWD_DEFAULT_CUSTOM_FACTOR
+        object.__setattr__(self, "custom_factor", custom_factor)
+
+    # ------------------------------------------------------------ registry
+    def register_peer(
+        self, connection: LwdScramblePeerKey, *, session_id: str, boot_id: str
+    ) -> None:
+        """Register / refresh one connection's generation pair.
+
+        Idempotent: repeated calls with the same pair (every heartbeat
+        sends one) stay silent; a changed pair -- the peer process
+        restarted -- rotates that connection's factors and logs at INFO.
+        """
+        pair = (
+            _lwd_canonical_str(session_id),
+            _lwd_canonical_str(boot_id),
         )
-        if not self.device_id:
-            raise ValueError("LwdPayloadScrambler: device_id must not be empty")
-        if not self.custom_factor:
-            raise ValueError("LwdPayloadScrambler: custom_factor must not be empty")
+        with self._peers_lock:
+            previous = self._peers.get(connection)
+            if previous == pair:
+                return
+            self._peers[connection] = pair
+        lwd_logger.info(
+            "[LWD][scramble] peer generation %s: connection=%s session=%s boot=%s",
+            "registered" if previous is None else "rotated",
+            connection,
+            pair[0],
+            pair[1],
+        )
 
     # ------------------------------------------------------------ derivation
-    def seed_for(self, *, channel: str, seqno: int | None, num_elements: int) -> int:
+    def seed_for(
+        self,
+        *,
+        connection: LwdScramblePeerKey,
+        channel: str,
+        seqno: int | None,
+        num_elements: int,
+    ) -> int:
         """Derive the 64-bit seed of one flight.
 
-        The three arguments belong to the LWD data plane and are identical on
+        The four arguments belong to the LWD data plane and are identical on
         both peers for a given payload, so the seed is too:
 
+        * ``connection`` -- the connection triple; its registered
+          (session, boot) generation pair feeds the identity factors.
         * ``channel`` -- the physical direction (``"lwd_up"`` / ``"lwd_down"``).
         * ``seqno`` -- that channel's request-level sequence number, which
           increments by one per flight on both peers.
         * ``num_elements`` -- the payload size in bf16 elements; HCCL P2P
           requires both ends to match it exactly.
 
-        Recomputing is cheap and deterministic: a pure function of the five
-        factors.
+        Raises:
+            LwdScramblePeerUnregisteredError: the connection has no
+                registered generation pair (a flight before the handshake
+                registered it).
+
         """
+        with self._peers_lock:
+            pair = self._peers.get(connection)
+        if pair is None:
+            raise LwdScramblePeerUnregisteredError(
+                f"connection {connection} has no registered (session, boot) "
+                "generation pair; the control-plane handshake must register "
+                "a peer before any data-plane flight on its connection"
+            )
         return _lwd_derive_seed(
-            device_id=self.device_id,
             custom_factor=self.custom_factor,
+            session_edge=pair[0],
+            boot_cloud=pair[1],
             channel=channel,
             seqno=seqno,
             num_elements=num_elements,
@@ -300,10 +408,10 @@ class LwdPayloadScrambler:
 
     # ------------------------------------------------------------ logging
     def __repr__(self) -> str:
-        """Report only whether each factor is set -- never the values."""
+        """Report only whether the factor is the default -- never the value."""
+        is_default = self.custom_factor == _LWD_DEFAULT_CUSTOM_FACTOR
         return (
-            f"LwdPayloadScrambler(device_id={'set' if self.device_id else 'unset'}, "
-            f"custom_factor={'set' if self.custom_factor else 'unset'})"
+            f"LwdPayloadScrambler(custom_factor={'default' if is_default else 'user'})"
         )
 
 
@@ -311,44 +419,35 @@ _LWD_PROCESS_SCRAMBLER: LwdPayloadScrambler | None = None
 
 
 def lwd_get_payload_scrambler(
-    *, device_id: str | None = None, custom_factor: str | None = None
+    *, custom_factor: str | None = None
 ) -> LwdPayloadScrambler:
     """Return the process-wide instance, mirroring ``lwd_get_data_plane()``.
 
-    The worker builds it once at startup (place 1 in the design doc) with the
-    two static factors; the send/recv funnels (places 3 and 4) fetch it with
-    no arguments.  Bound once per process, so a multi-worker deployment reads
-    the factor source once rather than per worker.
+    The worker builds it once at startup with the deployment-level factor
+    (an empty string selects the built-in default); the send/recv funnels
+    fetch it with no arguments.  ``custom_factor=None`` is a pure query:
+    only the first call must pass the factor explicitly.
 
-    Only ``device_id`` / ``custom_factor`` live here because they are the only
-    factors fixed for the whole process.  Do not stash ``channel`` / ``seqno``
-    here: they are per flight.
+    Only ``custom_factor`` lives here because it is the only factor fixed
+    for the whole process.  Do not stash ``channel`` / ``seqno`` here:
+    they are per flight; do not stash ``session_id`` / ``boot_id`` either:
+    they are per connection and arrive via registration.
     """
     global _LWD_PROCESS_SCRAMBLER
     if _LWD_PROCESS_SCRAMBLER is None:
-        if device_id is None or custom_factor is None:
+        if custom_factor is None:
             raise ValueError(
-                "lwd_get_payload_scrambler: the first call must pass both "
-                "device_id and custom_factor"
+                "lwd_get_payload_scrambler: the first call must pass "
+                "custom_factor (an empty string selects the default)"
             )
-        _LWD_PROCESS_SCRAMBLER = LwdPayloadScrambler(
-            device_id=device_id, custom_factor=custom_factor
-        )
-    elif device_id is not None or custom_factor is not None:
-        candidate = LwdPayloadScrambler(
-            device_id=(
-                device_id if device_id is not None else _LWD_PROCESS_SCRAMBLER.device_id
-            ),
-            custom_factor=(
-                custom_factor
-                if custom_factor is not None
-                else _LWD_PROCESS_SCRAMBLER.custom_factor
-            ),
-        )
+        _LWD_PROCESS_SCRAMBLER = LwdPayloadScrambler(custom_factor=custom_factor)
+    elif custom_factor is not None:
+        candidate = LwdPayloadScrambler(custom_factor=custom_factor)
         if candidate != _LWD_PROCESS_SCRAMBLER:
             raise ValueError(
-                "lwd_get_payload_scrambler: already initialised with different "
-                "factors; the process-wide instance is bound once"
+                "lwd_get_payload_scrambler: already initialised with a "
+                "different custom_factor; the process-wide instance is "
+                "bound once"
             )
     return _LWD_PROCESS_SCRAMBLER
 
@@ -356,3 +455,23 @@ def lwd_get_payload_scrambler(
 def lwd_payload_scrambler_initialized() -> bool:
     """True once the process-wide instance has been built (scramble is on)."""
     return _LWD_PROCESS_SCRAMBLER is not None
+
+
+def lwd_register_scramble_peer(
+    connection: LwdScramblePeerKey,
+    *,
+    session_id: str,
+    boot_id: str,
+) -> None:
+    """Register a connection's generation pair on the process-wide instance.
+
+    Called from the control-plane handshake / heartbeat paths.  A no-op
+    while the scrambler is uninitialised (scramble disabled): nothing
+    reads the registry then, and the callers must not have to know
+    whether the feature is on.
+    """
+    if _LWD_PROCESS_SCRAMBLER is None:
+        return
+    _LWD_PROCESS_SCRAMBLER.register_peer(
+        connection, session_id=session_id, boot_id=boot_id
+    )

@@ -8,7 +8,7 @@
 
 ### 1.1 按消息类逐字段说明
 
-本表覆盖 10 种业务消息和批内的 `LwdRangeItem`，一共 **81 行**。其中有 **67 个固定字段、11 个 `extra` 容器、3 个放进 `extra` 的可变字段**。`LwdRequestNotify` 有 22 个固定字段，包含 `reasoning_parser_kwargs`。
+本表覆盖 10 种业务消息和批内的 `LwdRangeItem`，一共 **80 行**。其中有 **66 个固定字段、11 个 `extra` 容器、3 个放进 `extra` 的可变字段**。`LwdRequestNotify` 有 22 个固定字段，包含 `reasoning_parser_kwargs`。
 
 - **固定**字段直接放在消息或 `item` 上。字段值可以随请求变化，字段名、类型和含义由协议约定。
 - **容器**是消息自己的 `extra` 或 `item.extra`。包里这两处都是字典，没有可变字段就放 `{}`。创建消息或 `item` 时，内存里的默认值是 `None`。
@@ -68,7 +68,6 @@
 | `LwdCloudParamsNotify` · 云 → 边 | `max_num_batched_tokens` | `int`，必填 | 固定 | 云端每步允许调度的 token 总数。边端收到配置时核对双方的值。 |
 | `LwdCloudParamsNotify` · 云 → 边 | `max_num_seqs` | `int`，必填 | 固定 | 云端每步最多一起调度多少条请求。边端收到配置时核对双方的值。 |
 | `LwdCloudParamsNotify` · 云 → 边 | `num_speculative_tokens` | `int`，必填 | 固定 | 云端公布每步最多可预猜几个 token，`0` 表示未配置推测解码。边端收到后记录到配置快照，自己的调度预算取本地配置。 |
-| `LwdCloudParamsNotify` · 云 → 边 | `dp_coordinator_addr` | `str`，`""` | 固定 | 云端 DP 协调器地址。有地址时边端创建客户端，需要时通知它启动第一轮协同调度。空串表示没有可用地址。 |
 | `LwdCloudParamsNotify` · 云 → 边 | `prefix_caching` | `bool`，`False` | 固定 | 云端是否开启前缀缓存。边端启动时核对双方开关，避免一边等缓存准备通知、另一边不开缓存。 |
 | `LwdCloudParamsNotify` · 云 → 边 | `hash_block_size` | `int`，`0` | 固定 | 云端用多少个 token 算一个缓存块的哈希。原生前缀缓存开启时，边端用这个粒度重建哈希计算并校验命中长度。 |
 | `LwdCloudParamsNotify` · 云 → 边 | `prefix_alignment_tokens` | `int`，`0` | 固定 | 云端要求的输入分段对齐粒度。强制对齐开启且数值大于零时，边端按这个值选段长。 |

@@ -39,7 +39,7 @@ class _Recorder:
     def __init__(self) -> None:
         self.payloads: list[bytes] = []
 
-    def on_peer_up(self, peer) -> None:
+    def on_peer_up(self, peer, *, session_id: str, boot_id: str) -> None:
         return None
 
     def on_message(self, peer, payload: bytes) -> None:
