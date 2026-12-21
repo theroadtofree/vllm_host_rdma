@@ -12,7 +12,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from typing import Any
 
 from vllm import envs
-from vllm.logger import init_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
     mm_abi_header_value,
     negotiate_lwd_protocol,
@@ -30,8 +30,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     LwdPrefixManifest,
     LwdProbeResult,
 )
-
-logger = init_logger(__name__)
 
 _MAX_CONTROL_MESSAGE_CHARS = 16 * 1024
 
@@ -312,7 +310,7 @@ class LwdEdgePrefixClient:
             try:
                 response.close()
             except Exception:  # noqa: BLE001
-                logger.debug(
+                lwd_logger.debug(
                     "[LWD][edge-client] probe stream close failed req=%s",
                     request_id,
                     exc_info=True,
@@ -344,18 +342,18 @@ class LwdEdgePrefixClient:
                     usage = chunk["usage"]
             if usage is None:
                 if unavailable:
-                    logger.info(
+                    lwd_logger.info(
                         "[LWD][edge-client] usage unavailable in stream req=%s",
                         request_id,
                     )
                 else:
-                    logger.warning(
+                    lwd_logger.warning(
                         "[LWD][edge-client] usage missing in probe stream req=%s",
                         request_id,
                     )
                 return
             details = usage.get("prompt_tokens_details") or {}
-            logger.info(
+            lwd_logger.info(
                 "[LWD][edge-client] usage req=%s prompt=%s completion=%s "
                 "total=%s cached=%s",
                 request_id,
@@ -367,7 +365,7 @@ class LwdEdgePrefixClient:
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
-            logger.warning(
+            lwd_logger.warning(
                 "[LWD][edge-client] probe stream drain failed req=%s",
                 request_id,
                 exc_info=True,
@@ -376,7 +374,7 @@ class LwdEdgePrefixClient:
             try:
                 response.close()
             except Exception:  # noqa: BLE001
-                logger.debug(
+                lwd_logger.debug(
                     "[LWD][edge-client] probe stream close failed req=%s",
                     request_id,
                     exc_info=True,

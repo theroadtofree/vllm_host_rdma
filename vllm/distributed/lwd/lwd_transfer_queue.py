@@ -14,7 +14,7 @@ from typing import Any
 
 import torch
 
-from vllm.logger import logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdHostDoneEvent
 from vllm.v1.lwd_observability import lwd_observability
 
@@ -172,7 +172,7 @@ class LwdBaseTransferQueue:
             self._next_seqno = seqno
         self._advance_past_skipped()
         if seqno in self._skipped or seqno < self._next_seqno:
-            logger.warning(
+            lwd_logger.warning(
                 "[lwd-comm] dropping skipped/duplicate seqno %d on %s %s (next=%d)",
                 seqno,
                 self.channel_type.value,

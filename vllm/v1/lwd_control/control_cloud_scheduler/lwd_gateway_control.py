@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from vllm.logger import init_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_control import (
     LwdCloudControlBridge,
     _LwdUsageRegistration,
@@ -36,8 +36,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     PROTOCOL_VERSION_MM,
     LwdPrefixManifest,
 )
-
-logger = init_logger(__name__)
 
 _USAGE_HEARTBEAT_INTERVAL = 10.0
 
@@ -125,7 +123,7 @@ async def _usage_frames(
                 yield ": edge-cloud-usage-pending\n\n"
         usage = usage_task.result()
     except Exception as exc:
-        logger.warning(
+        lwd_logger.warning(
             "[LWD][ctrl] gateway usage wait failed req=%s: %s",
             request_id,
             exc,
@@ -136,7 +134,7 @@ async def _usage_frames(
             usage_task.cancel()
         await asyncio.gather(usage_task, return_exceptions=True)
     if usage is None:
-        logger.warning(
+        lwd_logger.warning(
             "[LWD][ctrl] gateway usage unavailable req=%s",
             request_id,
         )
@@ -252,7 +250,7 @@ def create_lwd_gateway_control_app(
             raise
         except TimeoutError as exc:
             bridge.release(manifest.request_id, registration)
-            logger.warning(
+            lwd_logger.warning(
                 "[LWD][ctrl] gateway probe timeout req=%s dp=%d: %s",
                 manifest.request_id,
                 dp_idx,
@@ -261,7 +259,7 @@ def create_lwd_gateway_control_app(
             return JSONResponse({"error": str(exc)}, status_code=503)
         except Exception as exc:  # noqa: BLE001
             bridge.release(manifest.request_id, registration)
-            logger.exception("[LWD][ctrl] gateway probe raised")
+            lwd_logger.exception("[LWD][ctrl] gateway probe raised")
             return JSONResponse({"error": str(exc)}, status_code=503)
 
         result = dataclass_replace(

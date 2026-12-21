@@ -28,7 +28,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from vllm.config.lwd import LwdConnectionId
-from vllm.lwd_logger import lwd_logger
+from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.v1.core.sched.output import (
     LwdBatch,
     LwdBatchType,
@@ -175,7 +175,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         # max_num_seqs is one cloud DP's seat count (the handshake rejects a
         # mismatch), so the edge serves that many per connection and this
         # product is the concurrency the deployment actually offers.
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[edge-sched] seats: %d per connection x %d connections = %d",
             self.max_num_running_reqs,
             len(connections),

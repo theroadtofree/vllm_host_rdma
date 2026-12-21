@@ -21,7 +21,7 @@ from typing import Any
 
 from vllm.config.lwd import LwdConnectionId, LwdObservabilityConfig
 from vllm.config.lwd.topology import LwdDPConnection
-from vllm.logger import logger
+from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.v1.lwd_observability.counters import (
     LwdChannel,
     LwdCounterEvent,
@@ -106,7 +106,7 @@ class LwdObservability:
         try:
             process_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            logger.error(
+            lwd_logger.error(
                 "[LWD][obs] cannot create snapshot directory %s: %s",
                 process_dir,
                 exc,
@@ -126,7 +126,7 @@ class LwdObservability:
             daemon=True,
         )
         self._monitor_thread.start()
-        logger.info(
+        lwd_file_logger.info(
             "[LWD][obs] counter and last-state diagnostics enabled; snapshot_dir=%s",
             process_dir,
         )
@@ -212,7 +212,7 @@ class LwdObservability:
         else:
             return None
         if not 1 <= port <= 65535:
-            logger.warning(
+            lwd_logger.warning(
                 "[LWD][obs] invalid peer-state port %s for %s",
                 port,
                 connection.connection_id,
@@ -298,7 +298,7 @@ class LwdObservability:
         destination = self._snapshot_dir / f"incident-{wall_time_ns}.json"
         if not self._write_json(destination, payload):
             return None
-        logger.warning(
+        lwd_logger.warning(
             "[LWD][obs] diagnostic snapshot=%s reason=%s", destination, reason
         )
         return destination
@@ -336,9 +336,11 @@ class LwdObservability:
                     start_new_session=True,
                 )
         except OSError as exc:
-            logger.error("[LWD][obs] failed to start watchdog: %s", exc)
+            lwd_logger.error("[LWD][obs] failed to start watchdog: %s", exc)
             return
-        logger.info("[LWD][obs] watchdog started pid=%d", self._watchdog_process.pid)
+        lwd_file_logger.info(
+            "[LWD][obs] watchdog started pid=%d", self._watchdog_process.pid
+        )
 
     def _stop_watchdog(self) -> None:
         process = self._watchdog_process
@@ -427,7 +429,9 @@ class LwdObservability:
             )
             temporary.replace(destination)
         except OSError as exc:
-            logger.error("[LWD][obs] failed to write state %s: %s", destination, exc)
+            lwd_logger.error(
+                "[LWD][obs] failed to write state %s: %s", destination, exc
+            )
             return False
         return True
 
@@ -447,7 +451,7 @@ class LwdObservability:
     def _report_error(self, connection: LwdConnectionId, error: Exception) -> None:
         if not self._error_reported:
             self._error_reported = True
-            logger.error(
+            lwd_logger.error(
                 "[LWD][obs] counter update failed for %s: %r", connection, error
             )
 
@@ -475,7 +479,7 @@ class LwdObservability:
                 ):
                     self._watchdog_process = None
             except Exception as exc:
-                logger.error("[LWD][obs] state monitor failed: %r", exc)
+                lwd_logger.error("[LWD][obs] state monitor failed: %r", exc)
 
 
 lwd_observability = LwdObservability()

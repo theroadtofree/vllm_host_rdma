@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm.lwd_logger import lwd_logger
+from vllm.lwd_logger import lwd_file_logger
 from vllm.model_executor.models.lwd.lwd_edge_model_loader import load_lwd_edge_model
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdRunnerKind
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
@@ -46,7 +46,7 @@ class LwdEdgeGPUModelRunner(LwdEdgeExecutionMixin, GPUModelRunner):
             model=model,
         )
         self._load_lwd_edge_hash_tables()
-        lwd_logger.info("[lwd-edge] GPU V1 model runner initialized")
+        lwd_file_logger.info("[lwd-edge] GPU V1 model runner initialized")
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return ("generate",)

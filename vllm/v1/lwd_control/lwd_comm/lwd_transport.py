@@ -18,11 +18,9 @@ from typing import ClassVar
 
 import zmq
 
-from vllm.lwd_logger import init_lwd_logger
+from vllm.lwd_logger import lwd_logger as logger
 from vllm.utils.network_utils import is_valid_ipv6_address, split_zmq_path
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdFrameKind
-
-logger = init_lwd_logger(__name__)
 
 # TCP keepalive drops an idle link to a vanished host in about
 # IDLE + INTVL * CNT seconds (~2 min) instead of the OS default (often 2 h).

@@ -24,6 +24,7 @@ from fastapi import FastAPI, Response
 
 import vllm.envs as envs
 from vllm.logger import configure_logging_from_args, init_logger
+from vllm.lwd_log_file import init_lwd_run_stamp
 from vllm.utils.system_utils import (
     decorate_logs,
     kill_process_tree,
@@ -397,6 +398,9 @@ class DPSupervisor:
     def _start_children(self) -> None:
         """Launch vLLM DP Servers on separate GPUs."""
         logger.info("Launching vLLM DP Servers")
+        # Every DP server below inherits the stamp, so one service start gets one
+        # run directory even though each DP rank spawns its own engine core.
+        init_lwd_run_stamp()
         context = multiprocessing.get_context("spawn")
         for local_rank in range(self.args.data_parallel_size_local):
             child_args = _build_vllm_dp_server_args(self.args, local_rank)

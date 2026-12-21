@@ -19,9 +19,7 @@ import os
 import socket as _socket
 import struct
 
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
+from vllm.lwd_logger import lwd_logger
 
 _SOL_SOCKET = _socket.SOL_SOCKET
 _SO_REUSEADDR = _socket.SO_REUSEADDR  # ucx_channel's listener sets it directly
@@ -135,7 +133,7 @@ def c_set_tos(fd: int, tos: int) -> None:
     try:
         s.setsockopt(_socket.IPPROTO_IP, _socket.IP_TOS, tos)
     except OSError as exc:
-        logger.warning("[lwd-sock] setsockopt IP_TOS=%d failed: %s", tos, exc)
+        lwd_logger.warning("[lwd-sock] setsockopt IP_TOS=%d failed: %s", tos, exc)
     finally:
         s.detach()
 

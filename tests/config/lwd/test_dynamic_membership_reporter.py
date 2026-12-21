@@ -70,7 +70,12 @@ def test_local_dp0_report_updates_the_shared_session_without_http() -> None:
     cloud.prepare(request)
     calls: list[Any] = []
     router = lwd_membership_reporter.LwdMembershipReportRouter(
-        cloud, "10.30.0.23", 18000, 1.0, lambda *args: calls.append(args)
+        cloud,
+        "10.30.0.23",
+        18000,
+        1.0,
+        lambda *args: calls.append(args),
+        owns_dp0=True,
     )
 
     accepted = router.submit(
@@ -79,6 +84,37 @@ def test_local_dp0_report_updates_the_shared_session_without_http() -> None:
     )
 
     assert accepted.status is lwd_sessions.LwdSessionState.PRECONNECTING
+    assert calls == []
+
+
+def test_dp0_applies_another_dps_ready_report_locally() -> None:
+    """The session lives on DP0, so a report another DP posted to DP0's
+    listener is applied there. Forwarding it by the reporting DP's index sent
+    it back to DP0's own listener, which answered it again until the request
+    timed out."""
+    from lwd_dynamic_membership_under_test import lwd_sessions
+
+    cloud = lwd_sessions.LwdLocalCloud(descriptor())
+    cloud.set_self_ready()
+    request = prepare(cloud.descriptor)
+    cloud.prepare(request)
+    cloud.report_dp_ready(request, 0)
+    calls: list[Any] = []
+    router = lwd_membership_reporter.LwdMembershipReportRouter(
+        cloud,
+        "10.30.0.23",
+        18000,
+        1.0,
+        lambda *args: calls.append(args),
+        owns_dp0=True,
+    )
+
+    accepted = router.submit(
+        "membership_ready",
+        lwd_membership_reporter.LwdDPReport(request, 1),
+    )
+
+    assert accepted.status is lwd_sessions.LwdSessionState.READY
     assert calls == []
 
 
@@ -96,7 +132,7 @@ def test_non_dp0_report_uses_dp0_and_fences_the_returned_session() -> None:
         return {"status": status, "session": session}
 
     router = lwd_membership_reporter.LwdMembershipReportRouter(
-        cloud, "10.30.0.23", 18000, 1.0, post_json
+        cloud, "10.30.0.23", 18000, 1.0, post_json, owns_dp0=False
     )
     report = lwd_membership_reporter.LwdDPReport(request, 1)
     accepted = router.submit("membership_ready", report)
@@ -133,6 +169,7 @@ def test_timeout_report_marks_session_draining_before_release_completion() -> No
         18000,
         1.0,
         lambda *args: {"status": "DRAINING", "session": "session-a"},
+        owns_dp0=True,
     )
 
     accepted = router.submit(
@@ -143,3 +180,35 @@ def test_timeout_report_marks_session_draining_before_release_completion() -> No
     assert accepted is lwd_sessions.LwdSessionState.DOWN
     assert cloud.status(request).status is lwd_sessions.LwdSessionState.DOWN
     assert cloud.release(request) is lwd_sessions.LwdSessionState.DOWN
+
+
+def test_non_dp0_forwards_a_timeout_report_to_dp0() -> None:
+    """A DP that does not own the session holds nothing to release locally, so
+    it forwards the timeout to DP0, which drains the session there."""
+    from lwd_dynamic_membership_under_test import lwd_sessions
+
+    cloud = lwd_sessions.LwdLocalCloud(descriptor())
+    request = prepare(cloud.descriptor)
+    calls: list[Any] = []
+
+    def post_json(*args: Any) -> dict[str, str]:
+        calls.append(args)
+        return {"status": "DRAINING", "session": request.session}
+
+    router = lwd_membership_reporter.LwdMembershipReportRouter(
+        cloud, "10.30.0.23", 18000, 1.0, post_json, owns_dp0=False
+    )
+    report = lwd_membership_reporter.LwdDPReport(request, 1)
+
+    accepted = router.submit("membership_timeout", report)
+
+    assert accepted is lwd_sessions.LwdSessionState.DRAINING
+    assert calls == [
+        (
+            "10.30.0.23",
+            18000,
+            "/v1/lwd/internal/connections/timeout",
+            report.to_dict(),
+            1.0,
+        )
+    ]

@@ -341,7 +341,10 @@ steps:
     - vllm/models/deepseek_v4/
     - vllm/models/deepseek_v41/
     - vllm/model_executor/models/qwen3_5.py
+    - vllm/lwd_log_file.py
+    - vllm/lwd_logger.py
     - tests/model_executor/models/lwd/
+    - tests/test_lwd_log_file.py
   device: cpu-small
   commands:
     - pip install -v -e ../vllm-ascend --no-build-isolation --no-deps
@@ -365,6 +368,7 @@ steps:
       v1/worker/gpu/lwd
       v1/worker/gpu/test_async_utils.py
       model_executor/models/lwd
+      test_lwd_log_file.py
 
 - label: ":computer: (CPU) V1 Others"
   key: v1-others-cpu

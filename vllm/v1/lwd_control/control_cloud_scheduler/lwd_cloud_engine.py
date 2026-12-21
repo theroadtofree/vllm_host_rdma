@@ -29,7 +29,7 @@ import torch
 
 from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
 from vllm.config.lwd.topology import LwdDP, LwdDPConnection
-from vllm.lwd_logger import lwd_logger
+from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.engine import EngineCoreRequestType
@@ -206,7 +206,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_done_mqs[connection] = MessageQueue.create_from_handle(
                 handles[0], 0
             )
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[LWD][pre-recv] %d hint MQ(s) created, done MQs attached via RPC",
             len(self._lwd_hint_mqs),
         )
@@ -361,7 +361,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # reservation, routing and coordinator state therefore have one owner:
         # the engine thread, same as the native scheduler and KV manager.
         plane = self._lwd_start_control_plane()
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[LWD][cloud] engine assembled: control plane on %s", plane.endpoint
         )
         # Liveness epoch (peer-restart line): random per process launch; the
@@ -455,7 +455,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                     self._lwd_engine_index,
                 )
             )
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[LWD][cloud] edge %s registered; scheduling limits sent: %s",
             peer,
             self._lwd_cloud_params,
@@ -664,7 +664,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 register_hint_sender(
                     lambda hint, mq=hint_mq: mq.enqueue(hint), connection
                 )
-            lwd_logger.info(
+            lwd_file_logger.info(
                 "[LWD][pre-recv] hint senders registered for %d connection(s)",
                 len(self._lwd_hint_mqs),
             )

@@ -20,9 +20,22 @@ LwdReportSubmitter = Callable[[str, LwdDPReport], Any]
 LwdReportCompleter = Callable[[dict[str, Any]], None]
 LwdReportPoster = Callable[[str, int, str, Mapping[str, Any], float], Mapping[str, Any]]
 
+_REPORT_PATHS = {
+    "membership_ready": "ready",
+    "membership_released": "released",
+    "membership_timeout": "timeout",
+}
+
 
 class LwdMembershipReportRouter:
-    """Apply local DP0 reports or forward other DPs to the public DP0 identity."""
+    """Apply reports on the process that owns DP0, forward them there otherwise.
+
+    The session lives in DP0's LwdLocalCloud, so only that process may apply a
+    report; every other DP forwards to DP0's coordination listener. Deciding by
+    the reporting DP's index instead made DP0 forward another DP's report back
+    to its own listener, which answered it again -- an endless self-post that
+    only shows up once a cloud has more than one DP.
+    """
 
     def __init__(
         self,
@@ -31,45 +44,49 @@ class LwdMembershipReportRouter:
         coord_port: int,
         timeout: float,
         post_json: LwdReportPoster,
+        *,
+        owns_dp0: bool,
     ) -> None:
         self._cloud = cloud
         self._coord_addr = coord_addr
         self._coord_port = coord_port
         self._timeout = timeout
         self._post_json = post_json
+        self._owns_dp0 = owns_dp0
 
     def submit(
         self, kind: str, report: LwdDPReport
     ) -> LwdPrepareResponse | LwdSessionState:
+        if kind not in _REPORT_PATHS:
+            raise ValueError(f"[LWD] unsupported membership report: {kind}")
+        if not self._owns_dp0:
+            return self._forward(kind, report)
         if kind == "membership_timeout":
             state = self._cloud.release(report.request)
             if state is LwdSessionState.DOWN:
                 return state
             kind = "membership_released"
         if kind == "membership_ready":
-            if report.dp_idx == 0:
-                return self._cloud.report_dp_ready(report.request, report.dp_idx)
-            raw = self._post_json(
-                self._coord_addr,
-                self._coord_port,
-                "/v1/lwd/internal/connections/ready",
-                report.to_dict(),
-                self._timeout,
-            )
-            accepted = self._parse_response(raw, report.request.session, released=False)
+            return self._cloud.report_dp_ready(report.request, report.dp_idx)
+        return self._cloud.report_dp_released(report.request, report.dp_idx)
+
+    def _forward(
+        self, kind: str, report: LwdDPReport
+    ) -> LwdPrepareResponse | LwdSessionState:
+        path = _REPORT_PATHS[kind]
+        raw = self._post_json(
+            self._coord_addr,
+            self._coord_port,
+            f"/v1/lwd/internal/connections/{path}",
+            report.to_dict(),
+            self._timeout,
+        )
+        accepted = self._parse_response(
+            raw, report.request.session, released=path != "ready"
+        )
+        if path == "ready":
             return LwdPrepareResponse(accepted, report.request.session)
-        if kind == "membership_released":
-            if report.dp_idx == 0:
-                return self._cloud.report_dp_released(report.request, report.dp_idx)
-            raw = self._post_json(
-                self._coord_addr,
-                self._coord_port,
-                "/v1/lwd/internal/connections/released",
-                report.to_dict(),
-                self._timeout,
-            )
-            return self._parse_response(raw, report.request.session, released=True)
-        raise ValueError(f"[LWD] unsupported membership report: {kind}")
+        return accepted
 
     @staticmethod
     def _parse_response(

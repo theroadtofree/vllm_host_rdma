@@ -44,6 +44,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.envs import enable_envs_cache
 from vllm.logger import configure_logging, init_logger
+from vllm.lwd_log_file import configure_lwd_log_file
 from vllm.platforms import current_platform
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.utils import numa_utils
@@ -965,6 +966,7 @@ class WorkerProc:
         This runs a background process"""
         if logging_config := getattr(kwargs["vllm_config"], "logging_config", None):
             configure_logging(logging_config)
+        configure_lwd_log_file(kwargs["vllm_config"].lwd_config, process_kind="worker")
 
         # Signal handler used for graceful termination.
         # SystemExit exception is only raised once to allow this and worker

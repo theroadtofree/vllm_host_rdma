@@ -44,7 +44,7 @@ import threading
 import msgspec
 import zmq
 
-from vllm.lwd_logger import lwd_logger
+from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.v1.lwd_control.lwd_comm.lwd_transport import lwd_apply_ctrl_qos
 
 _LWD_STATS_POLL_MS = 50
@@ -73,7 +73,7 @@ class LwdCoordClient:
             target=self._stats_loop, name=f"lwd-coord-dp{dp_idx}", daemon=True
         )
         self._thread.start()
-        lwd_logger.info("[coord] client of dp%d connected: %s", dp_idx, stats_addr)
+        lwd_file_logger.info("[coord] client of dp%d connected: %s", dp_idx, stats_addr)
 
     @property
     def dp_idx(self) -> int:

@@ -24,7 +24,7 @@ from vllm.config.lwd import (
     diff_topology,
 )
 from vllm.exceptions import VLLMValidationError
-from vllm.lwd_logger import lwd_logger
+from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.multimodal.cache import MultiModalCacheMissError
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
@@ -182,7 +182,7 @@ class LwdBaseEngineCore(EngineCoreProc):
             # means the gate read a different scene/comm than the
             # deployment intends, and every later "why didn't the edge see
             # the new cloud" question starts at this line.
-            lwd_logger.info(
+            lwd_file_logger.info(
                 "[LWD] topology watch NOT started: role=%s scene=%s host_comm=%s",
                 self.lwd_config.role,
                 self.lwd_config.topology.deployment.scene,
@@ -225,7 +225,7 @@ class LwdBaseEngineCore(EngineCoreProc):
             name="lwd-topology-watch",
             daemon=True,
         ).start()
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[LWD] topology file watch up: %s (every %.1fs)",
             self.lwd_config.path,
             _LWD_TOPOLOGY_POLL_INTERVAL_S,
@@ -307,7 +307,7 @@ class LwdBaseEngineCore(EngineCoreProc):
         default only records the detection — the shared edge builds the
         control-plane and data-plane links, and the shared cloud grows its
         allowlist and listener, each in its override."""
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[LWD] topology increment recorded (role=%s has no runtime apply yet)",
             self.lwd_config.role,
         )
@@ -330,7 +330,7 @@ class LwdBaseEngineCore(EngineCoreProc):
         )
         self._lwd_control_plane = plane
         self._lwd_sender = plane.start(_LwdEngineListener(self))
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[comm] control plane dp%d/%d started on %s",
             dp_rank,
             self._lwd_dp_size,

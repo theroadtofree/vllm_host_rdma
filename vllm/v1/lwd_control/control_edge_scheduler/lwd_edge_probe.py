@@ -13,7 +13,7 @@ from enum import Enum
 from typing import Any
 
 from vllm.config.lwd.topology import LwdConnectionId
-from vllm.logger import init_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_cloud_health import (
     LwdCloudHealthTracker,
 )
@@ -27,8 +27,6 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_probe_runtime import (
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import lwd_instance_identity
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import compute_processor_fingerprint
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import PROBE_HEADROOM_S, LwdProbeResult
-
-logger = init_logger(__name__)
 
 
 class LwdProbeSubmission(Enum):
@@ -304,7 +302,7 @@ class LwdEdgeProbeManager:
             for coroutine in batch_coroutines:
                 coroutine.close()
             self._inflight.pop(request.request_id, None)
-            logger.exception("[LWD] failed to submit DP probe batch")
+            lwd_logger.exception("[LWD] failed to submit DP probe batch")
             return LwdProbeSubmission.UNAVAILABLE
         inflight.future = future
 
@@ -324,7 +322,7 @@ class LwdEdgeProbeManager:
             try:
                 outcome = future.result()
             except BaseException as exc:
-                logger.warning(
+                lwd_logger.warning(
                     "[LWD] probe batch failed; using full prefill", exc_info=True
                 )
                 outcome = tuple((target, None, None, 0, exc) for target in targets)
@@ -457,7 +455,7 @@ class LwdEdgeProbeManager:
                         # "all requests stayed on the other cloud"
                         # signature when the target is a runtime-adopted
                         # cloud whose HTTP endpoint is not answering.
-                        logger.error(
+                        lwd_logger.error(
                             "[LWD] probe target cloud=%d dp=%d entered cooldown "
                             "after repeated failures (url=%s); it re-enters "
                             "the rotation once a probe succeeds",

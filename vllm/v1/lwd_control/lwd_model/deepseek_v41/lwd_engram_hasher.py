@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import torch
 from transformers import AutoTokenizer
 
-from vllm.lwd_logger import lwd_logger
+from vllm.lwd_logger import lwd_file_logger
 from vllm.transformers_utils.config import get_config, get_hf_text_config
 
 if TYPE_CHECKING:
@@ -114,7 +114,7 @@ class LwdEngramHasher:
         multipliers = compute_hash_multipliers(
             layout.layer_ids, layout.max_ngram_size, vocab_size
         )
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[engram] edge hasher built for layers %s: %d -> %d compressed ids",
             layout.layer_ids,
             len(token_map),

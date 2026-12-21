@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from vllm.lwd_logger import lwd_logger
+from vllm.lwd_logger import lwd_file_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -216,5 +216,5 @@ def lwd_select_model_family(vllm_config: VllmConfig) -> LwdModelFamily:
         family = LwdMropeModelFamily(vllm_config)
     else:
         family = LwdModelFamily()
-    lwd_logger.info("[LWD] request metadata family: %s", type(family).__name__)
+    lwd_file_logger.info("[LWD] request metadata family: %s", type(family).__name__)
     return family

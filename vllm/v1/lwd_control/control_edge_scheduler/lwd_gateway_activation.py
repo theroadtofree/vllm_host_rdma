@@ -11,7 +11,7 @@ from dataclasses import replace as dataclass_replace
 from typing import Any, cast
 
 from vllm.config.lwd.topology import LwdConnectionId
-from vllm.logger import init_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_probe import (
     LwdEdgeProbeManager,
     LwdProbeCompletion,
@@ -28,8 +28,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import lwd_instance_identity
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import LWD_SAMPLING_DEFAULTS
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import compute_processor_fingerprint
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import PROBE_HEADROOM_S, LwdProbeResult
-
-logger = init_logger(__name__)
 
 
 @dataclass
@@ -295,7 +293,7 @@ class LwdGatewayActivationManager:
             )
         except Exception:
             coroutine.close()
-            logger.exception("[LWD] failed to submit gateway activation")
+            lwd_logger.exception("[LWD] failed to submit gateway activation")
             self._inflight.pop(request.request_id, None)
             return LwdProbeSubmission.FAILED
         inflight.future = future

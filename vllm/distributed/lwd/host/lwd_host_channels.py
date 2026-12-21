@@ -54,7 +54,7 @@ from vllm.config.lwd.topology import (
     LwdQosDataPlane,
 )
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
-from vllm.logger import logger
+from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.v1.lwd_comm.data_comm import ucx_channel as _ucx_backend
 from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxListener
 from vllm.v1.lwd_comm.lwd_up_payload import hash_layer_count
@@ -306,8 +306,8 @@ def _resolve_up_block_mb() -> int:
         raise RuntimeError(f"[LWD] host UP block auto-sizing failed: {exc}") from exc
     # Keep this record format stable: the log-analysis tooling parses it.
     for warning in plan.warnings:
-        logger.warning("[LWD][ucx-block] %s", warning)
-    logger.info(
+        lwd_logger.warning("[LWD][ucx-block] %s", warning)
+    lwd_file_logger.info(
         "[LWD][ucx-block] model_type=%s max_num_batched_tokens=%d "
         "per_token=%d raw=%.1fMiB auto=%dMiB source=%s up_buffer_size=%d",
         plan.model_type or "<unknown>",
@@ -408,7 +408,7 @@ def _teardown_cloud_dp(cloud_id: int, dp_idx: int, reason: str) -> None:
     ]
     if not ios:
         return
-    logger.error(
+    lwd_logger.error(
         "[LWD] cloud restart hook: tearing down %d link(s) of cloud=%d dp=%d (%s)",
         len(ios),
         cloud_id,
@@ -460,7 +460,7 @@ def lwd_reset_peer_connection(connection: LwdConnectionId) -> None:
         # The Cloud RPC already invalidated early receive. The Edge path has no
         # Cloud early-recv ledger, so neither caller should drop it again here.
         handler(connection, channel, op, False)
-    logger.info(
+    lwd_logger.info(
         "[LWD] reset sidecar connection %s after peer incarnation change",
         connection,
     )
@@ -533,7 +533,7 @@ def lwd_init_host_channels() -> None:
             f"up_buffer_size={up_block_mb}, down_buffer_size={down_block_mb}); lower "
             "the block sizes in the topology file"
         )
-    logger.info(
+    lwd_file_logger.info(
         "[LWD] host memory plan links=%d pools=%d need=%dMiB limit=%dMiB",
         links,
         links,
@@ -592,12 +592,12 @@ def lwd_init_host_channels() -> None:
     for listener in _UCX_LISTENERS.values():
         listener.start()
     if role == "cloud" and _sidecar:
-        logger.info(
+        lwd_file_logger.info(
             "[LWD] host sidecar deployment: listeners owned by the transport "
             "daemon (ports %s)",
             sorted(data_ports),
         )
-    logger.info(
+    lwd_file_logger.info(
         "[LWD] host data-plane links created for role=%s instance=%s "
         "dp_rank=%d rank=%d endpoint_rank=%d (ios=%s)",
         role,
@@ -614,7 +614,7 @@ def lwd_init_host_channels() -> None:
         # deadlock a cloud-first deployment within the warmup timeout).
         lwd_warm_up_host_channels()
     else:
-        logger.info(
+        lwd_file_logger.info(
             "[LWD] host cloud listener ready; waiting for %d edge link(s) "
             "asynchronously",
             len(_UCX_IOS),
@@ -733,7 +733,7 @@ def _build_connection_ios(
                 # own listener token, so a later retry can register it again.
                 io.shutdown(timeout=2.0)
             except Exception:
-                logger.warning("[LWD] failed to roll back the UCX IO for %s", key)
+                lwd_logger.warning("[LWD] failed to roll back the UCX IO for %s", key)
             _UCX_IOS.pop(key, None)
         raise
 
@@ -755,7 +755,7 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
     handshake completes."""
     plan = _CACHED_PLAN
     if plan is None or not _UCX_CHANNELS_INITIALIZED:
-        logger.error(
+        lwd_logger.error(
             "[LWD] runtime link %s refused: host channels are not initialized",
             conn.connection_id,
         )
@@ -783,7 +783,7 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
             )
         )
         if listener is None:
-            logger.error(
+            lwd_logger.error(
                 "[LWD] runtime link %s refused: no shared listener for "
                 "cloud=%s dp=%d (the cloud DP's init must bind one)",
                 conn.connection_id,
@@ -794,7 +794,7 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
     global _ALLOCATED_MB
     pair_mb = BLOCKS_PER_CHANNEL * (plan.up_block_mb + plan.down_block_mb)
     if _ALLOCATED_MB + pair_mb > _HOST_MEM_BUDGET_MB:
-        logger.error(
+        lwd_logger.error(
             "[LWD] runtime link %s refused: the per-rank host budget would "
             "reach %d MiB (limit %d); lower the block sizes in the "
             "topology file",
@@ -806,12 +806,12 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
     try:
         _build_connection_ios(conn, listener, plan)
     except Exception:
-        logger.exception("[LWD] runtime link %s build failed", conn.connection_id)
+        lwd_logger.exception("[LWD] runtime link %s build failed", conn.connection_id)
         return False
     _ALLOCATED_MB += pair_mb
     # Rare success event (once per runtime connection): kept at error so
     # error-only deployments still see the data-plane build.
-    logger.error(
+    lwd_logger.error(
         "[LWD] runtime link built: connection %s -> %s:%s "
         "(role=%s, host budget %d/%d MiB)",
         conn.connection_id,
@@ -836,7 +836,9 @@ def lwd_remove_runtime_connection(connection: LwdConnectionId) -> bool:
             io.shutdown(timeout=2.0)
         except Exception as exc:
             failures.append((key, exc))
-            logger.warning("[LWD] failed to shut down the UCX IO for %s: %r", key, exc)
+            lwd_logger.warning(
+                "[LWD] failed to shut down the UCX IO for %s: %r", key, exc
+            )
         else:
             if _UCX_IOS.get(key) is io:
                 _UCX_IOS.pop(key, None)
@@ -850,7 +852,7 @@ def lwd_remove_runtime_connection(connection: LwdConnectionId) -> bool:
     if plan is not None:
         pair_mb = BLOCKS_PER_CHANNEL * (plan.up_block_mb + plan.down_block_mb)
         _ALLOCATED_MB = max(0, _ALLOCATED_MB - pair_mb)
-    logger.info("[LWD] runtime connection removed: %s", connection)
+    lwd_logger.info("[LWD] runtime connection removed: %s", connection)
     return True
 
 
@@ -911,7 +913,9 @@ def lwd_warm_up_host_channels(timeout: float | None = None) -> None:
 
         timeout = max(5.0, _HS_TIMEOUT_S + 5.0)
     if not _UCX_IOS:
-        logger.info("[LWD] host data-plane: no local links (non-endpoint process)")
+        lwd_file_logger.info(
+            "[LWD] host data-plane: no local links (non-endpoint process)"
+        )
         return
     import time as _time
 
@@ -942,7 +946,7 @@ def lwd_warm_up_host_channels(timeout: float | None = None) -> None:
         if not io.wait_ready(timeout=max(0.0, grace_deadline - _time.perf_counter()))
     ]
     if not_ready:
-        logger.warning(
+        lwd_logger.warning(
             "[LWD][handshake] proceeding with %d of %d host links (elastic "
             "partial start); missing %s will serve once the cloud starts "
             "-- supervision threads keep reconnecting",
@@ -953,7 +957,7 @@ def lwd_warm_up_host_channels(timeout: float | None = None) -> None:
                 for e, c, d, ch, op in not_ready
             ),
         )
-    logger.info(
+    lwd_file_logger.info(
         "[LWD][handshake] OK data_plane=host links=%d ready=%d %.1fms "
         "(edge-side wait_ready only, elastic partial start)",
         len(_UCX_IOS),
@@ -998,13 +1002,13 @@ def lwd_destroy_host_channels(timeout: float = 2.0) -> None:
         try:
             io.shutdown(timeout=timeout)
         except Exception:
-            logger.warning("[LWD] failed to shut down the UCX IO for %s", key)
+            lwd_logger.warning("[LWD] failed to shut down the UCX IO for %s", key)
     _UCX_IOS.clear()
     for listener_key, listener in list(_UCX_LISTENERS.items()):
         try:
             listener.close()
         except Exception:
-            logger.warning("[LWD] failed to close host listener %s", listener_key)
+            lwd_logger.warning("[LWD] failed to close host listener %s", listener_key)
     _UCX_LISTENERS.clear()
     global _CACHED_COMM, _CACHED_PLAN, _ALLOCATED_MB
     _CACHED_COMM = None

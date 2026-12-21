@@ -283,6 +283,13 @@ def _configure_vllm_root_logger(config: "LoggingConfig | None" = None) -> None:
         logging.getLogger("httpx").setLevel(logging.WARNING)
         logging.getLogger("httpx2").setLevel(logging.WARNING)
 
+    # LWD loggers live in their own namespace and are gated only by
+    # VLLM_LWD_LOG_LEVEL. Restore them after any native dictConfig, including
+    # custom configs that disable existing loggers.
+    from vllm.lwd_logger import ensure_lwd_logging
+
+    ensure_lwd_logging()
+
 
 def configure_logging(config: "LoggingConfig") -> None:
     """Apply a logging configuration in the current process."""

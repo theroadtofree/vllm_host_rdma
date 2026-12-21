@@ -30,7 +30,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from vllm.logger import init_logger
+from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_probe_answer import (
     lwd_answer_probe,
 )
@@ -59,8 +59,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     LwdProbeResult,
     LwdUsage,
 )
-
-logger = init_logger(__name__)
 
 _USAGE_HEARTBEAT_INTERVAL = 10.0
 _USAGE_ADMISSION_TIMEOUT_S = 600.0
@@ -137,7 +135,7 @@ class LwdCloudControlBridge:
         try:
             loop.call_soon_threadsafe(_fail_pending)
         except RuntimeError:
-            logger.info(
+            lwd_logger.info(
                 "[LWD][ctrl] close: loop already stopped, drop %d waiters",
                 len(alive),
             )
@@ -209,7 +207,7 @@ class LwdCloudControlBridge:
             )
             self._usage_futures[request_id] = registration
         if stale is not None and not stale.future.done():
-            logger.warning(
+            lwd_logger.warning(
                 "[LWD][ctrl] duplicate activate req=%s: superseding usage",
                 request_id,
             )
@@ -234,7 +232,7 @@ class LwdCloudControlBridge:
             registration is not None and current is not registration
         ):
             if current is None:
-                logger.warning(
+                lwd_logger.warning(
                     "[LWD][ctrl] usage wait without activation req=%s", request_id
                 )
             return None
@@ -250,7 +248,7 @@ class LwdCloudControlBridge:
                 return registration.future.result()
             if started_wait in done:
                 return await registration.future
-            logger.warning("[LWD][ctrl] usage admission timeout req=%s", request_id)
+            lwd_logger.warning("[LWD][ctrl] usage admission timeout req=%s", request_id)
             return None
         finally:
             started_wait.cancel()
@@ -282,14 +280,18 @@ class LwdCloudControlBridge:
             if registration.future in completed:
                 return registration.future.result()
             if started_wait not in completed:
-                logger.warning("[LWD][ctrl] usage admission timeout req=%s", request_id)
+                lwd_logger.warning(
+                    "[LWD][ctrl] usage admission timeout req=%s", request_id
+                )
                 return None
             try:
                 return await asyncio.wait_for(
                     registration.future, timeout=execution_timeout
                 )
             except TimeoutError:
-                logger.warning("[LWD][ctrl] usage execution timeout req=%s", request_id)
+                lwd_logger.warning(
+                    "[LWD][ctrl] usage execution timeout req=%s", request_id
+                )
                 return None
         finally:
             started_wait.cancel()
@@ -331,7 +333,7 @@ class LwdCloudControlBridge:
                 else:
                     registered = request_id in self._usage_futures
                 loop = self._loop
-            logger.debug(
+            lwd_logger.debug(
                 "[LWD][ctrl] dispatch got event type=%s req=%s ok=%s engine=%s",
                 kind,
                 request_id,
@@ -339,7 +341,7 @@ class LwdCloudControlBridge:
                 event.get("engine_index"),
             )
             if not registered or loop is None:
-                logger.warning(
+                lwd_logger.warning(
                     "[LWD][ctrl] orphan %s event req=%s (no waiter/loop)",
                     kind,
                     request_id,
@@ -348,7 +350,7 @@ class LwdCloudControlBridge:
             try:
                 loop.call_soon_threadsafe(self._deliver_event, event)
             except RuntimeError:
-                logger.info("[LWD][ctrl] dispatch stopping: loop closed")
+                lwd_logger.info("[LWD][ctrl] dispatch stopping: loop closed")
                 return
 
     def _submit_membership_report(self, event: dict[str, Any]) -> None:
@@ -367,14 +369,16 @@ class LwdCloudControlBridge:
             or not 0 <= dp_idx < len(self._command_queues)
             or request is None
         ):
-            logger.error("[LWD][ctrl] invalid membership event: %r", event)
+            lwd_logger.error("[LWD][ctrl] invalid membership event: %r", event)
             return
         try:
             if self._membership_reporter is None:
                 raise RuntimeError("membership reporter is not configured")
             self._membership_reporter.submit(kind, request, dp_idx)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[LWD][ctrl] membership report submission failed: %s", exc)
+            lwd_logger.warning(
+                "[LWD][ctrl] membership report submission failed: %s", exc
+            )
             self._command_queues[dp_idx].put(
                 {
                     "type": "membership_report_result",
@@ -413,7 +417,7 @@ class LwdCloudControlBridge:
                 return
             if registration.engine_index != event.get("engine_index"):
                 if registration.gateway:
-                    logger.error(
+                    lwd_logger.error(
                         "[LWD][ctrl] reject gateway usage from wrong DP req=%s "
                         "expected=%d actual=%s",
                         request_id,
@@ -428,7 +432,7 @@ class LwdCloudControlBridge:
                 return
             future = registration.future
             if future.done():
-                logger.warning(
+                lwd_logger.warning(
                     "[LWD][ctrl] usage event arrived too late req=%s", request_id
                 )
                 return
@@ -601,7 +605,7 @@ def create_lwd_cloud_control_app(
                 dp_idx, manifest, reply_key=reply_key, timeout=probe_timeout
             )
         except TimeoutError as exc:
-            logger.warning(
+            lwd_logger.warning(
                 "[LWD][ctrl] probe timeout req=%s dp=%d: %s",
                 manifest.request_id,
                 dp_idx,
@@ -609,7 +613,7 @@ def create_lwd_cloud_control_app(
             )
             return JSONResponse({"error": str(exc)}, status_code=503)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("[LWD][ctrl] handler probe raised")
+            lwd_logger.exception("[LWD][ctrl] handler probe raised")
             return JSONResponse({"error": str(exc)}, status_code=503)
         result = dataclass_replace(
             result,
@@ -653,7 +657,7 @@ def create_lwd_cloud_control_app(
                 await asyncio.gather(usage_task, return_exceptions=True)
                 raise
             if usage is None:
-                logger.error(
+                lwd_logger.error(
                     "[LWD][ctrl] usage unavailable req=%s: ending without usage",
                     manifest.request_id,
                 )
@@ -813,6 +817,7 @@ def start_lwd_cloud_control_server(
             dynamic_cloud.descriptor.coord_port,
             coord_cfg.connect_timeout,
             lwd_post_json,
+            owns_dp0=any(dp.dp_idx == 0 for dp in local_dps),
         )
 
         def complete_report(command: dict[str, Any]) -> None:
@@ -886,6 +891,7 @@ def start_lwd_cloud_control_server(
                 on_release=partial(handle_dynamic, dp.dp_idx, "release"),
                 on_ready=partial(report_router.submit, "membership_ready"),
                 on_released=partial(report_router.submit, "membership_released"),
+                on_timeout=partial(report_router.submit, "membership_timeout"),
             )
         servers.append(uvicorn.Server(uvicorn.Config(app, log_level="warning")))
 
@@ -910,7 +916,7 @@ def start_lwd_cloud_control_server(
                 startup_errors.append(exc)
                 ready.set()
             else:
-                logger.error("[LWD] cloud control server stopped: %s", exc)
+                lwd_logger.error("[LWD] cloud control server stopped: %s", exc)
         finally:
             for server in servers:
                 server.should_exit = True
@@ -962,7 +968,7 @@ def start_lwd_cloud_control_server(
             startup_errors[0]
         )
     atexit.register(close)
-    logger.info(
+    lwd_file_logger.info(
         "[LWD] cloud control HTTP ready on %s ports=%s cloud_id=%s dp_size=%d mode=%s",
         coord_cfg.listen_host,
         [dp.coord_port for dp in local_dps],

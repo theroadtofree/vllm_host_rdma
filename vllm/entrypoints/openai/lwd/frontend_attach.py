@@ -42,7 +42,6 @@ from vllm.config.lwd.topology import (
     LWD_API_MAX_FRONTENDS,
     parse_endpoint,
 )
-from vllm.logger import init_logger
 from vllm.lwd_logger import lwd_logger
 from vllm.utils.network_utils import (
     get_ip,
@@ -50,8 +49,6 @@ from vllm.utils.network_utils import (
     make_zmq_listener,
     make_zmq_socket,
 )
-
-logger = init_logger(__name__)
 
 _MSG_ATTACH = "LWD_FRONTEND_ATTACH"
 _MSG_ACCEPT = "LWD_FRONTEND_ACCEPT"
@@ -488,7 +485,7 @@ class FrontendAttachServer:
         window remains a startup failure."""
         timeout = _ATTACH_GRACE_S if timeout is None else timeout
         deadline = time.monotonic() + timeout
-        logger.info(
+        lwd_logger.info(
             "[LWD][frontend-attach] waiting up to %.0fs for %d frontend(s) at %s",
             timeout,
             self.expected_attaches,
@@ -498,7 +495,7 @@ class FrontendAttachServer:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 missing = sorted(set(range(1, self.client_count)) - set(self._reported))
-                logger.warning(
+                lwd_logger.warning(
                     "[LWD][frontend-attach] grace window elapsed; proceeding "
                     "with the registered frontends (elastic partial start). "
                     "Missing client indices %s will serve once they start and "
@@ -522,7 +519,7 @@ class FrontendAttachServer:
                     f"Engine process(es) {dead} exited while waiting for "
                     "LWD attach frontends"
                 )
-        logger.info(
+        lwd_logger.info(
             "[LWD][frontend-attach] all frontends supplied endpoints: %s",
             {index: self._reported[index] for index in sorted(self._reported)},
         )
@@ -559,7 +556,7 @@ class FrontendAttachServer:
                     }
                 )
         except Exception as exc:  # Keep the authority alive for other frontends.
-            logger.error("[LWD][frontend-attach] invalid message: %s", exc)
+            lwd_logger.error("[LWD][frontend-attach] invalid message: %s", exc)
             with contextlib.suppress(zmq.ZMQError):
                 reply({"type": _MSG_ERROR, "reason": str(exc)})
 
@@ -615,7 +612,7 @@ class FrontendAttachServer:
         differences = diff_config_payloads(self.config_payload, remote_payload)
         if differences:
             reason = "common configuration mismatch: " + "; ".join(differences)
-            logger.error(
+            lwd_logger.error(
                 "[LWD][frontend-attach] frontend %d rejected: %s", index, reason
             )
             reply({"type": _MSG_ERROR, "reason": reason})
@@ -660,7 +657,7 @@ class FrontendAttachServer:
         self._listen_addresses[index] = (listen_host, listen_port)
         self._accepted.add(index)
         self._accepted_pids[index] = message.get("pid")
-        logger.info(
+        lwd_logger.info(
             "[LWD][frontend-attach] accepted frontend %d (pid %s)",
             index,
             message.get("pid"),
@@ -692,7 +689,7 @@ class FrontendAttachServer:
             # barrier is repopulated by this): replace the stale entry
             # instead of rejecting — the endpoints are stable while the
             # frontend lives.
-            logger.debug(
+            lwd_logger.debug(
                 "LWD attach frontend %d re-reported endpoints; replacing",
                 index,
             )
@@ -894,7 +891,7 @@ def run_attach_api_server(args: Any) -> None:
         args.api_server_count = client_count
         inherited = apply_inherited_frontend_args(args, accepted.get("frontend_args"))
         if inherited:
-            logger.info(
+            lwd_logger.info(
                 "[LWD][frontend-attach] inherited serving args: %s",
                 ", ".join(sorted(inherited)),
             )
@@ -1000,7 +997,7 @@ def _start_reregister_watchdog(
                         plan.client_index, input_address, output_address
                     )
             except Exception:
-                logger.debug(
+                lwd_logger.debug(
                     "LWD attach re-registration round failed (primary down?); "
                     "retrying next tick",
                     exc_info=True,
