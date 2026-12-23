@@ -263,21 +263,24 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # fan-out test mode: the scheduler's abort notices ride each
         # request's OWN connection; hand it the live route ledger view
         self.scheduler._lwd_route_peers = self._lwd_ledger.request_routes
-        # Same live view for the runner's per-request connection resolution
-        # (several connections share one edge under fan-out): covers
-        # requests whose UP data has not been staged yet (e.g. fully
-        # prefix-cached, no UP frame) -- the route is registered at
-        # RequestNotify, before ADD can ever schedule the request. The
-        # endpoint worker (same process, TP0/PCP0) registered itself in its
-        # module global during init, which runs before this code.
-        from vllm_ascend.worker.lwd_cloud_model.lwd_cloud_worker import (
-            _ENDPOINT_WORKER,
-        )
-
-        if _ENDPOINT_WORKER is not None:
-            _ENDPOINT_WORKER._lwd_request_route_peers = (
-                self._lwd_ledger.request_routes
+        # Same view for the runner's per-request connection resolution
+        # (several connections share one edge under fan-out). Early
+        # attempt only: the endpoint worker may not exist yet (lazy
+        # executor), so the guaranteed binding happens on the FIRST
+        # RequestNotify -- see _lwd_bind_route_peers_once.
+        self._lwd_route_peers_bound = False
+        try:
+            from vllm_ascend.worker.lwd_cloud_model.lwd_cloud_worker import (
+                _ENDPOINT_WORKER,
             )
+
+            if _ENDPOINT_WORKER is not None:
+                _ENDPOINT_WORKER._lwd_request_route_peers = (
+                    self._lwd_ledger.request_routes
+                )
+                self._lwd_route_peers_bound = True
+        except ImportError:
+            pass
         self._lwd_engine_index = int(
             self.vllm_config.parallel_config.data_parallel_index
         )
@@ -799,9 +802,34 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         if isinstance(msg, LwdRequestNotify):
             self._lwd_ledger.retired_routes.pop(canonical_id, None)
             self._lwd_ledger.request_routes[canonical_id] = peer
+            self._lwd_bind_route_peers_once()
             self._lwd_handle_request_notify(msg, extra)
         else:
             self._lwd_handle_abort_notify(msg)
+
+    def _lwd_bind_route_peers_once(self) -> None:
+        """One-shot handover of the live request->peer route ledger to the
+        endpoint worker (fan-out: the runner resolves each request's TRUE
+        connection from it). Bound at the FIRST RequestNotify that finds
+        the worker up -- the engine-init attempt cannot guarantee that
+        (the executor may create the worker lazily), and a notify that
+        races ahead of the worker leaves the one-shot unconsumed so the
+        next notify retries."""
+        if self._lwd_route_peers_bound:
+            return
+        try:
+            from vllm_ascend.worker.lwd_cloud_model.lwd_cloud_worker import (
+                _ENDPOINT_WORKER,
+            )
+        except ImportError:
+            # no ascend worker module in this deployment: stop trying
+            self._lwd_route_peers_bound = True
+            return
+        if _ENDPOINT_WORKER is not None:
+            _ENDPOINT_WORKER._lwd_request_route_peers = (
+                self._lwd_ledger.request_routes
+            )
+            self._lwd_route_peers_bound = True
 
     def _lwd_dynamic_connection(self, edge_name: str) -> LwdDPConnection:
         local = self.lwd_config.instance.dp[self._lwd_engine_index]
