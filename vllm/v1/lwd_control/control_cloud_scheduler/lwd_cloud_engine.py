@@ -28,7 +28,7 @@ import msgspec
 import torch
 
 from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
-from vllm.config.lwd.topology import LwdDP, LwdDPConnection
+from vllm.config.lwd.topology import LwdDP, LwdDPConnection, lwd_conn_fanout
 from vllm.distributed.lwd.lwd_payload_scrambler import lwd_register_scramble_peer
 from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
@@ -171,7 +171,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         connections = tuple(
             connection.connection_id
             for connection in vllm_config.lwd_config.connections
-            if connection.connection_id.dp_idx == dp_idx
+            # fan-out test mode: every fan-out slice (dp_idx = dp*N + i) of
+            # this engine's physical dp gets its own hint/done MQ
+            if connection.connection_id.dp_idx // lwd_conn_fanout() == dp_idx
         )
         if not connections and not vllm_config.lwd_config.topology.dynamic_membership:
             # A static topology is the single source of edge routing.
@@ -258,6 +260,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # their process-local scrambler with the same generations.
         self._lwd_peer_generations: dict[LwdConnectionId, tuple[str, str]] = {}
         self._lwd_ledger = LwdCloudLedger(self.scheduler)
+        # fan-out test mode: the scheduler's abort notices ride each
+        # request's OWN connection; hand it the live route ledger view
+        self.scheduler._lwd_route_peers = self._lwd_ledger.request_routes
         self._lwd_engine_index = int(
             self.vllm_config.parallel_config.data_parallel_index
         )
@@ -851,7 +856,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             connection
             for connection in increment.new_connections
             if connection.connection_id.cloud_id == self.lwd_config.instance_id
-            and connection.connection_id.dp_idx
+            and connection.connection_id.dp_idx // lwd_conn_fanout()
             == self.vllm_config.parallel_config.data_parallel_index
         ]
         for edge_id in increment.new_edge_ids:

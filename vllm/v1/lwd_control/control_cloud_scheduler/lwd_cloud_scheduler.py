@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import torch
 
 from vllm.config.lwd import LwdConnectionId
+from vllm.config.lwd.topology import lwd_conn_fanout
 from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import (
@@ -462,6 +463,17 @@ class LwdCloudScheduler(LwdBaseScheduler):
         edge_id, _ = parse_edge_id(request_id)
         lwd_config = self.vllm_config.lwd_config
         assert lwd_config is not None
+        # fan-out test mode: the abort notice must ride the request's OWN
+        # connection (the edge filters by the ROUTED connection); the engine
+        # injects the ledger's live request->peer routes after construction
+        if lwd_conn_fanout() > 1:
+            peer = getattr(self, "_lwd_route_peers", {}).get(request_id)
+            if peer is not None:
+                return LwdConnectionId(
+                    peer.instance_id,
+                    lwd_config.instance_id,
+                    peer.dp_rank,
+                )
         return LwdConnectionId(
             edge_id,
             lwd_config.instance_id,

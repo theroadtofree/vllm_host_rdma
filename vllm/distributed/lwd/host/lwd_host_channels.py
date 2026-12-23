@@ -52,6 +52,7 @@ from vllm.config.lwd.topology import (
     LwdDPConnection,
     LwdHostDataPlane,
     LwdQosDataPlane,
+    lwd_conn_fanout,
 )
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.lwd_logger import lwd_file_logger, lwd_logger
@@ -387,7 +388,10 @@ def _ensure_cloud_listener(
     key = (
         backend,
         conn.connection_id.cloud_id,
-        conn.connection_id.dp_idx,
+        # fan-out test mode: all N fan-out slices of one physical cloud DP
+        # share the same (addr, port) -- keying by the raw dp_idx would try
+        # to bind the same port N times
+        conn.connection_id.dp_idx // lwd_conn_fanout(),
     )
     listener = _UCX_LISTENERS.get(key)
     if listener is None:
@@ -551,7 +555,10 @@ def lwd_init_host_channels() -> None:
     local_conns = [
         conn
         for conn in connections
-        if role == "edge" or conn.connection_id.dp_idx == dp_rank
+        # fan-out test mode: a connection's dp_idx is dp*N + i; the cloud
+        # engine of physical dp d owns every fan-out slice of dp d
+        if role == "edge"
+        or conn.connection_id.dp_idx // lwd_conn_fanout() == dp_rank
     ]
     endpoint_conns = (
         local_conns if _my_instance_rank() == lwd_dp_endpoint_rank() else []
@@ -841,7 +848,8 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
             (
                 plan.backend,
                 conn.connection_id.cloud_id,
-                conn.connection_id.dp_idx,
+                # fan-out slices of one physical cloud DP share the listener
+                conn.connection_id.dp_idx // lwd_conn_fanout(),
             )
         )
         if listener is None:
@@ -850,7 +858,7 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
                 "cloud=%s dp=%d (the cloud DP's init must bind one)",
                 conn.connection_id,
                 conn.connection_id.cloud_id,
-                conn.connection_id.dp_idx,
+                conn.connection_id.dp_idx // lwd_conn_fanout(),
             )
             return False
     global _ALLOCATED_MB

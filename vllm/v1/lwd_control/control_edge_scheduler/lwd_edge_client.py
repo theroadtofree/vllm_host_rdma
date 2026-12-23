@@ -12,6 +12,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from typing import Any
 
 from vllm import envs
+from vllm.config.lwd.topology import lwd_conn_fanout
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
     mm_abi_header_value,
@@ -176,7 +177,9 @@ class LwdEdgePrefixClient:
             multimodal=multimodal,
         )
         headers[HEADER_CLOUD_ID] = str(cloud_id)
-        headers[HEADER_ENGINE_INDEX] = str(dp_idx)
+        # fan-out test mode: the cloud engine header carries the PHYSICAL
+        # dp (dp_idx // N) -- the connection slice's dp_idx is not an engine
+        headers[HEADER_ENGINE_INDEX] = str(dp_idx // lwd_conn_fanout())
         response = await self._post("/v1/lwd/probe", session, headers, body)
         try:
             if response.status != 200:
@@ -224,7 +227,8 @@ class LwdEdgePrefixClient:
         )
         headers["Accept"] = "text/event-stream"
         headers[HEADER_CLOUD_ID] = str(cloud_id)
-        headers[HEADER_ENGINE_INDEX] = str(dp_idx)
+        # fan-out test mode: physical dp, same as the probe header
+        headers[HEADER_ENGINE_INDEX] = str(dp_idx // lwd_conn_fanout())
         response = await self._post("/v1/lwd/activate", session, headers, body)
         if response.status != 200:
             try:

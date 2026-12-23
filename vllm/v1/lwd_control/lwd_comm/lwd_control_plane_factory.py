@@ -9,6 +9,7 @@ DP rank i connects to the cloud DP rank of the same index.
 """
 
 from vllm.config.lwd import LwdConfig
+from vllm.config.lwd.topology import lwd_conn_fanout
 from vllm.utils.network_utils import is_valid_ipv6_address, make_zmq_path
 from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
     LwdCloudControlPlane,
@@ -139,7 +140,9 @@ def _lwd_cloud_spec(
             sorted(
                 c.connection_id.edge_id
                 for c in lwd_config.connections
-                if c.connection_id.dp_idx == dp_rank
+                # fan-out test mode: every slice (dp*N + i) of this cloud
+                # engine's physical dp expects the same edges
+                if c.connection_id.dp_idx // lwd_conn_fanout() == dp_rank
             )
         ),
         # This cloud engine process's generation, wired in by the engine

@@ -23,6 +23,7 @@ from vllm.config.lwd import (
     LwdTopologyUpdateRejected,
     diff_topology,
 )
+from vllm.config.lwd.topology import lwd_conn_fanout
 from vllm.exceptions import VLLMValidationError
 from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.multimodal.cache import MultiModalCacheMissError
@@ -164,7 +165,9 @@ class LwdBaseEngineCore(EngineCoreProc):
             connections = tuple(
                 connection
                 for connection in self.lwd_config.connections
-                if connection.connection_id.dp_idx == dp_rank
+                # fan-out test mode: a slice dp_idx is dp*N + i; keep every
+                # slice of this process's physical dp
+                if connection.connection_id.dp_idx // lwd_conn_fanout() == dp_rank
             )
             lwd_observability.configure(
                 self.lwd_config.topology.observability,

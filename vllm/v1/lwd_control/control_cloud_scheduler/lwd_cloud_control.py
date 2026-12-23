@@ -30,6 +30,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from vllm.config.lwd.topology import lwd_conn_fanout
 from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_probe_answer import (
     lwd_answer_probe,
@@ -149,6 +150,9 @@ class LwdCloudControlBridge:
         timeout: float = 20.0,
     ) -> LwdProbeResult:
         """Peek one DP without creating a reservation or usage registration."""
+        # fan-out test mode: the probe target's dp_idx is the CONNECTION's
+        # (dp*N + i); the physical engine it must reach is dp_idx // N
+        dp_idx = dp_idx // lwd_conn_fanout()
         if not 0 <= dp_idx < len(self._command_queues):
             raise IndexError(f"invalid cloud DP index {dp_idx}")
         if not reply_key:
@@ -357,6 +361,8 @@ class LwdCloudControlBridge:
         kind = event.get("type")
         request = event.get("request")
         dp_idx = event.get("dp_idx")
+        # fan-out test mode: connection dp_idx (dp*N + i) -> physical dp
+        dp_idx = dp_idx // lwd_conn_fanout() if isinstance(dp_idx, int) else dp_idx
         if (
             kind
             not in (

@@ -10,6 +10,8 @@ sessions for its declared edges.
 import time
 from dataclasses import dataclass, field
 
+from vllm.config.lwd.topology import lwd_conn_fanout
+
 from .lwd_link_protocol import (
     LWD_DYNAMIC_LINK_PROTOCOL_VERSION,
     LWD_LINK_PROTOCOL_VERSION,
@@ -81,7 +83,14 @@ class LwdEdgeHandshake:
             raise LwdHandshakeError(f"unexpected {type(msg).__name__} from the cloud")
         expected = (
             self.hello.link_version,
-            self.hello.dp_rank,
+            # fan-out test mode: hello.dp_rank is the CONNECTION's dp_idx
+            # (dp_idx = dp*N + i); the cloud answers with its PHYSICAL dp
+            # rank (dp_idx // N), which is what the accept carries
+            (
+                self.hello.dp_rank // lwd_conn_fanout()
+                if lwd_conn_fanout() > 1
+                else self.hello.dp_rank
+            ),
             self.hello.dp_size,
             self.hello.session_id,
         )
@@ -252,10 +261,15 @@ class LwdCloudHandshake:
                 f"{LWD_LINK_PROTOCOL_VERSION}"
             )
         if hello.dp_rank != self._dp_rank:
-            return (
-                f"edge dp_rank {hello.dp_rank} reached cloud dp_rank "
-                f"{self._dp_rank}; check the control ports"
-            )
+            # fan-out test mode: hello.dp_rank is the CONNECTION's dp_idx
+            # (dp_idx = dp*N + i); the connection belongs to this cloud DP
+            # when its physical part matches
+            fanout = lwd_conn_fanout()
+            if not (fanout > 1 and hello.dp_rank // fanout == self._dp_rank):
+                return (
+                    f"edge dp_rank {hello.dp_rank} reached cloud dp_rank "
+                    f"{self._dp_rank}; check the control ports"
+                )
         if hello.dp_size != self._dp_size:
             return f"edge dp_size {hello.dp_size} != cloud dp_size {self._dp_size}"
         if hello.runner_kind != self._runner_kind:
