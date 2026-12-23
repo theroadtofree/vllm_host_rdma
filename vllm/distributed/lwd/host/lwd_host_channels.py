@@ -345,8 +345,10 @@ def _resolve_up_block_mb() -> int:
     return plan.up_block_mb
 
 
-# Per-rank host data-plane memory budget in MiB: an estimate above it fails
-# startup. 12 GiB covers the largest UP/DOWN block pair in use today.
+# Per-rank host data-plane memory budget in MiB: an advisory reference --
+# exceeding it logs a loud warning but no longer blocks startup or
+# runtime link establishment (capacity is the deployment's own decision;
+# the number stays as the documented sizing guideline).
 _HOST_MEM_BUDGET_MB = 12 * 1024
 
 
@@ -564,23 +566,33 @@ def lwd_init_host_channels() -> None:
     )
     limit_mb = _HOST_MEM_BUDGET_MB
     if need_mb > limit_mb:
-        raise RuntimeError(
-            "host data plane memory budget exceeded: "
-            f"need={need_mb}MiB limit={limit_mb}MiB per rank "
-            f"(links={links}, pools={links}, up_buffer_count={up_count}, "
-            f"down_buffer_count={down_count}, "
-            f"up_buffer_size={up_block_mb}, down_buffer_size={down_block_mb}); lower "
-            "the block sizes or counts in the topology file"
+        # advisory: over-budget must NOT block startup -- the deployment
+        # owns the capacity decision; we make the overage unmistakable
+        # in the default-visible log instead
+        lwd_logger.error(
+            "[LWD] host memory plan EXCEEDS the %dMiB per-rank guideline: "
+            "need=%dMiB (links=%d, pools=%d, up_buffer_count=%d, "
+            "down_buffer_count=%d, up_buffer_size=%d, down_buffer_size=%d) "
+            "-- proceeding anyway; verify host memory",
+            limit_mb,
+            need_mb,
+            links,
+            links,
+            up_count,
+            down_count,
+            up_block_mb,
+            down_block_mb,
         )
     lwd_file_logger.info(
         "[LWD] host memory plan links=%d pools=%d need=%dMiB limit=%dMiB "
-        "(up_buffer_count=%d down_buffer_count=%d)",
+        "(up_buffer_count=%d down_buffer_count=%d%s)",
         links,
         links,
         need_mb,
         limit_mb,
         up_count,
         down_count,
+        " OVER" if need_mb > limit_mb else "",
     )
 
     qos = _qos_data_plane()
@@ -847,15 +859,16 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
         + plan.down_buffer_count * plan.down_block_mb
     )
     if _ALLOCATED_MB + pair_mb > _HOST_MEM_BUDGET_MB:
+        # advisory: same policy as the init gate -- over-budget warns but
+        # does not refuse the link (capacity is the deployment's decision)
         lwd_logger.error(
-            "[LWD] runtime link %s refused: the per-rank host budget would "
-            "reach %d MiB (limit %d); lower the block sizes in the "
-            "topology file",
+            "[LWD] runtime link %s EXCEEDS the %dMiB per-rank guideline: "
+            "the budget would reach %d MiB -- proceeding anyway; verify "
+            "host memory",
             conn.connection_id,
-            _ALLOCATED_MB + pair_mb,
             _HOST_MEM_BUDGET_MB,
+            _ALLOCATED_MB + pair_mb,
         )
-        return False
     try:
         _build_connection_ios(conn, listener, plan)
     except Exception:

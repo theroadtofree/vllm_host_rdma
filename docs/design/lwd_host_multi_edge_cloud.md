@@ -166,9 +166,9 @@ flowchart LR
 - **方案**：
     - 保留现有 `_HOST_MEM_BUDGET_MB = 12 GiB`（`lwd_host_channels.py:194`），不新增 `host_memory_budget_mb`；
     - 计算保持不变：`pools = 2 × E_local`，`need_mb = E_local × (up_count × up + down_count × down)`（本角色的 count，见附录 A），启动日志打印 `links/pools/need/limit`；
-    - 超限时 fail fast；错误信息包含本地连接数、block 大小和当前上限，提示“超出当前多边多云规格”；
+    - 超限时**告警不拦截**：默认可见日志打印 need/limit 与超限明细，启动与运行期建链照常进行（容量由部署自行把关）；
     - 当前规格（以 2E2C 为代表）的 `need_mb` 低于 12 GiB，作为设计约束写入文档和部署检查。
-- **为什么可行**：每个连接两个池，池大小由 block 数和 block 大小唯一决定（`lwd_host_channels.py:197-207`）；当前规格的连接数乘 `4 × (up + down)` 远低于 12 GiB。固定上限能在启动期挡住规格膨胀，避免把 OOM 推迟到运行期，同时不扩大配置面。
+- **为什么可行**：每个连接两个池，池大小由 block 数和 block 大小唯一决定（`lwd_host_channels.py:197-207`）；当前规格的连接数乘 `4 × (up + down)` 远低于 12 GiB。固定上限仅作为规格基准线：超出时以醒目告警提示，不再阻止启动或建链（避免把内存问题变成可用性问题），同时不扩大配置面。
 - **否决的备选**：
     - 新增 `host_memory_budget_mb`：当前规格不需要，增加配置和回滚兼容面；未来规格扩大再单独评审；
     - 去掉上限、依赖 cgroup/OOM：会把失败点推迟到运行期，且 OOM 会拖垮整个 cloud engine；
@@ -284,7 +284,7 @@ flowchart LR
 | # | 问题 | 结论 |
 | --- | --- | --- |
 | Q1 | edge TP>1 是否本期支持 | **本期不支持**：不加启动校验，运行期首个 UP 缺 IO 报错；聚合设计另立 |
-| Q2 | 是否新增 host 内存预算配置 | **不新增**：保持固定 12 GiB；当前多边多云规格足够，超出规格启动失败，不通过配置绕过 |
+| Q2 | 是否新增 host 内存预算配置 | **不新增**：保持固定 12 GiB 作为告警基准线；超出时告警并照常启动/建链，不通过配置绕过 |
 | Q3 | cloud host endpoint 是否在 TP rank 间轮转 | **本期固定 TP0**：listener、stager、early-recv 都在 TP0；轮转留作后续性能项 |
 
 未决：**0 项**。Q1–Q3 已关闭，后续若规格或性能目标变化再新开评审。
@@ -300,7 +300,7 @@ flowchart LR
 | `data_plane_host.up_buffer_count` | 边 1 / 云 4 | 每连接 UP 通道块数：边=D2H staging 深度，云=slot 余量（ACK 门控摊薄） |
 | `data_plane_host.down_buffer_count` | 1 | 每连接 DOWN 通道块数（解码小帧为主，1 足够） |
 | `data_port` | 无默认 | 每个 cloud DP 必填，同地址唯一 |
-| host 内存预算 | 12 GiB | 固定值，本期不新增配置字段 |
+| host 内存预算 | 12 GiB | 告警基准线（超限不拦截启动/建链），不新增配置字段 |
 
 内存估算：
 
