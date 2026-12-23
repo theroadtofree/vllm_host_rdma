@@ -120,6 +120,32 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return result
 
 
+def lwd_conn_fanout() -> int:
+    """Test-only connection fan-out multiplier (env LWD_CONN_FANOUT).
+
+    >1 multiplies every (link, dp) pair into N connections with
+    synthetic dp_idx = dp_idx*N + i, read identically by both peers from
+    the same env -- one 1E1C pair then simulates an 8-cloud x dp=4 edge
+    (N=32) for capacity testing: the edge round-robins requests over all
+    N and pays the full N x (pools + threads) footprint. 1 = off.
+
+    The cloud side maps a connection to its physical DP with
+    dp_idx // N (see the ownership/handshake/probe relaxations); nothing
+    validates dp_idx against the yaml dp lists, so no other change is
+    needed for the identity itself."""
+    global _CONN_FANOUT
+    if _CONN_FANOUT is None:
+        raw = (os.environ.get("LWD_CONN_FANOUT") or "1").strip()
+        try:
+            _CONN_FANOUT = max(1, int(raw))
+        except ValueError:
+            _CONN_FANOUT = 1
+    return _CONN_FANOUT
+
+
+_CONN_FANOUT: int | None = None
+
+
 @dataclass(frozen=True, config=ConfigDict(extra="forbid"))
 class LwdHostDataPlane:
     """Settings of the host (RoCE) data plane; only meaningful when
@@ -1211,59 +1237,33 @@ class LwdTopology:
                             "an enabled coordination block"
                         )
 
-def lwd_conn_fanout() -> int:
-    """Test-only connection fan-out multiplier (env LWD_CONN_FANOUT).
-
-    >1 multiplies every (link, dp) pair into N connections with
-    synthetic dp_idx = dp_idx*N + i, read identically by both peers from
-    the same env -- one 1E1C pair then simulates an 8-cloud x dp=4 edge
-    (N=32) for capacity testing: the edge round-robins requests over all
-    N and pays the full N x (pools + threads) footprint. 1 = off.
-
-    The cloud side maps a connection to its physical DP with
-    dp_idx // N (see the ownership/handshake/probe relaxations); nothing
-    validates dp_idx against the yaml dp lists, so no other change is
-    needed for the identity itself."""
-    global _CONN_FANOUT
-    if _CONN_FANOUT is None:
-        raw = (os.environ.get("LWD_CONN_FANOUT") or "1").strip()
-        try:
-            _CONN_FANOUT = max(1, int(raw))
-        except ValueError:
-            _CONN_FANOUT = 1
-    return _CONN_FANOUT
-
-
-_CONN_FANOUT: int | None = None
-
-
-def connections(self, role: str, instance_id: int) -> tuple[LwdDPConnection, ...]:
-    """Describe every DP connection for an instance without opening sockets."""
-    assert self.instance_links is not None
-    self.instance(role, instance_id)
-    result = []
-    fanout = lwd_conn_fanout()
-    for link in self.instance_links:
-        local_id = link.edge if role == "edge" else link.cloud
-        if local_id != instance_id:
-            continue
-        edge = self.instance("edge", link.edge)
-        cloud = self.instance("cloud", link.cloud)
-        for edge_dp, cloud_dp in zip(edge.dp, cloud.dp):
-            for i in range(fanout):
-                dp_idx = (
-                    edge_dp.dp_idx * fanout + i
-                    if fanout > 1
-                    else edge_dp.dp_idx
-                )
-                result.append(
-                    LwdDPConnection(
-                        LwdConnectionId(link.edge, link.cloud, dp_idx),
-                        edge_dp,
-                        cloud_dp,
+    def connections(self, role: str, instance_id: int) -> tuple[LwdDPConnection, ...]:
+        """Describe every DP connection for an instance without opening sockets."""
+        assert self.instance_links is not None
+        self.instance(role, instance_id)
+        result = []
+        fanout = lwd_conn_fanout()
+        for link in self.instance_links:
+            local_id = link.edge if role == "edge" else link.cloud
+            if local_id != instance_id:
+                continue
+            edge = self.instance("edge", link.edge)
+            cloud = self.instance("cloud", link.cloud)
+            for edge_dp, cloud_dp in zip(edge.dp, cloud.dp):
+                for i in range(fanout):
+                    dp_idx = (
+                        edge_dp.dp_idx * fanout + i
+                        if fanout > 1
+                        else edge_dp.dp_idx
                     )
-                )
-    return tuple(result)
+                    result.append(
+                        LwdDPConnection(
+                            LwdConnectionId(link.edge, link.cloud, dp_idx),
+                            edge_dp,
+                            cloud_dp,
+                        )
+                    )
+        return tuple(result)
 
     def instance(self, role: str, instance_id: int) -> LwdInstance:
         if role not in ("edge", "cloud"):
