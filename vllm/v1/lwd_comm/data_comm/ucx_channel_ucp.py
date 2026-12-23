@@ -530,7 +530,11 @@ class LwdUcxChannel:
     def __init__(self, cfg: LwdUcxConfig | None = None, *, name: str = "") -> None:
         c = cfg or LwdUcxConfig()
         self._block_bytes = max(1, int(c.block_mb)) << 20
-        self._n_blocks = max(2, int(c.n_blocks))
+        # floor 1 (was 2): a single-block channel is a valid configured
+        # depth (data_plane_host.up/down_buffer_count, role default edge
+        # up=1); raising it here would silently diverge from the UCT
+        # backend and make the [ucx-mr] logs lie about the MR count
+        self._n_blocks = max(1, int(c.n_blocks))
         self._put_thresh = max(0, int(c.put_thresh))
         # UCT-level config injection (see _ChanLink: read, modify, init): keys are
         # UCX config names without the UCX_ prefix, written by ucp_config_modify
@@ -626,15 +630,18 @@ class LwdUcxChannel:
         *,
         cfg: LwdUcxConfig | None = None,
         auto_reconnect: bool = True,
+        label: str = "",
     ) -> LwdUcxChannel:
         """Client side: connect in the background (retry with backoff);
         rebuild the link automatically after a break (can be disabled).
+        ``label`` is appended to the channel name (the channel direction,
+        so log lines are attributable per direction).
 
         Returns the channel object at once (non-blocking); wait_ready()
         waits for the first connect, and submissions made before that
         wait in the queue in order.
         """
-        ch = cls(cfg, name=f"cli:{host}:{port}")
+        ch = cls(cfg, name=f"cli:{host}:{port}" + (f"/{label}" if label else ""))
         ch._role = "connect"
         logger.warning(
             "[ucx-chan] %s connect token=%#x hs=%ss",
@@ -653,7 +660,7 @@ class LwdUcxChannel:
 
     @classmethod
     def serve(
-        cls, host: str, port: int, *, cfg: LwdUcxConfig | None = None
+        cls, host: str, port: int, *, cfg: LwdUcxConfig | None = None, label: str = ""
     ) -> LwdUcxChannel:
         """Server side: loop on accept -- both the first connect and the
         reconnect after a break come in on the same port, and the new link
@@ -664,7 +671,7 @@ class LwdUcxChannel:
         DOWN through ``LwdUcxListener`` + ``serve_via`` (routed by
         handshake token).
         """
-        ch = cls(cfg, name=f"srv:{port}")
+        ch = cls(cfg, name=f"srv:{port}" + (f"/{label}" if label else ""))
         ch._role = "serve"
         ch._srv_fd = _sock.c_open()
         if ch._cfg_traffic_class is not None:
@@ -693,17 +700,20 @@ class LwdUcxChannel:
 
     @classmethod
     def serve_via(
-        cls, listener: LwdUcxListener, *, cfg: LwdUcxConfig | None = None
+        cls, listener: LwdUcxListener, *, cfg: LwdUcxConfig | None = None, label: str = ""
     ) -> LwdUcxChannel:
         """Shared-listener form: the channel does not bind, the listener
-        hands it connections by token.
+        hands it connections by token. ``label`` is appended to the channel
+        name (the channel direction).
 
         The listener must be registered before it is started; the
         listener's accept thread replaces the channel's own, and the
         IO/adopt logic is unchanged.
         """
         c = cfg or LwdUcxConfig()
-        ch = cls(c, name=f"srv:{listener.port}:{c.token:x}")
+        ch = cls(
+            c, name=f"srv:{listener.port}:{c.token:x}" + (f"/{label}" if label else "")
+        )
         ch._role = "serve"
         ch._listener = listener
         try:

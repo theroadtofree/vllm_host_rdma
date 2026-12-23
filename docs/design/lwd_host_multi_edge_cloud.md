@@ -41,8 +41,8 @@
    - cloud engine 逐连接建 hint/done MQ（`vllm/v1/lwd_control/control_cloud_scheduler/lwd_cloud_engine.py:144-169`）。
 
 6. **host 内存按连接线性增长，但 12 GiB 固定预算覆盖当前规格。**
-   - `BLOCKS_PER_CHANNEL = 4`（`vllm_ascend/distributed/lwd_data_plane/host/ucx_io.py:58`）。
-   - 每个连接 UP/DOWN 各一个池，需要 `4 × (up_buffer_size + down_buffer_size)` MiB。
+   - 每通道块数由 `data_plane_host.up/down_buffer_count` 配置（角色默认：边 UP 1 / 云 UP 4，DOWN 1）。
+   - 每个连接 UP/DOWN 各一个池，需要 `up_count × up_buffer_size + down_count × down_buffer_size` MiB（按本角色计）。
    - 当前预算固定为 `12 GiB`（`vllm_ascend/distributed/lwd_data_plane/host/lwd_host_channels.py:194`），按 `links = 2 × endpoint_conns` 计算（同文件 `:239-247`）。
    - 以 `up=128 MiB, down=32 MiB` 为例，每条连接约 `640 MiB`；当前多边多云规格的 edge/cloud 上限下总需求低于 12 GiB。超出规格时仍应在启动期 fail fast，而不是依赖运行期 OOM；本期不新增预算配置。
 
@@ -165,7 +165,7 @@ flowchart LR
 - **问题**：多边场景下内存需求随本地连接数线性增长；如果每增加一种规格就扩一个配置项，会把本可由规格约束住的容量问题变成运维配置问题。
 - **方案**：
     - 保留现有 `_HOST_MEM_BUDGET_MB = 12 GiB`（`lwd_host_channels.py:194`），不新增 `host_memory_budget_mb`；
-    - 计算保持不变：`pools = 2 × E_local`，`need_mb = E_local × BLOCKS_PER_CHANNEL × (up + down)`，启动日志打印 `links/pools/need/limit`；
+    - 计算保持不变：`pools = 2 × E_local`，`need_mb = E_local × (up_count × up + down_count × down)`（本角色的 count，见附录 A），启动日志打印 `links/pools/need/limit`；
     - 超限时 fail fast；错误信息包含本地连接数、block 大小和当前上限，提示“超出当前多边多云规格”；
     - 当前规格（以 2E2C 为代表）的 `need_mb` 低于 12 GiB，作为设计约束写入文档和部署检查。
 - **为什么可行**：每个连接两个池，池大小由 block 数和 block 大小唯一决定（`lwd_host_channels.py:197-207`）；当前规格的连接数乘 `4 × (up + down)` 远低于 12 GiB。固定上限能在启动期挡住规格膨胀，避免把 OOM 推迟到运行期，同时不扩大配置面。
@@ -297,17 +297,20 @@ flowchart LR
 | `data_plane_host.deployment` | `in_process` | `in_process` / `sidecar` |
 | `up_buffer_size` | 自动推导 | 默认 128 MiB 级别，按模型和 `max_num_batched_tokens` 推导 |
 | `down_buffer_size` | 32 MiB | DOWN 方向 |
-| `BLOCKS_PER_CHANNEL` | 4 | 每连接每方向池块数 |
+| `data_plane_host.up_buffer_count` | 边 1 / 云 4 | 每连接 UP 通道块数：边=D2H staging 深度，云=slot 余量（ACK 门控摊薄） |
+| `data_plane_host.down_buffer_count` | 1 | 每连接 DOWN 通道块数（解码小帧为主，1 足够） |
 | `data_port` | 无默认 | 每个 cloud DP 必填，同地址唯一 |
 | host 内存预算 | 12 GiB | 固定值，本期不新增配置字段 |
 
 内存估算：
 
 ```text
-need_mb(E, up, down) = E * 4 * (up + down)
+need_mb(E, up, down) = E * (up_count * up + down_count * down)
 ```
 
-其中 `E` 是该进程作为 endpoint 的本地连接数；cloud DP 取 edge 数，edge 取 cloud DP 数。
+其中 `E` 是该进程作为 endpoint 的本地连接数；cloud DP 取 edge 数，edge 取 cloud DP
+数；`up_count`/`down_count` 是**本角色**的块数（两侧可不对称：发送侧按对端 slot 数取模，
+接收侧按自己的块数落位）。
 
 ## 附录 B 排障清单
 

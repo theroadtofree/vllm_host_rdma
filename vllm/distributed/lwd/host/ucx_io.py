@@ -42,7 +42,6 @@ identical on both peers and verified per link at handshake.
 from __future__ import annotations
 
 import contextlib
-import os
 import queue
 import threading
 import time
@@ -64,31 +63,14 @@ from vllm.v1.lwd_observability import lwd_observability
 
 from ..lwd_types import LwdChannelType, LwdLinkError
 
-# Blocks per channel: absorbs the early frames and provides send backpressure.
-# Deploy-time override for the MR-count sizing experiments (env
-# LWD_BLOCKS_PER_CHANNEL): read the demand at 4 from the [ucx-mr]
-# in-flight peak / slot-wait / staging-wait probes, then lower it until
-# wait events appear -- the smallest wait-free value is the answer.
-def _env_blocks_per_channel() -> int:
-    raw = os.environ.get("LWD_BLOCKS_PER_CHANNEL", "")
-    if not raw:
-        return 4
-    try:
-        n = int(raw)
-    except ValueError:
-        logger.warning("LWD_BLOCKS_PER_CHANNEL=%r not an int; using 4", raw)
-        return 4
-    if n < 1:
-        logger.warning("LWD_BLOCKS_PER_CHANNEL=%d < 1; using 4", n)
-        return 4
-    return n
-
-
-BLOCKS_PER_CHANNEL = _env_blocks_per_channel()
-_BLOCKS_PER_CHANNEL_LOGGED = False
+# Blocks per channel moved to the topology yaml:
+# ``deployment.data_plane_host.up_buffer_count`` / ``down_buffer_count``
+# (role defaults: edge up 1 / cloud up 4, down 1; see LwdHostDataPlane).
+#
 # Early frames that arrived before their receive was pre-posted. The old
 # branch allowed 4096; leaving this at LwdUcxConfig's default caps the store
-# at BLOCKS_PER_CHANNEL and silently drops the oldest frame on overflow.
+# at the channel's block count and silently drops the oldest frame on
+# overflow.
 _EARLY_MAX = 4096
 _HS_TIMEOUT_S = 600.0
 # Poll tick of the submit-time reconnect wait (hot path cost when healthy:
@@ -110,6 +92,13 @@ class LwdBaseUcxChannelIoConfig:
     device: torch.device | str
     up_block_mb: int
     down_block_mb: int
+    up_buffer_count: int = 4
+    """Blocks of this role's UP channel: the edge's D2H staging depth /
+    the cloud's slot headroom. The wiring layer resolves the role default
+    (edge 1, cloud 4) from ``data_plane_host.up_buffer_count``."""
+    down_buffer_count: int = 4
+    """Blocks of this role's DOWN channel; ``data_plane_host
+    .down_buffer_count`` (role default 1 on both peers)."""
     host: str = ""
     port: int = 0
     serve: bool = False
@@ -179,21 +168,32 @@ class LwdBaseUcxChannelIo:
             )
         self._block_bytes = _block_mb << 20
         self._block_env = _block_env
-        global _BLOCKS_PER_CHANNEL_LOGGED
-        if not _BLOCKS_PER_CHANNEL_LOGGED:
-            _BLOCKS_PER_CHANNEL_LOGGED = True
-            # error level on purpose: the deployment log must prove the
-            # effective MR count without any log-level tuning
-            logger.error(
-                "[LWD] host data plane blocks-per-channel=%d "
-                "(env LWD_BLOCKS_PER_CHANNEL=%r)",
-                BLOCKS_PER_CHANNEL,
-                os.environ.get("LWD_BLOCKS_PER_CHANNEL", ""),
+        # Per-direction pool depth (data_plane_host.up/down_buffer_count;
+        # the wiring layer resolved the role defaults already): the UP
+        # channel takes up_buffer_count, the DOWN channel down_buffer_count
+        self._n_blocks = (
+            config.up_buffer_count
+            if channel is LwdChannelType.UP
+            else config.down_buffer_count
+        )
+        if int(self._n_blocks) < 1:
+            raise RuntimeError(
+                f"{self.tag}: buffer count must be >= 1, got {self._n_blocks}"
             )
+        # error level on purpose: the deployment log must prove the
+        # effective MR count without any log-level tuning
+        logger.error(
+            "[LWD] host data plane %s: blocks-per-channel=%d "
+            "(up_buffer_count=%d, down_buffer_count=%d)",
+            self.tag,
+            self._n_blocks,
+            config.up_buffer_count,
+            config.down_buffer_count,
+        )
         cfg = make_cfg(
             config.transport_backend,
             block_mb=self._block_bytes >> 20,
-            n_blocks=BLOCKS_PER_CHANNEL,
+            n_blocks=self._n_blocks,
             early_max=_EARLY_MAX,
             hs_timeout_s=_HS_TIMEOUT_S,
             token=config.token,
@@ -217,6 +217,10 @@ class LwdBaseUcxChannelIo:
             host=config.host,
             port=config.port,
             listener=config.listener,
+            # direction label in the channel name (lwd_up/lwd_down): the
+            # [ucx-mr] / [ucx-chan] log lines must be attributable per
+            # direction without guessing from the block size
+            label=self._channel.value,
         )
         self._submit_wait_ready_s = config.submit_wait_ready_s
         # Peer-restart recovery (embedded): the port IS the channel in

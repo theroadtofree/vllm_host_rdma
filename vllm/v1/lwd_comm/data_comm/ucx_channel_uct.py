@@ -436,8 +436,10 @@ class LwdUcxChannel:
     def __init__(self, cfg: LwdUcxConfig | None = None, *, name: str = "") -> None:
         c = cfg or LwdUcxConfig()
         self._block_bytes = max(1, int(c.block_mb)) << 20
-        # floor 1 (was 2): the single-MR debug config (BLOCKS_PER_CHANNEL=1)
-        # must not be silently raised, or the [ucx-mr] logs lie about the MR count
+        # floor 1 (was 2): a single-block channel is a valid configured
+        # depth (data_plane_host.up/down_buffer_count, role default edge
+        # up=1) and must not be silently raised, or the [ucx-mr] logs lie
+        # about the MR count
         self._n_blocks = max(1, int(c.n_blocks))
         self._cfg_traffic_class = c.traffic_class
         self._cfg_sl = c.sl
@@ -542,10 +544,13 @@ class LwdUcxChannel:
         *,
         cfg: LwdUcxConfig | None = None,
         auto_reconnect: bool = True,
+        label: str = "",
     ) -> LwdUcxChannel:
         """Client side: connect in the background (retry with backoff);
-        rebuild the link automatically after a break."""
-        ch = cls(cfg, name=f"cli:{host}:{port}")
+        rebuild the link automatically after a break. ``label`` is appended
+        to the channel name (the wiring layer passes the channel direction,
+        e.g. 'lwd_up', so the log lines are attributable per direction)."""
+        ch = cls(cfg, name=f"cli:{host}:{port}" + (f"/{label}" if label else ""))
         ch._role = "connect"
         logger.warning(
             "[ucx-chan] %s connect token=%#x hs=%ss",
@@ -564,10 +569,11 @@ class LwdUcxChannel:
 
     @classmethod
     def serve(
-        cls, host: str, port: int, *, cfg: LwdUcxConfig | None = None
+        cls, host: str, port: int, *, cfg: LwdUcxConfig | None = None, label: str = ""
     ) -> LwdUcxChannel:
-        """Server side on a dedicated port: accept, handshake, adopt."""
-        ch = cls(cfg, name=f"srv:{port}")
+        """Server side on a dedicated port: accept, handshake, adopt.
+        ``label`` is appended to the channel name (channel direction)."""
+        ch = cls(cfg, name=f"srv:{port}" + (f"/{label}" if label else ""))
         ch._role = "serve"
         ch._srv_fd = _sock.c_open()
         if ch._cfg_traffic_class is not None:
@@ -595,12 +601,15 @@ class LwdUcxChannel:
 
     @classmethod
     def serve_via(
-        cls, listener: LwdUcxListener, *, cfg: LwdUcxConfig | None = None
+        cls, listener: LwdUcxListener, *, cfg: LwdUcxConfig | None = None, label: str = ""
     ) -> LwdUcxChannel:
         """Shared-listener form: the channel does not bind, the listener
-        hands it connections by token."""
+        hands it connections by token. ``label`` is appended to the channel
+        name (channel direction)."""
         c = cfg or LwdUcxConfig()
-        ch = cls(c, name=f"srv:{listener.port}:{c.token:x}")
+        ch = cls(
+            c, name=f"srv:{listener.port}:{c.token:x}" + (f"/{label}" if label else "")
+        )
         ch._role = "serve"
         ch._listener = listener
         try:

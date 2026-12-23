@@ -97,6 +97,7 @@ def open_transport(
     port: int = 0,
     listener: Any = None,
     ctl_sock: str = "",
+    label: str = "",
 ) -> LwdUcxTransportPort:
     """Open one transport port for the given mode.
 
@@ -110,18 +111,23 @@ def open_transport(
     daemon (shared per (host,port), token routing); ctl_sock is the daemon
     ctl unix socket path (empty = default /tmp/lwd-host-comm-{uid}.sock,
     and the daemon is spawned on demand by this process).
+
+    ``label`` is appended to the embedded channel's name (the wiring layer
+    passes the channel direction, so [ucx-mr]/[ucx-chan] log lines
+    distinguish UP from DOWN without guessing from the block size); daemon
+    mode builds its channels inside the daemon process and takes no label.
     """
     if mode == "embedded":
         ch_cls = _backend.channel_class(cfg)
         if serve:
             if listener is not None:
-                return ch_cls.serve_via(listener, cfg=cfg)
-            return ch_cls.serve(host, port, cfg=cfg)
+                return ch_cls.serve_via(listener, cfg=cfg, label=label)
+            return ch_cls.serve(host, port, cfg=cfg, label=label)
         if not (host and port):
             raise RuntimeError(
                 "connect mode requires host and port (serve mode requires serve=True)"
             )
-        return ch_cls.connect(host, port, cfg=cfg)
+        return ch_cls.connect(host, port, cfg=cfg, label=label)
     if mode == "daemon":
         if listener is not None:
             raise RuntimeError(

@@ -39,6 +39,8 @@ class _IoConfig:
     device: str
     up_block_mb: int
     down_block_mb: int
+    up_buffer_count: int = 4
+    down_buffer_count: int = 4
     host: str = ""
     port: int = 0
     serve: bool = False
@@ -132,7 +134,6 @@ def _load_host_channels() -> types.SimpleNamespace:
             "_ucx_backend": types.SimpleNamespace(
                 listener_class=lambda backend: host.LwdUcxListener
             ),
-            "BLOCKS_PER_CHANNEL": 4,
             "get_current_vllm_config": lambda: None,
             "get_tensor_model_parallel_rank": lambda: 0,
             "logger": _Logger(),
