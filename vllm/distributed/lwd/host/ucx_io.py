@@ -438,6 +438,23 @@ class LwdBaseUcxChannelIo:
         with self._skip_lock:
             self._skip_armed.clear()
 
+    def mr_stats(self) -> dict:
+        """Point-in-time MR usage counters of this IO's channel (the
+        observability poll point for the online pressure signal)."""
+        return self._ch.mr_stats()
+
+    def set_mr_pressure_callback(
+        self,
+        cb: Callable[[dict], None] | None,
+        window_s: float = 10.0,
+        threshold: float = 0.5,
+    ) -> None:
+        """Register the online MR-pressure signal for this IO's channel:
+        fires when >= threshold (default 0.5) of a rolling window was spent
+        blocked on the staging pool or ACK-gated slots (edge: UP send;
+        cloud: DOWN send)."""
+        self._ch.set_mr_pressure_callback(cb, window_s=window_s, threshold=threshold)
+
     # ------------------------------------------------------------------ #
     # Send: pool block (acquire_staging) -> direct D2H -> ch.send        #
     # ------------------------------------------------------------------ #

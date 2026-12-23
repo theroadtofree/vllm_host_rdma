@@ -506,6 +506,16 @@ class LwdUcxChannel:
         self._mr_stage_wait_s = 0.0
         self._mr_stage_wait_max = 0.0
         self._mr_stage_wait_log_t = 0.0
+        # online pressure gauge (rolling window): fed from the wait paths;
+        # a sustained high blocked fraction means the MR count (or the
+        # peer's consumption rate) is gating this channel -- the runtime
+        # signal for automated action, not something to read from logs
+        self._mr_press_lock = threading.Lock()
+        self._mr_pressure_cb: Callable[[dict], None] | None = None
+        self._mr_win_s = 10.0
+        self._mr_press_th = 0.5
+        self._mr_press_t = 0.0
+        self._mr_press_base = (0, 0.0, 0, 0.0)  # (slot_n, slot_s, stage_n, stage_s)
 
         # user callbacks
         self._broken_cb: Callable[[BaseException], None] | None = None
@@ -670,6 +680,7 @@ class LwdUcxChannel:
                             self._mr_stage_wait_s / self._mr_stage_wait_n * 1e3,
                             len(self._pool),
                         )
+                    self._mr_pressure_tick(now)
                 return blk
             waited = True
             if self._stopped:
@@ -677,6 +688,89 @@ class LwdUcxChannel:
 
     def release_staging(self, blk: LwdUcxBlock) -> None:
         self._pool.release(blk)
+
+    def set_mr_pressure_callback(
+        self,
+        cb: Callable[[dict], None] | None,
+        window_s: float = 10.0,
+        threshold: float = 0.5,
+    ) -> None:
+        """Register the online MR-pressure signal: fired from the wait
+        paths when this channel's thread(s) spent >= ``threshold`` of the
+        last ``window_s`` blocked on the staging pool or ACK-gated slots.
+        The payload is the mr_stats() dict plus the window's blocked
+        fraction. The 0.5 default is calibrated as "demand ≈ 2x the
+        current pipeline capacity" (queueing-delay cliff territory);
+        lower it for earlier warning, raise it for fewer alarms."""
+        self._mr_pressure_cb = cb
+        self._mr_win_s = max(1.0, float(window_s))
+        self._mr_press_th = min(1.0, max(0.05, float(threshold)))
+
+    def mr_stats(self) -> dict:
+        """Point-in-time MR usage counters (observability poll point)."""
+        link = self._link
+        return {
+            "name": self._name,
+            "n_blocks": self._n_blocks,
+            "peer_n_slots": link.peer_n_slots if link is not None else 0,
+            "inflight_peak": self._mr_inflight_peak,
+            "slot_wait_n": self._mr_slot_wait_n,
+            "slot_wait_s": round(self._mr_slot_wait_s, 3),
+            "stage_wait_n": self._mr_stage_wait_n,
+            "stage_wait_s": round(self._mr_stage_wait_s, 3),
+        }
+
+    def _mr_pressure_tick(self, now: float) -> None:
+        """Rolling-window pressure check, fed from both wait paths: it is
+        only ever called when a wait happened (no waits == no pressure by
+        definition), at most once per window. Fires the registered callback
+        (and one ERROR line) when >= 50% of the window was blocked."""
+        with self._mr_press_lock:
+            if now - self._mr_press_t < self._mr_win_s:
+                return
+            if not self._mr_press_t:
+                # first call: take the baseline, no signal yet
+                self._mr_press_t = now
+                self._mr_press_base = (
+                    self._mr_slot_wait_n,
+                    self._mr_slot_wait_s,
+                    self._mr_stage_wait_n,
+                    self._mr_stage_wait_s,
+                )
+                return
+            elapsed = now - self._mr_press_t
+            _sn0, ss0, _gn0, gs0 = self._mr_press_base
+            blocked = min(
+                1.0,
+                ((self._mr_slot_wait_s - ss0) + (self._mr_stage_wait_s - gs0))
+                / elapsed,
+            )
+            self._mr_press_t = now
+            self._mr_press_base = (
+                self._mr_slot_wait_n,
+                self._mr_slot_wait_s,
+                self._mr_stage_wait_n,
+                self._mr_stage_wait_s,
+            )
+            fired = blocked >= self._mr_press_th
+        if not fired:
+            return
+        stats = self.mr_stats()
+        stats["window_s"] = round(self._mr_win_s, 1)
+        stats["window_blocked"] = round(blocked, 3)
+        logger.error(
+            "[ucx-mr] %s pressure: %.0f%% of the last %.0fs the data plane "
+            "made its thread wait (MR count or peer consumption is gating "
+            "this channel); stats=%r",
+            self._name,
+            blocked * 100,
+            self._mr_win_s,
+            stats,
+        )
+        cb = self._mr_pressure_cb
+        if cb is not None:
+            with contextlib.suppress(Exception):
+                cb(stats)
 
     def recv(
         self, tag: int, *, cb: Callable[[LwdUcxOp], None] | None = None
@@ -1487,6 +1581,7 @@ class LwdUcxChannel:
                     self._mr_slot_wait_max * 1e3,
                     self._mr_slot_wait_s / self._mr_slot_wait_n * 1e3,
                 )
+            self._mr_pressure_tick(now)
         self._slot_last[slot] = tag
         # in-flight MRs = slots with a put the peer has not ACKed yet (one
         # un-ACKed frame max per slot); the peak is the answer to "max MRs
