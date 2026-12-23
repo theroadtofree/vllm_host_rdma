@@ -166,6 +166,28 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
         if stamped is not None:
             return stamped
         worker = getattr(self, "worker", None)
+        # fan-out test mode: several connections share one edge, so the
+        # edge_id lookup below is ambiguous. Two authoritative sources, in
+        # arrival order: the stager's per-request ledger (set when the UP
+        # data is staged -- before the request can be scheduled) and the
+        # engine-injected route ledger (set at RequestNotify, i.e. before
+        # ADD; covers fully-prefix-cached requests that send no UP data)
+        stager = getattr(worker, "_lwd_stager", None) if worker is not None else None
+        req_conn_map = getattr(stager, "_req_connections", None)
+        routed = req_conn_map.get(req_id) if req_conn_map is not None else None
+        if routed is not None:
+            return routed
+        routes = getattr(worker, "_lwd_request_route_peers", None) if worker is not None else None
+        peer = routes.get(req_id) if routes else None
+        if peer is not None:
+            lwd_config = self.vllm_config.lwd_config
+            if lwd_config.topology.dynamic_membership:
+                return LwdConnectionId(
+                    peer.instance_id, lwd_config.instance.name, peer.dp_rank
+                )
+            return LwdConnectionId(
+                peer.instance_id, lwd_config.instance_id, peer.dp_rank
+            )
         connections = getattr(worker, "_lwd_connections", ())
         if not connections:
             return LwdConnectionId(0, 0, 0)

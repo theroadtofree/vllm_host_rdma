@@ -263,6 +263,21 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # fan-out test mode: the scheduler's abort notices ride each
         # request's OWN connection; hand it the live route ledger view
         self.scheduler._lwd_route_peers = self._lwd_ledger.request_routes
+        # Same live view for the runner's per-request connection resolution
+        # (several connections share one edge under fan-out): covers
+        # requests whose UP data has not been staged yet (e.g. fully
+        # prefix-cached, no UP frame) -- the route is registered at
+        # RequestNotify, before ADD can ever schedule the request. The
+        # endpoint worker (same process, TP0/PCP0) registered itself in its
+        # module global during init, which runs before this code.
+        from vllm_ascend.worker.lwd_cloud_model.lwd_cloud_worker import (
+            _ENDPOINT_WORKER,
+        )
+
+        if _ENDPOINT_WORKER is not None:
+            _ENDPOINT_WORKER._lwd_request_route_peers = (
+                self._lwd_ledger.request_routes
+            )
         self._lwd_engine_index = int(
             self.vllm_config.parallel_config.data_parallel_index
         )
