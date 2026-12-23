@@ -590,7 +590,7 @@ def lwd_init_host_channels() -> None:
             up_block_mb,
             down_block_mb,
         )
-    lwd_file_logger.info(
+    lwd_file_logger.error(
         "[LWD] host memory plan links=%d pools=%d need=%dMiB limit=%dMiB "
         "(up_buffer_count=%d down_buffer_count=%d%s)",
         links,
