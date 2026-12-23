@@ -434,6 +434,12 @@ class LwdEdgeDiscovery:
             return
         session = self._sessions.setdefault(descriptor.cloud_name, uuid.uuid4().hex)
         view = self._membership.prepare(descriptor, session)
+        # fan-out test mode: every (cloud, dp) becomes N slice connections
+        # (dp_idx = dp*N + i); the prepare request advertises the slice
+        # indices so a multi-dp cloud matches them per engine
+        from vllm.config.lwd.topology import lwd_conn_fanout
+
+        fanout = lwd_conn_fanout()
         request = LwdPrepareRequest(
             protocol_version=descriptor.protocol_version,
             edge_name=self._membership.edge_name,
@@ -441,15 +447,30 @@ class LwdEdgeDiscovery:
             cloud_name=descriptor.cloud_name,
             cloud_boot_id=descriptor.boot_id,
             descriptor_revision=descriptor.descriptor_revision,
-            dp_indices=tuple(endpoint.dp_idx for endpoint in descriptor.dp),
+            dp_indices=tuple(
+                endpoint.dp_idx * fanout + i
+                for endpoint in descriptor.dp
+                for i in range(fanout)
+            ),
             session=session,
             capability_digest=descriptor.capability_digest,
         )
         self._driver.prepare(descriptor, request)
+        # fan-out test mode: expand each (cloud, dp) key into N slice keys
+        # (dp_idx = dp*N + i) so the runtime layer builds N full data-plane
+        # connections (IOs/pools/threads) per cloud dp
         pending = [
-            key
+            slice_key
             for key in descriptor.connection_keys(self._membership.edge_name)
-            if not self._membership.ready(key.cloud_name, key.dp_idx)
+            for slice_key in (
+                (key,)
+                if fanout == 1
+                else tuple(
+                    LwdConnectionKey(key.edge_name, key.cloud_name, key.dp_idx * fanout + i)
+                    for i in range(fanout)
+                )
+            )
+            if not self._membership.ready(slice_key.cloud_name, slice_key.dp_idx)
         ]
         if pending:
             # A cloud opens its routes only after every DP is ready. Submit all
@@ -463,7 +484,9 @@ class LwdEdgeDiscovery:
                     )
                 )
             for key in pending:
-                self._membership.mark_dp_ready(view, key.dp_idx)
+                # fan-out: the membership view tracks PHYSICAL dps; every
+                # slice of a dp marks the same physical readiness (idempotent)
+                self._membership.mark_dp_ready(view, key.dp_idx // fanout)
         self._driver.on_ready(view)
         previous_session = self._retired_sessions.pop(descriptor.cloud_name, None)
         if previous_session is not None:

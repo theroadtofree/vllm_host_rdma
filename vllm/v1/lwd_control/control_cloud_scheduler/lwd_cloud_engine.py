@@ -805,10 +805,15 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
 
     def _lwd_connection_of(self, peer: LwdPeer) -> LwdConnectionId:
         if self.lwd_config.topology.dynamic_membership:
+            # fan-out test mode: peer.dp_rank is the CONNECTION's slice index
+            # (dp*N + i); for a non-fan-out deployment it equals this
+            # engine's index exactly (an edge only ever dials engine d with
+            # dp_rank d), so this is identity in production and
+            # slice-aware under LWD_CONN_FANOUT
             return LwdConnectionId(
                 peer.instance_id,
                 self.lwd_config.instance.name,
-                self._lwd_engine_index,
+                peer.dp_rank,
             )
         return LwdConnectionId(
             peer.instance_id, self.lwd_config.instance_id, peer.dp_rank

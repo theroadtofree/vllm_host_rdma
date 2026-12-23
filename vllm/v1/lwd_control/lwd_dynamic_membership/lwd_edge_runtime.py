@@ -42,12 +42,15 @@ if TYPE_CHECKING:
 
 def _lwd_make_connection(command: LwdEdgeCommand) -> LwdDPConnection:
     from vllm.config.lwd import LwdConnectionId, LwdDP, LwdDPConnection
+    from vllm.config.lwd.topology import lwd_conn_fanout
 
     key = command.key
     assert key is not None
-    endpoint = command.descriptor.dp[key.dp_idx]
+    # fan-out test mode: a slice key's dp_idx is dp*N + i; the endpoint and
+    # ports belong to the PHYSICAL dp, the connection id keeps the slice
+    endpoint = command.descriptor.dp[key.dp_idx // lwd_conn_fanout()]
     cloud = LwdDP(
-        dp_idx=endpoint.dp_idx,
+        dp_idx=key.dp_idx,
         addr=endpoint.addr,
         ctrl_port=endpoint.ctrl_port,
         data_port=endpoint.data_port,
