@@ -494,6 +494,16 @@ class LwdUcxChannel:
         self._mr_inflight_peak = 0  # peak concurrent un-ACKed put slots
         self._mr_slots_used: set[int] = set()  # distinct peer slots ever used
         self._mr_targeted_used = False  # targeted (zero-copy) put seen
+        # contention counters (the MR-count probe): a slot wait = the put
+        # found its ACK-gated slot still busy; a staging wait = the D2H
+        # producer found no free block. Zero waits at N blocks means N is
+        # NOT the bottleneck; the event count is the demand above N.
+        self._mr_slot_wait_n = 0
+        self._mr_slot_wait_s = 0.0
+        self._mr_slot_wait_max = 0.0
+        self._mr_stage_wait_n = 0
+        self._mr_stage_wait_s = 0.0
+        self._mr_stage_wait_max = 0.0
 
         # user callbacks
         self._broken_cb: Callable[[BaseException], None] | None = None
@@ -623,10 +633,32 @@ class LwdUcxChannel:
     def acquire_staging(self) -> LwdUcxBlock:
         if not self._pool_staging:
             raise RuntimeError(f"acquire_staging on non-staging channel {self._name}")
+        t_wait: float | None = None
         while True:
             blk = self._pool.get(timeout=0.05)
             if blk is not None:
+                if t_wait is not None:
+                    self._mr_stage_wait_n += 1
+                    dt = time.monotonic() - t_wait
+                    self._mr_stage_wait_s += dt
+                    if dt > self._mr_stage_wait_max:
+                        self._mr_stage_wait_max = dt
+                    if self._mr_stage_wait_n == 1 or self._mr_stage_wait_n % 100 == 0:
+                        logger.error(
+                            "[ucx-mr] %s staging-wait: events=%d total=%.3fs "
+                            "max=%.1fms mean=%.2fms (D2H producer blocked on "
+                            "the %d-block staging pool; demand exceeds the "
+                            "current MR count)",
+                            self._name,
+                            self._mr_stage_wait_n,
+                            self._mr_stage_wait_s,
+                            self._mr_stage_wait_max * 1e3,
+                            self._mr_stage_wait_s / self._mr_stage_wait_n * 1e3,
+                            len(self._pool),
+                        )
                 return blk
+            if t_wait is None:
+                t_wait = time.monotonic()
             if self._stopped:
                 raise RuntimeError(f"staging wait aborted (shutdown) on {self._name}")
 
@@ -1406,14 +1438,34 @@ class LwdUcxChannel:
                 link.peer_n_slots,
                 tag,
             )
+        t_wait0: float | None = None
         while (
             slot in self._slot_last
             and self._slot_acked.get(slot, -1) < self._slot_last[slot]
         ):
             if self._broken or self._stopped or self._link is not link:
                 raise RuntimeError(f"put slot {slot} wait aborted (link changed)")
+            if t_wait0 is None:
+                t_wait0 = time.monotonic()
             if not link.progress():
                 time.sleep(0.0002)
+        if t_wait0 is not None:
+            self._mr_slot_wait_n += 1
+            dt = time.monotonic() - t_wait0
+            self._mr_slot_wait_s += dt
+            if dt > self._mr_slot_wait_max:
+                self._mr_slot_wait_max = dt
+            if self._mr_slot_wait_n == 1 or self._mr_slot_wait_n % 100 == 0:
+                logger.error(
+                    "[ucx-mr] %s slot-wait: events=%d total=%.3fs max=%.1fms "
+                    "mean=%.2fms (put blocked on an ACK-gated slot; "
+                    "demand exceeds the current MR count)",
+                    self._name,
+                    self._mr_slot_wait_n,
+                    self._mr_slot_wait_s,
+                    self._mr_slot_wait_max * 1e3,
+                    self._mr_slot_wait_s / self._mr_slot_wait_n * 1e3,
+                )
         self._slot_last[slot] = tag
         # in-flight MRs = slots with a put the peer has not ACKed yet (one
         # un-ACKed frame max per slot); the peak is the answer to "max MRs

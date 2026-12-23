@@ -42,6 +42,7 @@ identical on both peers and verified per link at handshake.
 from __future__ import annotations
 
 import contextlib
+import os
 import queue
 import threading
 import time
@@ -64,9 +65,27 @@ from vllm.v1.lwd_observability import lwd_observability
 from ..lwd_types import LwdChannelType, LwdLinkError
 
 # Blocks per channel: absorbs the early frames and provides send backpressure.
-# Temporarily 1 for the [ucx-mr] debug run (was 4): one MR per channel, the
-# put path serializes on a single ACK-gated slot. Restore to 4 afterwards.
-BLOCKS_PER_CHANNEL = 1
+# Deploy-time override for the MR-count sizing experiments (env
+# LWD_BLOCKS_PER_CHANNEL): read the demand at 4 from the [ucx-mr]
+# in-flight peak / slot-wait / staging-wait probes, then lower it until
+# wait events appear -- the smallest wait-free value is the answer.
+def _env_blocks_per_channel() -> int:
+    raw = os.environ.get("LWD_BLOCKS_PER_CHANNEL", "")
+    if not raw:
+        return 4
+    try:
+        n = int(raw)
+    except ValueError:
+        logger.warning("LWD_BLOCKS_PER_CHANNEL=%r not an int; using 4", raw)
+        return 4
+    if n < 1:
+        logger.warning("LWD_BLOCKS_PER_CHANNEL=%d < 1; using 4", n)
+        return 4
+    return n
+
+
+BLOCKS_PER_CHANNEL = _env_blocks_per_channel()
+_BLOCKS_PER_CHANNEL_LOGGED = False
 # Early frames that arrived before their receive was pre-posted. The old
 # branch allowed 4096; leaving this at LwdUcxConfig's default caps the store
 # at BLOCKS_PER_CHANNEL and silently drops the oldest frame on overflow.
@@ -160,6 +179,17 @@ class LwdBaseUcxChannelIo:
             )
         self._block_bytes = _block_mb << 20
         self._block_env = _block_env
+        global _BLOCKS_PER_CHANNEL_LOGGED
+        if not _BLOCKS_PER_CHANNEL_LOGGED:
+            _BLOCKS_PER_CHANNEL_LOGGED = True
+            # error level on purpose: the deployment log must prove the
+            # effective MR count without any log-level tuning
+            logger.error(
+                "[LWD] host data plane blocks-per-channel=%d "
+                "(env LWD_BLOCKS_PER_CHANNEL=%r)",
+                BLOCKS_PER_CHANNEL,
+                os.environ.get("LWD_BLOCKS_PER_CHANNEL", ""),
+            )
         cfg = make_cfg(
             config.transport_backend,
             block_mb=self._block_bytes >> 20,
