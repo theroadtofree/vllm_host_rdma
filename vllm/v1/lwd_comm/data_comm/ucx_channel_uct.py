@@ -501,9 +501,11 @@ class LwdUcxChannel:
         self._mr_slot_wait_n = 0
         self._mr_slot_wait_s = 0.0
         self._mr_slot_wait_max = 0.0
+        self._mr_slot_wait_log_t = 0.0
         self._mr_stage_wait_n = 0
         self._mr_stage_wait_s = 0.0
         self._mr_stage_wait_max = 0.0
+        self._mr_stage_wait_log_t = 0.0
 
         # user callbacks
         self._broken_cb: Callable[[BaseException], None] | None = None
@@ -633,17 +635,29 @@ class LwdUcxChannel:
     def acquire_staging(self) -> LwdUcxBlock:
         if not self._pool_staging:
             raise RuntimeError(f"acquire_staging on non-staging channel {self._name}")
-        t_wait: float | None = None
+        # t0 before the first get: the poll timeout IS the wait (the queue's
+        # condition blocks inside get), so the measured duration covers the
+        # first 50ms poll too -- starting the clock only after a failed poll
+        # would undercount every event by up to one poll cycle
+        t0 = time.monotonic()
+        waited = False
         while True:
             blk = self._pool.get(timeout=0.05)
             if blk is not None:
-                if t_wait is not None:
+                if waited:
+                    now = time.monotonic()
                     self._mr_stage_wait_n += 1
-                    dt = time.monotonic() - t_wait
-                    self._mr_stage_wait_s += dt
-                    if dt > self._mr_stage_wait_max:
-                        self._mr_stage_wait_max = dt
-                    if self._mr_stage_wait_n == 1 or self._mr_stage_wait_n % 100 == 0:
+                    self._mr_stage_wait_s += now - t0
+                    if now - t0 > self._mr_stage_wait_max:
+                        self._mr_stage_wait_max = now - t0
+                    # first event + every 100th + at most one line per minute
+                    # with new events (same policy as the slot-wait log)
+                    if (
+                        self._mr_stage_wait_n == 1
+                        or self._mr_stage_wait_n % 100 == 0
+                        or now - self._mr_stage_wait_log_t >= 60.0
+                    ):
+                        self._mr_stage_wait_log_t = now
                         logger.error(
                             "[ucx-mr] %s staging-wait: events=%d total=%.3fs "
                             "max=%.1fms mean=%.2fms (D2H producer blocked on "
@@ -657,8 +671,7 @@ class LwdUcxChannel:
                             len(self._pool),
                         )
                 return blk
-            if t_wait is None:
-                t_wait = time.monotonic()
+            waited = True
             if self._stopped:
                 raise RuntimeError(f"staging wait aborted (shutdown) on {self._name}")
 
@@ -1450,12 +1463,20 @@ class LwdUcxChannel:
             if not link.progress():
                 time.sleep(0.0002)
         if t_wait0 is not None:
+            now = time.monotonic()
             self._mr_slot_wait_n += 1
-            dt = time.monotonic() - t_wait0
-            self._mr_slot_wait_s += dt
-            if dt > self._mr_slot_wait_max:
-                self._mr_slot_wait_max = dt
-            if self._mr_slot_wait_n == 1 or self._mr_slot_wait_n % 100 == 0:
+            self._mr_slot_wait_s += now - t_wait0
+            if now - t_wait0 > self._mr_slot_wait_max:
+                self._mr_slot_wait_max = now - t_wait0
+            # first event + every 100th + at most one line per minute with
+            # new events: the aggregate stays readable over a whole run
+            # (events between logs are invisible otherwise)
+            if (
+                self._mr_slot_wait_n == 1
+                or self._mr_slot_wait_n % 100 == 0
+                or now - self._mr_slot_wait_log_t >= 60.0
+            ):
+                self._mr_slot_wait_log_t = now
                 logger.error(
                     "[ucx-mr] %s slot-wait: events=%d total=%.3fs max=%.1fms "
                     "mean=%.2fms (put blocked on an ACK-gated slot; "
