@@ -1534,7 +1534,16 @@ class LwdUcxChannel:
             return
         if tag & _TAG_ACK:
             (ack_tag,) = _AKP.unpack(data[: _AKP.size])
-            slot = ack_tag % self._n_blocks
+            # the lease bucket must use the SEND-side modulo (the peer's slot
+            # count), not our own pool size: with asymmetric configs (e.g.
+            # edge n=1 / cloud n=4) self._n_blocks files ACKs into the wrong
+            # bucket, the slot never releases and the sender dead-waits
+            peer_n = (
+                self._link.peer_n_slots
+                if self._link is not None and self._link.peer_n_slots
+                else self._n_blocks
+            )
+            slot = ack_tag % peer_n
             if ack_tag > self._slot_acked.get(slot, -1):
                 self._slot_acked[slot] = ack_tag
             return
