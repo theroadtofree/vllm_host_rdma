@@ -180,7 +180,7 @@ class LwdBaseUcxChannelIo:
             )
         # error level on purpose: the deployment log must prove the
         # effective MR count without any log-level tuning
-        logger.error(
+        lwd_logger.error(
             "[LWD] host data plane %s: blocks-per-channel=%d "
             "(up_buffer_count=%d, down_buffer_count=%d)",
             self.tag,

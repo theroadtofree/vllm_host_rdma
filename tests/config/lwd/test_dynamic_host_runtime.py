@@ -138,7 +138,6 @@ def _load_host_channels() -> types.SimpleNamespace:
             "get_current_vllm_config": lambda: None,
             "get_tensor_model_parallel_rank": lambda: 0,
             "lwd_logger": _Logger(),
-            "lwd_file_logger": _Logger(),
             "hash_layer_count": lambda config: 0,
             "register_data_plane_add_hook": lambda hook: None,
             "ucx_block_policy": types.SimpleNamespace(
