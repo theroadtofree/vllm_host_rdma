@@ -178,9 +178,11 @@ class LwdBaseUcxChannelIo:
             raise RuntimeError(
                 f"{self.tag}: buffer count must be >= 1, got {self._n_blocks}"
             )
-        # error level on purpose: the deployment log must prove the
-        # effective MR count without any log-level tuning
-        lwd_logger.error(
+        # info, not error: a config echo, not a fault. Since the
+        # lwd_logger unification, visibility is gated by
+        # VLLM_LWD_LOG_LEVEL (default: disable) regardless of level, so
+        # error only landed this line among real errors.
+        lwd_logger.info(
             "[LWD] host data plane %s: blocks-per-channel=%d "
             "(up_buffer_count=%d, down_buffer_count=%d)",
             self.tag,
