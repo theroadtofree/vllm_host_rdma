@@ -530,7 +530,11 @@ class LwdUcxChannel:
     def __init__(self, cfg: LwdUcxConfig | None = None, *, name: str = "") -> None:
         c = cfg or LwdUcxConfig()
         self._block_bytes = max(1, int(c.block_mb)) << 20
-        self._n_blocks = max(2, int(c.n_blocks))
+        # floor 1 (was 2): a single-block channel is a valid configured
+        # depth (data_plane_host.up/down_buffer_count, role default edge
+        # up=1); raising it here would silently diverge from the UCT
+        # backend and make the deployment log lie about the MR count
+        self._n_blocks = max(1, int(c.n_blocks))
         self._put_thresh = max(0, int(c.put_thresh))
         # UCT-level config injection (see _ChanLink: read, modify, init): keys are
         # UCX config names without the UCX_ prefix, written by ucp_config_modify

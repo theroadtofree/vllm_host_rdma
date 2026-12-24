@@ -65,7 +65,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_data_plane_hooks import (
 from ..lwd_types import LwdChannelType
 from . import ucx_block_policy
 from .ucx_io import (
-    BLOCKS_PER_CHANNEL,
     LwdBaseUcxChannelIo,
     LwdBaseUcxChannelIoConfig,
 )
@@ -133,6 +132,8 @@ class LwdHostLinkPlan:
     device: str
     up_block_mb: int
     down_block_mb: int
+    up_buffer_count: int
+    down_buffer_count: int
     qos: LwdQosDataPlane
     sidecar: bool
     backend: Literal["uct", "ucp"] = "uct"
@@ -246,6 +247,29 @@ def _host_plane() -> LwdHostDataPlane:
     return host_plane
 
 
+def _resolve_buffer_counts(role: str) -> tuple[int, int]:
+    """(up_count, down_count) of THIS role: the yaml's
+    ``data_plane_host.up/down_buffer_count`` when set, else the role
+    default (edge UP 1 / cloud UP 4; DOWN 1 on both roles -- UP carries
+    the [ucx-mr] sizing experiment results: the edge's single staging
+    block is not the bottleneck, the cloud's 4 slots buy ACK-gating
+    headroom)."""
+    plane = _host_plane()
+    up_c = plane.up_buffer_count
+    if up_c is None:
+        up_c = 4 if role == "cloud" else 1
+    down_c = plane.down_buffer_count
+    if down_c is None:
+        down_c = 1
+    up_c, down_c = int(up_c), int(down_c)
+    if up_c < 1 or down_c < 1:
+        raise ValueError(
+            "[LWD] data_plane_host.up/down_buffer_count must be >= 1, got "
+            f"up={up_c} down={down_c}"
+        )
+    return up_c, down_c
+
+
 def _resolve_up_block_mb() -> int:
     """Both peers derive the same UP block from the same model config.
 
@@ -321,22 +345,32 @@ def _resolve_up_block_mb() -> int:
     return plan.up_block_mb
 
 
-# Per-rank host data-plane memory budget in MiB: an estimate above it fails
-# startup. 12 GiB covers the largest UP/DOWN block pair in use today.
+# Per-rank host data-plane memory budget in MiB: an advisory reference --
+# exceeding it logs a loud warning but no longer blocks startup or
+# runtime link establishment (capacity is the deployment's own decision;
+# the number stays as the documented sizing guideline).
 _HOST_MEM_BUDGET_MB = 12 * 1024
 
 
-def _host_memory_need_mb(channels: int, *, up_block_mb: int, down_block_mb: int) -> int:
+def _host_memory_need_mb(
+    channels: int,
+    *,
+    up_block_mb: int,
+    down_block_mb: int,
+    up_count: int,
+    down_count: int,
+) -> int:
     """Host data-plane memory estimate: one pool per channel.
 
     A send direction reuses its channel's pool as D2H staging, so pools =
     channels; ``channels=2`` (UP/DOWN per connection) gives
-    BLOCKS_PER_CHANNEL * (up + down) per connection pair.
+    up_count*up + down_count*down per connection pair, with THIS role's
+    counts (the two peers pay their own, possibly different, counts).
     """
     up_mb = int(up_block_mb)
     down_mb = int(down_block_mb)
     pairs = channels // 2
-    return pairs * BLOCKS_PER_CHANNEL * (up_mb + down_mb)
+    return pairs * (int(up_count) * up_mb + int(down_count) * down_mb)
 
 
 def _ensure_cloud_listener(
@@ -500,13 +534,15 @@ def lwd_init_host_channels() -> None:
     dp_rank = _my_dp_rank()
     up_block_mb = _resolve_up_block_mb()
     down_block_mb = _host_plane().down_buffer_size
+    up_count, down_count = _resolve_buffer_counts(role)
     # Sidecar deployment: a dedicated transport daemon owns the listeners and
     # engines ATTACH through the ctl socket ("daemon" mode of open_transport).
     _sidecar = _host_plane().deployment == "sidecar"
 
-    # Host memory budget gate: every link owns one pool of BLOCKS_PER_CHANNEL
-    # blocks (a send direction reuses its channel's pool as D2H staging, no
-    # extra arena), so need = links/2 * BLOCKS_PER_CHANNEL * (up + down).
+    # Host memory budget gate: every link owns one pool per direction (a
+    # send direction reuses its channel's pool as D2H staging, no extra
+    # arena), so need = pairs * (up_count*up + down_count*down) with this
+    # role's counts.
     #
     # A cloud engine owns exactly one DP (its own); ONE edge engine serves every
     # DP connection of its instance, so it holds them all no matter what its own
@@ -522,23 +558,41 @@ def lwd_init_host_channels() -> None:
     )
     links = 2 * len(endpoint_conns)
     need_mb = _host_memory_need_mb(
-        links, up_block_mb=up_block_mb, down_block_mb=down_block_mb
+        links,
+        up_block_mb=up_block_mb,
+        down_block_mb=down_block_mb,
+        up_count=up_count,
+        down_count=down_count,
     )
     limit_mb = _HOST_MEM_BUDGET_MB
     if need_mb > limit_mb:
-        raise RuntimeError(
-            "host data plane memory budget exceeded: "
-            f"need={need_mb}MiB limit={limit_mb}MiB per rank "
-            f"(links={links}, pools={links}, blocks_per_channel={BLOCKS_PER_CHANNEL}, "
-            f"up_buffer_size={up_block_mb}, down_buffer_size={down_block_mb}); lower "
-            "the block sizes in the topology file"
+        # advisory: over-budget must NOT block startup -- the deployment
+        # owns the capacity decision; we make the overage unmistakable
+        # in the default-visible log instead
+        lwd_logger.error(
+            "[LWD] host memory plan EXCEEDS the %dMiB per-rank guideline: "
+            "need=%dMiB (links=%d, pools=%d, up_buffer_count=%d, "
+            "down_buffer_count=%d, up_buffer_size=%d, down_buffer_size=%d) "
+            "-- proceeding anyway; verify host memory",
+            limit_mb,
+            need_mb,
+            links,
+            links,
+            up_count,
+            down_count,
+            up_block_mb,
+            down_block_mb,
         )
     lwd_file_logger.info(
-        "[LWD] host memory plan links=%d pools=%d need=%dMiB limit=%dMiB",
+        "[LWD] host memory plan links=%d pools=%d need=%dMiB limit=%dMiB "
+        "(up_buffer_count=%d down_buffer_count=%d%s)",
         links,
         links,
         need_mb,
         limit_mb,
+        up_count,
+        down_count,
+        " OVER" if need_mb > limit_mb else "",
     )
 
     qos = _qos_data_plane()
@@ -547,6 +601,8 @@ def lwd_init_host_channels() -> None:
         device=get_current_vllm_config().device_config.device_type,
         up_block_mb=up_block_mb,
         down_block_mb=down_block_mb,
+        up_buffer_count=up_count,
+        down_buffer_count=down_count,
         qos=qos,
         sidecar=_sidecar,
         backend=getattr(_host_plane(), "backend", "uct"),
@@ -681,6 +737,8 @@ def _build_connection_ios(
                     device=plan.device,
                     up_block_mb=plan.up_block_mb,
                     down_block_mb=plan.down_block_mb,
+                    up_buffer_count=plan.up_buffer_count,
+                    down_buffer_count=plan.down_buffer_count,
                     host=addr,
                     port=port,
                     serve=serve,
@@ -796,17 +854,21 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
             )
             return False
     global _ALLOCATED_MB
-    pair_mb = BLOCKS_PER_CHANNEL * (plan.up_block_mb + plan.down_block_mb)
+    pair_mb = (
+        plan.up_buffer_count * plan.up_block_mb
+        + plan.down_buffer_count * plan.down_block_mb
+    )
     if _ALLOCATED_MB + pair_mb > _HOST_MEM_BUDGET_MB:
+        # advisory: same policy as the init gate -- over-budget warns but
+        # does not refuse the link (capacity is the deployment's decision)
         lwd_logger.error(
-            "[LWD] runtime link %s refused: the per-rank host budget would "
-            "reach %d MiB (limit %d); lower the block sizes in the "
-            "topology file",
+            "[LWD] runtime link %s EXCEEDS the %dMiB per-rank guideline: "
+            "the budget would reach %d MiB -- proceeding anyway; verify "
+            "host memory",
             conn.connection_id,
-            _ALLOCATED_MB + pair_mb,
             _HOST_MEM_BUDGET_MB,
+            _ALLOCATED_MB + pair_mb,
         )
-        return False
     try:
         _build_connection_ios(conn, listener, plan)
     except Exception:
@@ -854,7 +916,10 @@ def lwd_remove_runtime_connection(connection: LwdConnectionId) -> bool:
     global _ALLOCATED_MB
     plan = _CACHED_PLAN
     if plan is not None:
-        pair_mb = BLOCKS_PER_CHANNEL * (plan.up_block_mb + plan.down_block_mb)
+        pair_mb = (
+            plan.up_buffer_count * plan.up_block_mb
+            + plan.down_buffer_count * plan.down_block_mb
+        )
         _ALLOCATED_MB = max(0, _ALLOCATED_MB - pair_mb)
     lwd_logger.info("[LWD] runtime connection removed: %s", connection)
     return True

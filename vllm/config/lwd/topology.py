@@ -134,6 +134,18 @@ class LwdHostDataPlane:
     down_buffer_size: LwdCount = 32
     """DOWN (cloud->edge) block size in MB; identical on both peers."""
 
+    up_buffer_count: LwdCount | None = None
+    """UP (edge->cloud) blocks per channel: the edge's D2H staging depth
+    (edge side) and the slot headroom awaiting cloud consumption (cloud
+    side). Omitted = role default: edge 1, cloud 4. Asymmetric counts are
+    valid (the sender writes tag % peer_n_slots, the receiver reads
+    tag % its own) but must be >= 1."""
+
+    down_buffer_count: LwdCount | None = None
+    """DOWN (cloud->edge) blocks per channel: the cloud's D2H staging depth
+    (cloud side) and the edge's receive slots (edge side). Omitted = 1 on
+    both roles; DOWN traffic is decode-sized, so 1 suffices."""
+
     deployment: Literal["in_process", "sidecar"] = "in_process"
     """"in_process" = the transport runs inside each engine process;
     "sidecar" = one dedicated transport daemon per host owns the

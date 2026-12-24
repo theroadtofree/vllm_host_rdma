@@ -39,6 +39,8 @@ class _IoConfig:
     device: str
     up_block_mb: int
     down_block_mb: int
+    up_buffer_count: int = 4
+    down_buffer_count: int = 4
     host: str = ""
     port: int = 0
     serve: bool = False
@@ -48,6 +50,7 @@ class _IoConfig:
     transport_backend: str = "uct"
     traffic_class: int | None = None
     sl: int | None = None
+    dp_addr: str = ""
     submit_wait_ready_s: float = 5.0
 
 
@@ -132,10 +135,10 @@ def _load_host_channels() -> types.SimpleNamespace:
             "_ucx_backend": types.SimpleNamespace(
                 listener_class=lambda backend: host.LwdUcxListener
             ),
-            "BLOCKS_PER_CHANNEL": 4,
             "get_current_vllm_config": lambda: None,
             "get_tensor_model_parallel_rank": lambda: 0,
-            "logger": _Logger(),
+            "lwd_logger": _Logger(),
+            "lwd_file_logger": _Logger(),
             "hash_layer_count": lambda config: 0,
             "register_data_plane_add_hook": lambda hook: None,
             "ucx_block_policy": types.SimpleNamespace(
@@ -340,13 +343,17 @@ def test_runtime_connection_removal_closes_ios_and_returns_memory(
         ),
     }
     host._ALLOCATED_MB = 24
-    host._CACHED_PLAN = types.SimpleNamespace(up_block_mb=1, down_block_mb=1)
+    # cloud-side cached plan (UP recv / DOWN send): this role's counts make
+    # one pair 4*1 + 1*1 = 5 MiB
+    host._CACHED_PLAN = types.SimpleNamespace(
+        up_block_mb=1, down_block_mb=1, up_buffer_count=4, down_buffer_count=1
+    )
 
     assert host.lwd_remove_runtime_connection(connection) is True
 
     assert [io.closed for io in host._UCX_IOS.values()] == [False]
     assert list(host._UCX_IOS) == [("edge-b", "cloud-a", 0, LwdChannelType.UP, "recv")]
-    assert host._ALLOCATED_MB == 16
+    assert host._ALLOCATED_MB == 19
     assert host.lwd_remove_runtime_connection(connection) is False
 
 
@@ -373,7 +380,11 @@ def test_failed_io_shutdown_keeps_its_registration_and_memory_for_retry(
     ]
     host._UCX_IOS = dict(zip(keys, (up, down), strict=True))
     host._ALLOCATED_MB = 8
-    host._CACHED_PLAN = types.SimpleNamespace(up_block_mb=1, down_block_mb=1)
+    # cloud-side cached plan (UP recv / DOWN send): this role's counts make
+    # one pair 4*1 + 1*1 = 5 MiB
+    host._CACHED_PLAN = types.SimpleNamespace(
+        up_block_mb=1, down_block_mb=1, up_buffer_count=4, down_buffer_count=1
+    )
 
     with pytest.raises(RuntimeError, match="did not stop"):
         host.lwd_remove_runtime_connection(connection)
@@ -383,7 +394,7 @@ def test_failed_io_shutdown_keeps_its_registration_and_memory_for_retry(
     assert host._ALLOCATED_MB == 8
     assert host.lwd_remove_runtime_connection(connection) is True
     assert host._UCX_IOS == {}
-    assert host._ALLOCATED_MB == 0
+    assert host._ALLOCATED_MB == 3
 
 
 def test_runtime_ready_requires_both_ucx_directions(
@@ -424,7 +435,11 @@ def test_dynamic_cloud_uses_prepare_as_its_only_sequence_reset_boundary(
         LwdDP(dp_idx=0, addr="10.10.0.31"),
         LwdDP(dp_idx=0, addr="10.30.0.23", data_port=18200),
     )
-    plan = host.LwdHostLinkPlan(role, "cpu", 1, 1, LwdQosDataPlane(), False)
+    # this role's counts as _resolve_buffer_counts resolves them:
+    # cloud up 4, edge up 1, down 1 on both
+    plan = host.LwdHostLinkPlan(
+        role, "cpu", 1, 1, 4 if role == "cloud" else 1, 1, LwdQosDataPlane(), False
+    )
 
     host._build_connection_ios(connection, None, plan)
 
@@ -457,7 +472,8 @@ def test_connection_reset_recovers_sequence_and_failure_state() -> None:
     )
     scope: dict[str, Any] = {
         "threading": __import__("threading"),
-        "logger": _Logger(),
+        "time": __import__("time"),
+        "lwd_logger": _Logger(),
         "lwd_observability": types.SimpleNamespace(count=lambda *args: None),
     }
     exec(compile(module, str(source), "exec"), scope)

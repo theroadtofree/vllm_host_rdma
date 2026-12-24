@@ -63,11 +63,13 @@ from vllm.v1.lwd_observability import lwd_observability
 
 from ..lwd_types import LwdChannelType, LwdLinkError
 
-# Blocks per channel: absorbs the early frames and provides send backpressure.
-BLOCKS_PER_CHANNEL = 4
+# Blocks per channel moved to the topology yaml:
+# ``deployment.data_plane_host.up_buffer_count`` / ``down_buffer_count``
+# (role defaults: edge up 1 / cloud up 4, down 1; see LwdHostDataPlane).
 # Early frames that arrived before their receive was pre-posted. The old
 # branch allowed 4096; leaving this at LwdUcxConfig's default caps the store
-# at BLOCKS_PER_CHANNEL and silently drops the oldest frame on overflow.
+# at the channel's block count and silently drops the oldest frame on
+# overflow.
 _EARLY_MAX = 4096
 _HS_TIMEOUT_S = 600.0
 # Poll tick of the submit-time reconnect wait (hot path cost when healthy:
@@ -89,6 +91,13 @@ class LwdBaseUcxChannelIoConfig:
     device: torch.device | str
     up_block_mb: int
     down_block_mb: int
+    up_buffer_count: int = 4
+    """Blocks of this role's UP channel: the edge's D2H staging depth /
+    the cloud's slot headroom. The wiring layer resolves the role default
+    (edge 1, cloud 4) from ``data_plane_host.up_buffer_count``."""
+    down_buffer_count: int = 4
+    """Blocks of this role's DOWN channel; ``data_plane_host
+    .down_buffer_count`` (role default 1 on both peers)."""
     host: str = ""
     port: int = 0
     serve: bool = False
@@ -158,10 +167,32 @@ class LwdBaseUcxChannelIo:
             )
         self._block_bytes = _block_mb << 20
         self._block_env = _block_env
+        # Per-direction pool depth (data_plane_host.up/down_buffer_count;
+        # the wiring layer resolved the role defaults already): the UP
+        # channel takes up_buffer_count, the DOWN channel down_buffer_count
+        self._n_blocks = (
+            config.up_buffer_count
+            if channel is LwdChannelType.UP
+            else config.down_buffer_count
+        )
+        if int(self._n_blocks) < 1:
+            raise RuntimeError(
+                f"{self.tag}: buffer count must be >= 1, got {self._n_blocks}"
+            )
+        # error level on purpose: the deployment log must prove the
+        # effective MR count without any log-level tuning
+        logger.error(
+            "[LWD] host data plane %s: blocks-per-channel=%d "
+            "(up_buffer_count=%d, down_buffer_count=%d)",
+            self.tag,
+            self._n_blocks,
+            config.up_buffer_count,
+            config.down_buffer_count,
+        )
         cfg = make_cfg(
             config.transport_backend,
             block_mb=self._block_bytes >> 20,
-            n_blocks=BLOCKS_PER_CHANNEL,
+            n_blocks=self._n_blocks,
             early_max=_EARLY_MAX,
             hs_timeout_s=_HS_TIMEOUT_S,
             token=config.token,
