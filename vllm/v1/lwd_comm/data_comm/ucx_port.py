@@ -53,9 +53,12 @@ class LwdUcxTransportPort(Protocol):
     """Transport port of one channel (engine-side view; method contracts
     in LwdUcxChannel)."""
 
-    def acquire_staging(self) -> Any:
+    def acquire_staging(self, *, small: bool = False) -> Any:
         """Take a staging block from the pool for D2H (blocks until one is
-        free; raises on shutdown)."""
+        free; raises on shutdown). ``small`` is accepted for call-surface
+        parity with the embedded channel but ignored: the daemon shm
+        pool has no small tier (the IO layer never sets it in daemon
+        mode)."""
         ...
 
     def release_staging(self, blk: Any) -> None:
@@ -501,7 +504,9 @@ class LwdUcxDaemonPort:
     # ------------------------------------------------------------------ #
     # protocol methods (LwdUcxTransportPort)                             #
     # ------------------------------------------------------------------ #
-    def acquire_staging(self) -> Any:
+    def acquire_staging(self, *, small: bool = False) -> Any:
+        # small: call-surface parity only -- the IO layer never sets it in
+        # daemon mode (the shm pool has no small tier)
         while True:
             with self._staging_cond:
                 if self._free_staging:

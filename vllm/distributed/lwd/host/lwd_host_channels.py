@@ -366,6 +366,9 @@ def _host_memory_need_mb(
     channels; ``channels=2`` (UP/DOWN per connection) gives
     up_count*up + down_count*down per connection pair, with THIS role's
     counts (the two peers pay their own, possibly different, counts).
+    The fixed send-side small tier (4 x 2MiB per send channel, see
+    ucx_io._SMALL_TIER_*) is intentionally not counted: it is three
+    orders below a block and shows per-IO in the blocks-per-channel log.
     """
     up_mb = int(up_block_mb)
     down_mb = int(down_block_mb)

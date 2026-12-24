@@ -171,6 +171,10 @@ class LwdUcxConfig:
                  per-send ceiling.
     n_blocks:    number of receive blocks (the default early-frame
                  store size; also the put slot count).
+    small_n_blocks: send-side small-frame tier depth (pool_staging
+                 channels only): frames at or below small_block_mb stage
+                 here instead of a big block. 0 disables the tier.
+    small_block_mb: small-tier block capacity in MB.
     put_thresh: >0 enables the RMA put large-frame path. Needs the same
                  setting on both peers and UCX_RNDV_THRESH unset, or
                  UCX turns small inline frames into rndv.
@@ -197,6 +201,8 @@ class LwdUcxConfig:
 
     block_mb: int = 64
     n_blocks: int = 4
+    small_n_blocks: int = 0
+    small_block_mb: int = 2
     backend: str = "ucp"  # transport selector tag
     put_thresh: int = 0
     hs_timeout_s: float = 5.0
@@ -564,6 +570,18 @@ class LwdUcxChannel:
             # in recv unbound)
             for blk in self._pool.blocks:
                 self._pool.release(blk)
+        # Small-frame staging tier (send side, pool_staging channels only;
+        # see the UCT twin -- UCP needs no explicit registration here, the
+        # rcache covers the small blocks on first send)
+        self._small_pool: LwdUcxBlockPool | None = None
+        self._small_block_bytes = 0
+        if self._pool_staging and int(c.small_n_blocks) >= 1:
+            self._small_block_bytes = max(1, int(c.small_block_mb)) << 20
+            self._small_pool = LwdUcxBlockPool(
+                int(c.small_n_blocks), self._small_block_bytes
+            )
+            for blk in self._small_pool.blocks:
+                self._small_pool.release(blk)
         # recv pairing: tag -> queue of waiters (one tag may be pre-posted several
         # times, each arrival consumes one); _expects_t0 = the moment the queue
         # went from empty to non-empty (used for stuck detection)
@@ -763,9 +781,9 @@ class LwdUcxChannel:
         self._q.put(("send", tag, addr, len(data), op))
         return op
 
-    def acquire_staging(self) -> LwdUcxBlock:
+    def acquire_staging(self, *, small: bool = False) -> LwdUcxBlock:
         """Send-direction channel: take a pool block for D2H staging
-        (pool_staging channels only).
+        (pool_staging channels only; small= takes the small-frame tier).
 
         Blocks until a block is free: the pool depth caps in-flight sends
         and so carries backpressure. The send completion callback returns
@@ -777,8 +795,16 @@ class LwdUcxChannel:
         """
         if not self._pool_staging:
             raise RuntimeError(f"acquire_staging on non-staging channel {self._name}")
+        # tier pick: small= takes the small-frame pool (the IO layer routes
+        # by frame size; both pools carry the same acquire semantics)
+        if small:
+            if self._small_pool is None:
+                raise RuntimeError(f"small staging on {self._name} has no small pool")
+            pool = self._small_pool
+        else:
+            pool = self._pool
         while True:
-            blk = self._pool.get(timeout=0.05)
+            blk = pool.get(timeout=0.05)
             if blk is not None:
                 return blk
             if self._stopped:
@@ -787,7 +813,10 @@ class LwdUcxChannel:
     def release_staging(self, blk: LwdUcxBlock) -> None:
         """Return a staging block (called from the send completion
         callback; pairs with acquire_staging)."""
-        self._pool.release(blk)
+        if self._small_pool is not None and blk in self._small_pool.blocks:
+            self._small_pool.release(blk)
+        else:
+            self._pool.release(blk)
 
     def recv(
         self, tag: int, *, cb: Callable[[LwdUcxOp], None] | None = None
