@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import logging
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -613,8 +614,16 @@ def test_discovery_submits_every_dp_before_waiting_for_cloud_routes() -> None:
     assert discovery.run_once() == ("cloud-a",)
 
 
+@pytest.fixture()
+def lwd_log_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    logger = logging.getLogger("lwd")
+    monkeypatch.setattr(logger, "level", logging.DEBUG)
+    monkeypatch.setattr(logger, "propagate", True)
+
+
 def test_previous_session_drain_retries_without_backoff_and_logs_reconnect(
     caplog: Any,
+    lwd_log_capture: None,
 ) -> None:
     old = descriptor()
     new = membership.LwdCloudDescriptor.from_dict(
@@ -760,6 +769,7 @@ def test_scan_failure_neither_ages_nor_removes_a_cloud() -> None:
 
 def test_missing_cloud_release_is_retried_after_a_driver_failure(
     caplog: Any,
+    lwd_log_capture: None,
 ) -> None:
     old = descriptor()
     scanner = _Scanner([[old], [], [], []])
@@ -874,7 +884,10 @@ def test_missing_cloud_release_runs_in_background_and_closes_route_immediately()
         discovery.close()
 
 
-def test_preconnect_failure_uses_bounded_backoff_and_warning(caplog: Any) -> None:
+def test_preconnect_failure_uses_bounded_backoff_and_warning(
+    caplog: Any,
+    lwd_log_capture: None,
+) -> None:
     desc = descriptor()
     scanner = _Scanner([[desc], [desc], [desc]])
     edge = membership.LwdEdgeMembership("edge-a", "edge-boot-a")

@@ -22,7 +22,6 @@ except ImportError:
     vllm_package.__path__ = []  # type: ignore[attr-defined]
     lwd_logger_module = ModuleType("vllm.lwd_logger")
     lwd_logger_module.lwd_logger = logging.getLogger("test.lwd")
-    lwd_logger_module.lwd_file_logger = logging.getLogger("test.lwd.file")
     vllm_package.lwd_logger = lwd_logger_module  # type: ignore[attr-defined]
     sys.modules.setdefault("vllm", vllm_package)
     sys.modules.setdefault("vllm.lwd_logger", lwd_logger_module)

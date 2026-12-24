@@ -8,7 +8,7 @@ from __future__ import annotations
 import threading
 from typing import TYPE_CHECKING, Any
 
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.engine import EngineCoreRequestType
@@ -68,7 +68,7 @@ class LwdEdgePrefixControl:
         )
         self._hash_block_size = params.hash_block_size
         self._replay_tokens = max(0, int(params.prefix_replay_tokens))
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[prefix] edge hasher rebuilt: hash_block_size=%d "
             "alignment=%d(required=%s) use_eagle=%s replay_tokens=%d",
             params.hash_block_size,

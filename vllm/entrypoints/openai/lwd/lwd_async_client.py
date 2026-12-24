@@ -38,7 +38,7 @@ from typing import Any, cast
 
 import zmq
 
-from vllm.logger import init_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.tracing import instrument
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
@@ -51,8 +51,6 @@ from vllm.v1.engine.core_client import (
     _process_utility_output,
 )
 from vllm.v1.engine.exceptions import EngineDeadError
-
-logger = init_logger(__name__)
 
 Thread = threading.Thread
 
@@ -149,7 +147,7 @@ class LwdAsyncMPClient(AsyncMPClient):
         except Exception:
             return False
         self.resources.engine_dead = False
-        logger.error(
+        lwd_logger.error(
             "[Core-client] engine revived (READY probe on input socket): "
             "request flow resumed (main command restarted)"
         )
@@ -193,7 +191,7 @@ class LwdAsyncMPClient(AsyncMPClient):
                         # from the replacement engine clears the flag. Exiting
                         # here would leave every subsequent output unread and
                         # hang requests with no error anywhere.
-                        logger.error(
+                        lwd_logger.error(
                             "[Core-client] engine DEAD received; reader kept "
                             "alive awaiting revival (main command restarted?)"
                         )
@@ -204,7 +202,7 @@ class LwdAsyncMPClient(AsyncMPClient):
                         # engine has taken over; error level so one restart
                         # is grep-able end to end.
                         resources.engine_dead = False
-                        logger.error(
+                        lwd_logger.error(
                             "[Core-client] engine revived (normal output "
                             "frame after DEAD): request flow resumed "
                             "(main command restarted)"
@@ -287,14 +285,14 @@ class LwdAsyncMPClient(AsyncMPClient):
                         frames = monitor.recv_multipart()
                         event = int.from_bytes(bytes(frames[0])[:2], "little")
                         if event == zmq.EVENT_ACCEPTED:
-                            logger.error(
+                            lwd_logger.error(
                                 "[Core-client] input ROUTER accepted "
                                 "engine connection at %s (engine can "
                                 "receive requests)",
                                 input_address,
                             )
                         elif event == zmq.EVENT_DISCONNECTED:
-                            logger.error(
+                            lwd_logger.error(
                                 "[Core-client] input ROUTER lost "
                                 "engine connection at %s (engine "
                                 "died/restarting?)",
@@ -309,7 +307,7 @@ class LwdAsyncMPClient(AsyncMPClient):
                 name="core-client-router-monitor",
             ).start()
         except Exception:  # noqa: BLE001 - probe must not break the client
-            logger.exception("[Core-client] input ROUTER monitor setup failed")
+            lwd_logger.exception("[Core-client] input ROUTER monitor setup failed")
 
 
 # ---------------------------------------------------------------------- #

@@ -4,14 +4,13 @@
 
 from __future__ import annotations
 
-import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from .lwd_protocol import LwdConnectionKey, LwdPrepareRequest
+from vllm.lwd_logger import lwd_logger
 
-logger = logging.getLogger(__name__)
+from .lwd_protocol import LwdConnectionKey, LwdPrepareRequest
 
 
 class LwdCloudRuntimeAdapter(Protocol):
@@ -126,14 +125,14 @@ class LwdCloudMembershipRuntime:
         key = self.key(request)
         connection = self._connections.get(key)
         if connection is None:
-            logger.debug(
+            lwd_logger.debug(
                 "[LWD] ignoring release for inactive session %s session=%s",
                 key,
                 request.session,
             )
             return
         if connection.request != request:
-            logger.debug(
+            lwd_logger.debug(
                 "[LWD] ignoring release for fenced session %s session=%s",
                 key,
                 request.session,
@@ -205,7 +204,7 @@ class LwdCloudMembershipRuntime:
                 if connection.draining:
                     continue
                 connection.draining = True
-                logger.warning(
+                lwd_logger.warning(
                     "[LWD] dynamic cloud peer timed out: %s after %.1fs",
                     key,
                     self._peer_liveness_timeout_s,
@@ -243,7 +242,7 @@ class LwdCloudMembershipRuntime:
             else:
                 connection.report_pending = True
         except Exception:
-            logger.exception("[LWD] dynamic cloud connection is not READY: %s", key)
+            lwd_logger.exception("[LWD] dynamic cloud connection is not READY: %s", key)
 
     def _drain(self, key: LwdConnectionKey) -> None:
         connection = self._connections.get(key)
@@ -275,4 +274,6 @@ class LwdCloudMembershipRuntime:
             else:
                 connection.report_pending = True
         except Exception:
-            logger.exception("[LWD] dynamic cloud connection stays DRAINING: %s", key)
+            lwd_logger.exception(
+                "[LWD] dynamic cloud connection stays DRAINING: %s", key
+            )

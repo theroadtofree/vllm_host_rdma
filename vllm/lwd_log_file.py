@@ -4,8 +4,8 @@
 
 Console output only keeps what reached stdout, so a hung engine core or worker
 loses its last seconds. This module mirrors the records worth keeping into a
-single file per host: the ones a call site sends through `lwd_file_logger`, plus
-every WARNING and above from `vllm` and `vllm.lwd`.
+single file per host: every record `lwd_logger` passes at VLLM_LWD_LOG_LEVEL,
+and every WARNING and above from `vllm`.
 
 Every process of one service run appends to that file. One engine core process
 owns rotation, compression and expiry of the rotated segments; the other
@@ -46,17 +46,20 @@ LOG_DIR = "/root/lwd/logs"
 MAX_FILE_SIZE_MB = 20
 """Size at which the owner rotates the active file."""
 
-MAX_FILES = 10
-"""Rotated files kept per host; the oldest sequence goes first."""
-
 COMPRESS = True
 """gzip rotated files in the background; off keeps them plain, still capped."""
 
-LWD_FILE_LEVEL = logging.WARNING
-"""Level of the unmarked LWD records written to the file."""
+MAX_RUN_FILE_AGE_S = 7 * 24 * 60 * 60
+"""Rotated files inside a run directory older than this are deleted."""
 
-LWD_FILE_LOGGER_LEVEL = logging.DEBUG
-"""Level of the records a call site sends through `lwd_file_logger`."""
+MAX_RUN_ARCHIVE_BYTES = 200 * 1024 * 1024
+"""Total rotated file size of one run directory; oldest files go first."""
+
+MAX_RUN_DIR_AGE_S = 7 * 24 * 60 * 60
+"""Run directories below `LOG_DIR` older than this are deleted."""
+
+MAX_RUN_DIRS_TOTAL_BYTES = 600 * 1024 * 1024
+"""Total size of all run directories; oldest directories go first."""
 
 VLLM_FILE_LEVEL = logging.WARNING
 """Level of the vLLM records written to the same file."""
@@ -68,7 +71,7 @@ QUEUE_SIZE = 8192
 """Bounded queue between the business threads and the writer thread."""
 
 FLUSH_INTERVAL_S = 1.0
-"""Idle time after which the writer flushes, bounding what a hang can lose."""
+"""Idle poll interval of the writer; records are flushed as each one is written."""
 
 GZIP_LEVEL = 3
 """Compression level: favour speed, the files are read by humans."""
@@ -79,6 +82,9 @@ JOIN_TIMEOUT_S = 5.0
 MAINTENANCE_INTERVAL_S = 1.0
 """How often the owner checks the active file size."""
 
+PRUNE_INTERVAL_S = 30 * 60
+"""How often the owner scans the run directory for expired or oversized files."""
+
 COMPRESS_QUIET_S = 0.2
 """A rotated segment is compressed only after its size stopped changing.
 
@@ -88,9 +94,6 @@ covers the record it is writing while the rename happens.
 
 COMPRESS_MAX_WAIT_S = 5.0
 """Never wait longer than this for a stalled writer before compressing."""
-
-MAX_RUN_DIRS = 5
-"""Service start directories kept below `LOG_DIR`; the oldest run goes first."""
 
 RUN_DIR_MIN_AGE_S = 5 * 60
 """A run directory younger than this is never deleted, even past the limit."""
@@ -103,7 +106,8 @@ PROCESS_KINDS = ("engine_core", "worker")
 
 _FILE_NAME_RE = re.compile(
     r"^lwd-(?P<role>[a-z]+)-i(?P<instance>\d+)-(?P<host>.+?)"
-    r"(?:\.(?P<sequence>\d+))?\.log(?P<state>\.gz\.tmp|\.gz|\.pending)?$"
+    r"(?:\.(?P<sequence>\d+)(?:\.(?P<timestamp>\d{8}T\d{6}))?)?"
+    r"\.log(?P<state>\.gz\.tmp|\.gz|\.pending)?$"
 )
 
 _LWD_MARK = "[Lwd] "
@@ -125,7 +129,6 @@ class LwdLogFileSpec:
     instance_id: int
     run_stamp: str = field(default_factory=lambda: _run_stamp())
     max_file_bytes: int = MAX_FILE_SIZE_MB * 1024 * 1024
-    max_files: int = MAX_FILES
     compress: bool = COMPRESS
     queue_size: int = QUEUE_SIZE
     gzip_level: int = GZIP_LEVEL
@@ -150,6 +153,7 @@ class _LwdLogFileName:
 
     sequence: int | None
     state: str
+    timestamp: str | None = None
 
 
 def _parse_file_name(name: str) -> _LwdLogFileName | None:
@@ -160,7 +164,18 @@ def _parse_file_name(name: str) -> _LwdLogFileName | None:
     return _LwdLogFileName(
         sequence=int(sequence) if sequence is not None else None,
         state=match["state"] or "",
+        timestamp=match["timestamp"],
     )
+
+
+def _archive_completed_at(parsed: _LwdLogFileName, mtime: float) -> float:
+    """Completion time from the archive name, or mtime for legacy files."""
+    if parsed.timestamp is not None:
+        try:
+            return datetime.strptime(parsed.timestamp, "%Y%m%dT%H%M%S").timestamp()
+        except ValueError:
+            pass
+    return mtime
 
 
 def _timestamp() -> str:
@@ -289,7 +304,8 @@ class LwdLogFileWriter:
             f"role={self._spec.role}-i{self._spec.instance_id} "
             f"pid={os.getpid()} host={self._host} opened={_timestamp()} "
             f"max_file_size={self._spec.max_file_bytes} "
-            f"max_files={self._spec.max_files} compress={self._spec.compress}"
+            f"max_archive_bytes={MAX_RUN_ARCHIVE_BYTES} "
+            f"compress={self._spec.compress}"
         )
 
 
@@ -316,25 +332,53 @@ def _rotate_active(spec: LwdLogFileSpec, host: str) -> Path:
     return pending
 
 
-def _drop_old_files(spec: LwdLogFileSpec, host: str) -> None:
-    """Keep only the newest `max_files` rotated files of this host."""
-    base = spec.file_base(host)
-    rotated: list[tuple[int, Path]] = []
-    for path in spec.directory.iterdir():
-        if not path.name.startswith(f"{base}."):
-            continue
+def _prune_run_archives(
+    directory: Path,
+    max_age_s: float | None = None,
+    max_bytes: int | None = None,
+) -> None:
+    """Keep one run directory within the age/size limits.
+
+    Age uses the compression completion time embedded in the file name, falling
+    back to mtime for legacy files without one. Files older than `max_age_s` go
+    first. The size budget counts finalized rotated files plus active `.log`
+    files; in-flight segments are transient and excluded. If the remaining
+    files still exceed `max_bytes`, the oldest rotated files by sequence are
+    deleted until the total fits; active files are never deleted.
+    """
+    if max_age_s is None:
+        max_age_s = MAX_RUN_FILE_AGE_S
+    if max_bytes is None:
+        max_bytes = MAX_RUN_ARCHIVE_BYTES
+    now = time.time()
+    kept: list[tuple[int, str, Path, int]] = []
+    active_bytes = 0
+    for path in directory.iterdir():
         parsed = _parse_file_name(path.name)
-        if parsed is None or parsed.sequence is None:
+        if parsed is None or parsed.state in _IN_FLIGHT_STATES:
             continue
-        if parsed.state in _IN_FLIGHT_STATES:
+        try:
+            stat = path.stat()
+        except OSError:
             continue
-        rotated.append((parsed.sequence, path))
-    excess = len(rotated) - spec.max_files
-    if excess <= 0:
+        if parsed.sequence is None:
+            if parsed.state == "":
+                active_bytes += stat.st_size
+            continue
+        completed_at = _archive_completed_at(parsed, stat.st_mtime)
+        if now - completed_at > max_age_s:
+            path.unlink(missing_ok=True)
+            continue
+        kept.append((parsed.sequence, path.name, path, stat.st_size))
+    total = active_bytes + sum(size for _, _, _, size in kept)
+    if total <= max_bytes:
         return
-    rotated.sort()
-    for _, path in rotated[:excess]:
+    kept.sort(key=lambda item: (item[0], item[1]))
+    for _, _, path, size in kept:
+        if total <= max_bytes:
+            return
         path.unlink(missing_ok=True)
+        total -= size
 
 
 def _pending_segments(spec: LwdLogFileSpec, host: str) -> list[Path]:
@@ -351,12 +395,11 @@ def _pending_segments(spec: LwdLogFileSpec, host: str) -> list[Path]:
 
 
 class LwdLogFileCompressor:
-    """Give rotated files their final form, and keep only the newest ones.
+    """Give rotated files their final form.
 
-    With compression on, that means gzip into `<base>.<seq>.log.gz`; with it
-    off, the rotated file is only renamed to `<base>.<seq>.log`. Either way the
-    count limit applies to the rotated files of this host, so turning
-    compression off never lets them pile up.
+    With compression on, that means gzip into
+    `<base>.<seq>.<finish-time>.log.gz`; with it off, the rotated file is only
+    renamed to `<base>.<seq>.log`.
     """
 
     def __init__(self, spec: LwdLogFileSpec, host: str) -> None:
@@ -389,10 +432,6 @@ class LwdLogFileCompressor:
                 self._finish(pending)
             except OSError as exc:
                 _warn_console(f"cannot finish rotated file {pending}: {exc}")
-            try:
-                _drop_old_files(self._spec, self._host)
-            except OSError as exc:
-                _warn_console(f"cannot drop old log files: {exc}")
 
     def _wait_quiet(self, pending: Path) -> None:
         """Wait until no process appends to the rotated segment any more.
@@ -429,13 +468,14 @@ class LwdLogFileCompressor:
 
     def _compress(self, pending: Path) -> None:
         name = pending.name.removesuffix(".pending")
-        target = pending.with_name(f"{name}.gz")
+        stem = pending.name.removesuffix(".log.pending")
         partial = pending.with_name(f"{name}.gz.tmp")
         with (
             open(pending, "rb") as source,
             gzip.open(partial, "wb", compresslevel=self._spec.gzip_level) as compressed,
         ):
             shutil.copyfileobj(source, compressed)
+        target = pending.with_name(f"{stem}.{_timestamp_compact()}.log.gz")
         os.replace(partial, target)
         pending.unlink()
 
@@ -560,7 +600,8 @@ class LwdLogFileSink:
             self._spec.directory.mkdir(parents=True, exist_ok=True)
             if self._is_owner:
                 _discard_partial_files(self._spec.directory)
-                _drop_old_runs(self._spec.log_dir, self._spec.run_stamp, MAX_RUN_DIRS)
+                _prune_run_archives(self._spec.directory)
+                _drop_old_runs(self._spec.log_dir, self._spec.run_stamp)
         except OSError as exc:
             _warn_console(
                 f"file log disabled, cannot use {self._spec.directory}: {exc}"
@@ -587,12 +628,23 @@ class LwdLogFileSink:
             self._lock_fd = None
 
     def _maintenance_loop(self) -> None:
+        next_prune = time.monotonic() + PRUNE_INTERVAL_S
         while not self._stop.is_set():
             time.sleep(MAINTENANCE_INTERVAL_S)
             try:
                 self._maintain_once()
             except OSError as exc:
                 _warn_console(f"cannot rotate the log file: {exc}")
+            if time.monotonic() >= next_prune:
+                try:
+                    _prune_run_archives(self._spec.directory)
+                except OSError as exc:
+                    _warn_console(f"cannot drop old log files: {exc}")
+                try:
+                    _drop_old_runs(self._spec.log_dir, self._spec.run_stamp)
+                except OSError as exc:
+                    _warn_console(f"cannot drop old run directories: {exc}")
+                next_prune = time.monotonic() + PRUNE_INTERVAL_S
 
     def _maintain_once(self) -> None:
         active = self._spec.directory / f"{self._spec.file_base(self._host)}.log"
@@ -724,6 +776,8 @@ def _discard_partial_files(directory: Path) -> None:
 
 def _newest_mtime(directory: Path) -> float:
     newest = 0.0
+    with contextlib.suppress(OSError):
+        newest = os.stat(directory).st_mtime
     for root, _dirs, files in os.walk(directory):
         for name in files:
             with contextlib.suppress(OSError):
@@ -731,28 +785,62 @@ def _newest_mtime(directory: Path) -> float:
     return newest
 
 
-def _drop_old_runs(log_dir: Path, current: str, keep: int) -> None:
-    """Delete the start directories older than the newest `keep` ones.
+def _directory_size(directory: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(directory):
+        for name in files:
+            with contextlib.suppress(OSError):
+                total += os.stat(os.path.join(root, name)).st_size
+    return total
 
-    The current run directory and any directory touched recently are skipped:
-    another process of that run may still be writing there.
+
+def _drop_old_runs(
+    log_dir: Path,
+    current: str,
+    max_age_s: float | None = None,
+    max_total_bytes: int | None = None,
+) -> None:
+    """Keep the start directories below `LOG_DIR` within the age/size limits.
+
+    Directories past the age limit are removed first. If all remaining
+    directories together still exceed `max_total_bytes`, the oldest ones are
+    deleted until the total fits. The current run directory and any directory
+    touched recently are skipped: another process of that run may still be
+    writing there.
     """
+    if max_age_s is None:
+        max_age_s = MAX_RUN_DIR_AGE_S
+    if max_total_bytes is None:
+        max_total_bytes = MAX_RUN_DIRS_TOTAL_BYTES
     runs = sorted(
         path
         for path in log_dir.iterdir()
         if path.is_dir() and _RUN_STAMP_RE.match(path.name)
     )
-    excess = len(runs) - keep
-    if excess <= 0:
-        return
-    deadline = time.time() - RUN_DIR_MIN_AGE_S
+    now = time.time()
+    deadline = now - RUN_DIR_MIN_AGE_S
+    remaining: list[Path] = []
     for path in runs:
-        if excess <= 0:
+        if path.name == current:
+            remaining.append(path)
+            continue
+        newest = _newest_mtime(path)
+        if newest <= deadline and now - newest > max_age_s:
+            shutil.rmtree(path, ignore_errors=True)
+            continue
+        remaining.append(path)
+
+    total = sum(_directory_size(path) for path in remaining)
+    if total <= max_total_bytes:
+        return
+    for path in remaining:
+        if total <= max_total_bytes:
             return
         if path.name == current or _newest_mtime(path) > deadline:
             continue
+        size = _directory_size(path)
         shutil.rmtree(path, ignore_errors=True)
-        excess -= 1
+        total -= size
 
 
 _sink: LwdLogFileSink | None = None
@@ -794,16 +882,17 @@ def configure_lwd_log_file(lwd_config: "LwdConfig | None", process_kind: str) ->
     from vllm.logger import _FORMAT as vllm_console_format
     from vllm.lwd_logger import _FORMAT as lwd_console_format
     from vllm.lwd_logger import (
+        _env_level,
         attach_lwd_log_file_handler,
         attach_lwd_log_file_handlers,
     )
 
     # Each handler formats with the layout of the logger it serves, so a line in
-    # the file matches the line the console printed.
+    # the file matches the line the console printed. The LWD file handler uses
+    # the same VLLM_LWD_LOG_LEVEL as its console handler.
     attach_lwd_log_file_handlers(
-        LwdLogFileHandler(sink, LWD_FILE_LEVEL, lwd_console_format),
+        LwdLogFileHandler(sink, _env_level(), lwd_console_format),
         LwdLogFileHandler(sink, VLLM_FILE_LEVEL, vllm_console_format),
-        LwdLogFileHandler(sink, LWD_FILE_LOGGER_LEVEL, lwd_console_format),
     )
     # Native loggers outside vLLM, including vLLM-Ascend and third-party
     # libraries, keep their own levels; their WARNING/ERROR records also land

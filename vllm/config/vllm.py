@@ -22,7 +22,7 @@ from pydantic import ConfigDict, Field, model_validator
 
 import vllm.envs as envs
 from vllm.logger import enable_trace_function_call, init_logger
-from vllm.lwd_logger import lwd_file_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.platforms import current_platform
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.triton_utils import HAS_TRITON
@@ -1511,7 +1511,7 @@ class VllmConfig:
         ):
             self.lwd_config = resolve_lwd_config(self.additional_config)
         if self.lwd_config is not None:
-            log_lwd_config(lwd_file_logger, self.lwd_config)
+            log_lwd_config(lwd_logger, self.lwd_config)
             if self.lwd_config.role == "cloud":
                 # Cloud-side structured output compiles grammars and therefore
                 # needs the tokenizer even though prompt rendering stays on edge.

@@ -28,7 +28,7 @@ from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
 from vllm.config.lwd.topology import LwdDPConnection
 from vllm.distributed.lwd.lwd_payload_scrambler import lwd_register_scramble_peer
 from vllm.exceptions import VLLMValidationError
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.outputs import RequestError
 from vllm.v1.core.sched.output import LwdBatchType
 from vllm.v1.engine import (
@@ -234,7 +234,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         )
         self._lwd_cloud_params: dict[LwdConnectionId, LwdCloudParamsNotify] = {}
         gateway = self.lwd_config.topology.gateway
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] coordination mode=%s gateway_url=%s",
             "gateway" if gateway.enabled else "direct",
             gateway.url if gateway.enabled else "-",
@@ -315,14 +315,14 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # zero engine logs by design — this line is how you tell that
         # state apart from a stuck engine thread.
         if plan_mode:
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[edge] static edge_share plan runtime active "
                 "(scene=edge_share data_plane_comm=host "
                 "data_plane_host.deployment=in_process); starts with zero "
                 "active pairs and the member runtime admits each cloud when ready"
             )
         else:
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[edge] waiting for cloud handshakes: %d planned connections "
                 "(timeout %.0fs)",
                 len(self.lwd_config.initial_connections),
@@ -384,7 +384,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             self._lwd_dynamic_connector, self._lwd_dynamic_service = (
                 lwd_start_edge_discovery(self)
             )
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[edge] engine assembled: %d cloud DP ranks, native batch-queue "
             "stepping depth=%d",
             len(self._lwd_clouds),
@@ -758,7 +758,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 f"cloud={remote}; a mismatch makes the cloud hold prefills "
                 "behind decodes forever, so start both sides with the same values"
             )
-        lwd_file_logger.info("[cloud-params] %s limits verified: %s", dp_idx, local)
+        lwd_logger.info("[cloud-params] %s limits verified: %s", dp_idx, local)
 
     def _lwd_send_to_cloud(
         self,

@@ -4,16 +4,13 @@
 
 Provides `lwd_logger`, a drop-in replacement for `vllm.logger.logger` whose
 level is controlled by VLLM_LWD_LOG_LEVEL instead of VLLM_LOGGING_LEVEL. It
-uses the same line layout as the vLLM logger.
+uses the same line layout as the vLLM logger. VLLM_LWD_LOG_LEVEL gates both
+the console output and the log file: whatever level it selects, console and
+file record the same records. DISABLE (the default) records nothing in either.
 
-`lwd_file_logger` selects individual records for the file log: a call site that
-uses it gets the record in the file, while `lwd_logger` keeps only its WARNING
-records there. Its console follows VLLM_LWD_LOG_LEVEL like `lwd_logger`; the
-file keeps these records whatever the console shows.
-
-The LWD loggers live in the `lwd` logger namespace, outside `vllm`, so vLLM's
-logging configuration and vLLM-Ascend's runtime log level cannot change their
-levels, handlers, or propagation. Native vLLM loggers keep their own levels;
+The LWD logger lives in the `lwd` logger namespace, outside `vllm`, so vLLM's
+logging configuration and vLLM-Ascend's runtime log level cannot change its
+level, handlers, or propagation. Native vLLM loggers keep their own levels;
 the file handlers only observe records they let through.
 """
 
@@ -31,10 +28,6 @@ _FORMAT = (
 _DATE_FORMAT = "%m-%d %H:%M:%S"
 
 LWD_LOGGER_NAME = "lwd"
-LWD_FILE_LOGGER_NAME = "lwd.file"
-
-_FILE_LOGGER_FILE_LEVEL = logging.DEBUG
-"""Level `lwd_file_logger` records keep in the file, whatever the console shows."""
 
 _LWD_LOG_LEVELS = {
     "DISABLE": logging.CRITICAL + 1,
@@ -109,8 +102,7 @@ def init_lwd_logger(
     Args:
         name: Logger name. Use a name in the `lwd` namespace so native logging
             configuration cannot reset it.
-        level: Explicit level of the logger itself, which decides what every
-            handler below it gets to see, such as `lwd_file_logger`. Defaults to
+        level: Explicit level of the logger itself. Defaults to
             VLLM_LWD_LOG_LEVEL.
         console_level: Level of the console handler, for a logger whose console
             is gated separately from its other handlers. Defaults to `level`.
@@ -174,34 +166,28 @@ def _ensure_file_handler(logger_name: str) -> logging.Handler | None:
 def ensure_lwd_logging() -> None:
     """Restore the LWD logger state after native logging configuration.
 
-    LWD loggers keep their own level, console handler, and propagation. Native
-    loggers only get the registered file handler back when a dictConfig replaced
-    their handlers; their levels and other handlers are left untouched.
+    VLLM_LWD_LOG_LEVEL gates both the console handler and the file handler of
+    `lwd_logger`, so both are kept at the level the environment selects. Native
+    loggers only get the registered file handler back when a dictConfig
+    replaced their handlers; their levels and other handlers are left
+    untouched.
     """
+    level = _env_level()
     lwd_logger = logging.getLogger(LWD_LOGGER_NAME)
     lwd_logger.disabled = False
     lwd_logger.propagate = False
     _set_lwd_logger_class(lwd_logger)
     _restore_console_handler(lwd_logger)
+    console = _console_handlers.get(LWD_LOGGER_NAME)
+    if console is not None:
+        console.setLevel(level)
     lwd_handler = _ensure_file_handler(LWD_LOGGER_NAME)
-    lwd_levels = [_console_level]
     if lwd_handler is not None:
-        lwd_levels.append(lwd_handler.level)
-    lwd_logger.setLevel(min(lwd_levels))
-
-    file_logger = logging.getLogger(LWD_FILE_LOGGER_NAME)
-    file_logger.disabled = False
-    file_logger.propagate = False
-    _set_lwd_logger_class(file_logger)
-    _restore_console_handler(file_logger)
-    file_handler = _ensure_file_handler(LWD_FILE_LOGGER_NAME)
-    file_levels = [_FILE_LOGGER_FILE_LEVEL, _console_level]
-    if file_handler is not None:
-        file_levels.append(file_handler.level)
-    file_logger.setLevel(min(file_levels))
+        lwd_handler.setLevel(level)
+    lwd_logger.setLevel(level)
 
     for logger_name in list(_file_handlers):
-        if logger_name not in (LWD_LOGGER_NAME, LWD_FILE_LOGGER_NAME):
+        if logger_name != LWD_LOGGER_NAME:
             _ensure_file_handler(logger_name)
 
 
@@ -219,34 +205,18 @@ def attach_lwd_log_file_handler(
 def attach_lwd_log_file_handlers(
     lwd_handler: logging.Handler,
     vllm_handler: logging.Handler,
-    file_logger_handler: logging.Handler,
 ) -> None:
     """Attach the file handlers that `vllm.lwd_log_file` built for this process.
 
-    The console handler keeps VLLM_LWD_LOG_LEVEL, while the file handlers carry
-    their own levels. A logger drops a record before reaching its handlers, so
-    the lwd logger has to accept whatever the lowest of them accepts; otherwise
-    a disabled console would silence the file too.
+    `lwd_logger` writes to both console and file at VLLM_LWD_LOG_LEVEL; its
+    console handler and `lwd_handler` share that level.
 
     The native vLLM logger keeps its own level and all its other handlers. Its
     file handler only sees WARNING/ERROR records that vLLM's level lets through.
-
-    `lwd_file_logger` never propagates, so the handler attached to it is the
-    only one that sees those records: they are not duplicated on the console or
-    in the file through `lwd`.
     """
     _file_handlers[LWD_LOGGER_NAME] = lwd_handler
-    _file_handlers[LWD_FILE_LOGGER_NAME] = file_logger_handler
     _file_handlers["vllm"] = vllm_handler
     ensure_lwd_logging()
 
 
-_console_level = _env_level()
 lwd_logger = init_lwd_logger(LWD_LOGGER_NAME)
-lwd_file_logger = init_lwd_logger(
-    LWD_FILE_LOGGER_NAME,
-    # The logger accepts every level so the file can keep all its records; the
-    # console handler alone is gated by VLLM_LWD_LOG_LEVEL.
-    _FILE_LOGGER_FILE_LEVEL,
-    console_level=_console_level,
-)

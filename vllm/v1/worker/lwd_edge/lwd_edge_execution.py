@@ -22,7 +22,7 @@ from vllm.distributed.lwd.lwd_types import (
     LwdTransferRequest,
     connection_from,
 )
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.core.sched.output import LwdEmbedBatch, LwdUnembedBatch
@@ -100,7 +100,7 @@ class LwdEdgeExecutionMixin:
         """Load edge lookup tables and fix the UP payload layout."""
         self._lwd_load_tid2eid_tables()
         self.up_payload_layout = self._lwd_build_up_payload_layout()
-        lwd_file_logger.info("[lwd-edge] UP payload layout %s", self.up_payload_layout)
+        lwd_logger.info("[lwd-edge] UP payload layout %s", self.up_payload_layout)
 
     def _lwd_build_up_payload_layout(self) -> LwdUpPayloadLayout:
         """Build the same UP segments the cloud derives from its config."""
@@ -120,11 +120,9 @@ class LwdEdgeExecutionMixin:
             return
         num_hash_layers = hash_layer_count(config)
         if num_hash_layers == 0:
-            lwd_file_logger.info(
-                "[lwd-edge] tid2eid loading skipped: num_hash_layers=0"
-            )
+            lwd_logger.info("[lwd-edge] tid2eid loading skipped: num_hash_layers=0")
             return
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[lwd-edge] loading tid2eid tables for %d Hash MoE layers", num_hash_layers
         )
         # Reuse vLLM's checkpoint resolution (revision, cache and shard filtering).

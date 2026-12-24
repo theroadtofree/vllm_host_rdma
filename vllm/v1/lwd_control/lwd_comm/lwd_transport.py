@@ -18,7 +18,7 @@ from typing import ClassVar
 
 import zmq
 
-from vllm.lwd_logger import lwd_logger as logger
+from vllm.lwd_logger import lwd_logger
 from vllm.utils.network_utils import is_valid_ipv6_address
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdFrameKind
 from vllm.v1.lwd_control.lwd_comm.lwd_zmq_path import split_lwd_zmq_path
@@ -138,7 +138,7 @@ class LwdControlTransport(ABC):
                     break
                 frame = self._parse(parts, link)
                 if frame is None:
-                    logger.warning(
+                    lwd_logger.warning(
                         "control link %s: dropped malformed message of %d parts",
                         self.endpoint,
                         len(parts),
@@ -324,7 +324,7 @@ class LwdEdgeTransport(LwdControlTransport):
                     break
                 frame = self._parse(parts, link_index)
                 if frame is None:
-                    logger.warning(
+                    lwd_logger.warning(
                         "control link %s: dropped malformed message of %d parts",
                         self.endpoint,
                         len(parts),

@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import torch
 
 from vllm.config.lwd import LwdConnectionId
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import (
     LwdBatch,
@@ -108,7 +108,7 @@ class LwdCloudScheduler(LwdBaseScheduler):
         # also wires the reservation table + refill notify sender here).
         self.lwd_prefix_reservations: LwdPrefixReservations | None = None
         self.lwd_refill_sender: Callable[[str, int, int, int], None] | None = None
-        lwd_file_logger.info("[cloud-sched] arrival-driven prefill/decode scheduling")
+        lwd_logger.info("[cloud-sched] arrival-driven prefill/decode scheduling")
 
     def has_requests(self) -> bool:
         """Keep the engine alive until an abort-only worker notice is sent."""

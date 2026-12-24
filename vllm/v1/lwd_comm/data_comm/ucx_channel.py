@@ -105,4 +105,4 @@ def make_cfg(backend: Any = DEFAULT_BACKEND, **fields: Any) -> Any:
 # module-level convenience aliases: code that reaches through the module
 # (ucx_channel.logger, monkeypatched loggers in tests) sees the UCT
 # implementation's objects
-logger = ucx_channel_uct.logger
+logger = ucx_channel_uct.lwd_logger

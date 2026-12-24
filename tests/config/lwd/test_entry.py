@@ -49,6 +49,7 @@ def _startup_entry(param: tuple[str, str, str]) -> StartupEntry:
     scope = {
         "time": time,
         "logger": Mock(),
+        "lwd_logger": Mock(),
         "log_lwd_config": Mock(),
         "resolve_lwd_config": resolver,
         "LwdAPIConfig": LwdAPIConfig,

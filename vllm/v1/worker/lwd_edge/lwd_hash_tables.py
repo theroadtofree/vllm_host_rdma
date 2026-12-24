@@ -10,7 +10,7 @@ import regex as re
 import torch
 from safetensors import safe_open
 
-from vllm.lwd_logger import lwd_file_logger
+from vllm.lwd_logger import lwd_logger
 
 
 def load_tid2eid_tables(
@@ -57,7 +57,7 @@ def load_tid2eid_tables(
                     )
                 # Copy even int32 tensors so no checkpoint mmap remains owned.
                 tables[layer] = table.to(dtype=torch.int32, copy=True).contiguous()
-                lwd_file_logger.info(
+                lwd_logger.info(
                     "[lwd-edge] tid2eid loaded layer=%d key=%s file=%s shape=%s "
                     "dtype=%s device=%s expert_range=[%d,%d]",
                     layer,
@@ -73,7 +73,7 @@ def load_tid2eid_tables(
     if missing:
         raise ValueError(f"Missing tid2eid tables for Hash MoE layers {missing}")
     result = [tables[layer] for layer in range(num_hash_layers)]
-    lwd_file_logger.info(
+    lwd_logger.info(
         "[lwd-edge] tid2eid loading complete layers=%d bytes=%d device=cpu",
         len(result),
         sum(table.numel() * table.element_size() for table in result),

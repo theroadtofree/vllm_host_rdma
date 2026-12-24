@@ -41,9 +41,7 @@ import ipaddress
 import socket
 
 from vllm.config.lwd import LwdConfig
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
+from vllm.lwd_logger import lwd_logger
 
 # Log once per address: links resolve repeatedly (startup spec, runtime
 # increments, dynamic add_link), and the same DP hits the resolver again
@@ -117,10 +115,10 @@ def lwd_ctrl_dp_source(addr: str) -> str | None:
         return None
     if source_addr_is_local(addr):
         _local_addrs.add(addr)
-        logger.info("[LWD] control-plane source IP from edge dp.addr %s", addr)
+        lwd_logger.info("[LWD] control-plane source IP from edge dp.addr %s", addr)
         return addr
     _nonlocal_addrs.add(addr)
-    logger.warning(
+    lwd_logger.warning(
         "[LWD] edge dp.addr %s is not assigned to any local interface; "
         "its edge->cloud control connections keep the kernel-chosen "
         "source (publish a local addr in edges.dp[].addr to pin one)",
@@ -142,7 +140,7 @@ def lwd_ctrl_http_source(lwd_config: LwdConfig) -> str | None:
     if len(addrs) == 1:
         return lwd_ctrl_dp_source(next(iter(addrs)))
     if addrs:
-        logger.warning(
+        lwd_logger.warning(
             "[LWD] edge DPs carry %d distinct addrs (%s); the single "
             "membership HTTP session stays unbound (OS routing decides)",
             len(addrs),

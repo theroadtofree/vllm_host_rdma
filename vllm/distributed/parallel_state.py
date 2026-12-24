@@ -56,7 +56,7 @@ from vllm.distributed.utils import (
     get_cached_tcp_store_client,
 )
 from vllm.logger import init_logger
-from vllm.lwd_logger import lwd_file_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.network_utils import get_distributed_init_method
 from vllm.utils.system_utils import suppress_stdout
@@ -2602,7 +2602,7 @@ def _lwd_initialize_model_parallel(
                 ep_groups, local_rank, backend, group_name="eplb"
             )
     engram_config = vllm_config.engram_config
-    lwd_file_logger.info(
+    lwd_logger.info(
         "[LWD] rank %d in world size %d: TP group %s, PCP group %s, DP group %s, "
         "Engram group %s (built=%s, shared=%s), EP group %s, data-plane channels %s",
         rank,

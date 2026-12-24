@@ -16,7 +16,7 @@ from vllm.distributed.lwd.lwd_data_plane import (
     lwd_get_data_plane,
     lwd_init_payload_scrambler,
 )
-from vllm.lwd_logger import lwd_file_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.core.sched.output import (
     LwdBatchType,
     LwdEmbedBatch,
@@ -80,7 +80,7 @@ class LwdEdgeWorker(Worker):
         super().init_device()
         lwd_init_host_data_plane("cuda")
         self.comm_service = lwd_get_data_plane()
-        lwd_file_logger.info("[lwd-edge] GPU worker ready with host UCX data plane")
+        lwd_logger.info("[lwd-edge] GPU worker ready with host UCX data plane")
 
     def _make_model_runner(self) -> Any:
         runner_cls = _resolve_lwd_edge_model_runner_cls(self.use_v2_model_runner)
@@ -102,7 +102,7 @@ class LwdEdgeWorker(Worker):
             super().shutdown()
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
-        lwd_file_logger.info("[lwd-edge] skip full-model warmup and graph capture")
+        lwd_logger.info("[lwd-edge] skip full-model warmup and graph capture")
         return CompilationTimes(language_model=0.0, encoder=0.0)
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput:

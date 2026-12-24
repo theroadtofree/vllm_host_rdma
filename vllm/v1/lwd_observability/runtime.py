@@ -21,7 +21,7 @@ from typing import Any
 
 from vllm.config.lwd import LwdConnectionId, LwdObservabilityConfig
 from vllm.config.lwd.topology import LwdDPConnection
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_observability.counters import (
     LwdChannel,
     LwdCounterEvent,
@@ -126,7 +126,7 @@ class LwdObservability:
             daemon=True,
         )
         self._monitor_thread.start()
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD][obs] counter and last-state diagnostics enabled; snapshot_dir=%s",
             process_dir,
         )
@@ -338,7 +338,7 @@ class LwdObservability:
         except OSError as exc:
             lwd_logger.error("[LWD][obs] failed to start watchdog: %s", exc)
             return
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD][obs] watchdog started pid=%d", self._watchdog_process.pid
         )
 

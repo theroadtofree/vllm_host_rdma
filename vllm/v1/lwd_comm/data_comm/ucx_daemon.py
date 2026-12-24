@@ -45,11 +45,9 @@ import traceback
 from collections import deque
 from typing import Any
 
-from vllm.logger import init_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import ucx_channel as _backend
 from vllm.v1.lwd_comm.data_comm import ucx_shm as shm
-
-logger = init_logger("lwd_host_comm")
 
 # --------------------------------------------------------------------- #
 # External names (process/thread/log): lwd_host_comm; code identifiers stay
@@ -244,7 +242,7 @@ class _Session:
             # closes e_wake_w, so the engine dispatcher sees EOF and exits at
             # once: a silent hang becomes an explicit failure, and the
             # traceback lands in the daemon log.
-            logger.exception("%s sess=%d pump crashed", LOG_TAG, self.key)
+            lwd_logger.exception("%s sess=%d pump crashed", LOG_TAG, self.key)
         finally:
             self._teardown()
 
@@ -260,7 +258,7 @@ class _Session:
     ) -> None:
         if kind == shm.CMD_SEND:
             if block_idx >= self._n_staging:
-                logger.error(
+                lwd_logger.error(
                     "%s sess=%d bad staging idx %d", LOG_TAG, self.key, block_idx
                 )
                 return
@@ -378,7 +376,7 @@ class LwdUcxDaemon:
         self._srv.settimeout(1.0)
         with open(self._path + ".pid", "w") as f:
             f.write(str(os.getpid()))
-        logger.warning(
+        lwd_logger.warning(
             "%s ctl listening on %s pid=%d proto=%d",
             LOG_TAG,
             self._path,
@@ -392,7 +390,9 @@ class LwdUcxDaemon:
                         self._idle_since is not None
                         and time.monotonic() - self._idle_since > _IDLE_EXIT_S
                     ):
-                        logger.warning("%s idle %.0fs, exiting", LOG_TAG, _IDLE_EXIT_S)
+                        lwd_logger.warning(
+                            "%s idle %.0fs, exiting", LOG_TAG, _IDLE_EXIT_S
+                        )
                         with contextlib.suppress(OSError):
                             os.unlink(self._path + ".pid")
                         return
@@ -433,7 +433,9 @@ class LwdUcxDaemon:
                         # the engine (traceback included); otherwise the
                         # engine only sees a ctl disconnect and cannot
                         # diagnose it.
-                        logger.exception("%s handle %r failed", LOG_TAG, req.get("cmd"))
+                        lwd_logger.exception(
+                            "%s handle %r failed", LOG_TAG, req.get("cmd")
+                        )
                         resp = {"ok": False, "error": traceback.format_exc(limit=8)}
                         fds = []
                     conn.sendmsg(
@@ -445,7 +447,7 @@ class LwdUcxDaemon:
         except (ConnectionError, json.JSONDecodeError, OSError):
             pass
         except Exception:  # noqa: BLE001
-            logger.exception("%s ctl conn crashed", LOG_TAG)
+            lwd_logger.exception("%s ctl conn crashed", LOG_TAG)
         finally:
             with contextlib.suppress(Exception):
                 conn.close()
@@ -464,12 +466,12 @@ class LwdUcxDaemon:
             try:
                 sess = _Session(req, self)
             except Exception as exc:  # noqa: BLE001
-                logger.exception("%s attach failed: %r", LOG_TAG, exc)
+                lwd_logger.exception("%s attach failed: %r", LOG_TAG, exc)
                 return {"ok": False, "error": repr(exc)}, []
             with self._lock:
                 self._sessions[sess.key] = sess
             attached.append(sess.key)
-            logger.warning(
+            lwd_logger.warning(
                 "%s attach key=%d role=%s host=%s port=%d token=%#x",
                 LOG_TAG,
                 sess.key,
@@ -493,7 +495,7 @@ class LwdUcxDaemon:
                 self._idle_since = time.monotonic()
         if sess is None:
             return
-        logger.warning("%s detach key=%d", LOG_TAG, key)
+        lwd_logger.warning("%s detach key=%d", LOG_TAG, key)
         # The pump thread stops via a CLOSE cmd; here set the stop flag and
         # wait for teardown.
         sess.request_stop()

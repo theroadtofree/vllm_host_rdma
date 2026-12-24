@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import http.client
 import json
-import logging
 import threading
 import time
 import urllib.request
@@ -17,6 +16,8 @@ from dataclasses import dataclass
 from ipaddress import ip_network
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.request import Request, urlopen
+
+from vllm.lwd_logger import lwd_logger
 
 from .lwd_protocol import (
     LwdCloudDescriptor,
@@ -259,7 +260,7 @@ class LwdEdgeDiscovery:
             try:
                 self._preconnect(descriptor)
             except LwdCloudDrainingError as exc:
-                logging.getLogger(__name__).info(
+                lwd_logger.info(
                     "[LWD] cloud preconnect waiting cloud=%s "
                     "previous_session=%s requested_session=%s",
                     descriptor.cloud_name,
@@ -273,7 +274,7 @@ class LwdEdgeDiscovery:
                 self._next_preconnect_at[descriptor.cloud_name] = (
                     self._monotonic() + retry_in
                 )
-                logging.getLogger(__name__).warning(
+                lwd_logger.warning(
                     "[LWD] cloud preconnect failed cloud=%s elapsed=%.3fs "
                     "attempt=%d retry_in=%.1fs error=%r",
                     descriptor.cloud_name,
@@ -296,7 +297,6 @@ class LwdEdgeDiscovery:
         )
 
     def _reconcile_ready_views(self, ready_views: dict[str, LwdEdgeView]) -> None:
-        logger = logging.getLogger(__name__)
         items = [
             (cloud_name, view)
             for cloud_name, view in ready_views.items()
@@ -312,7 +312,7 @@ class LwdEdgeDiscovery:
                 try:
                     verdict = self._driver.check_session(view)
                 except Exception:  # noqa: BLE001
-                    logger.exception(
+                    lwd_logger.exception(
                         "[LWD] cloud session check failed cloud=%s", cloud_name
                     )
                     continue
@@ -333,7 +333,7 @@ class LwdEdgeDiscovery:
                 try:
                     verdict = future.result()
                 except Exception:  # noqa: BLE001
-                    logger.exception(
+                    lwd_logger.exception(
                         "[LWD] cloud session check failed cloud=%s", cloud_name
                     )
                     continue
@@ -348,7 +348,7 @@ class LwdEdgeDiscovery:
         if current != view or not self._cloud_ready(cloud_name):
             return
         if verdict is LwdSessionVerdict.GONE:
-            logging.getLogger(__name__).warning(
+            lwd_logger.warning(
                 "[LWD] cloud session invalid cloud=%s session=%s; scheduling release",
                 cloud_name,
                 view.session,
@@ -395,7 +395,7 @@ class LwdEdgeDiscovery:
                 task.future.result()
             except LwdRemoteReleaseError as exc:
                 self._complete_release(task.view)
-                logging.getLogger(__name__).warning(
+                lwd_logger.warning(
                     "[LWD] local release completed without remote DOWN cloud=%s "
                     "elapsed=%.3fs reason=%s error=%r",
                     cloud_name,
@@ -408,7 +408,7 @@ class LwdEdgeDiscovery:
                 self._release_failures[cloud_name] = attempts
                 retry_in = min(2 ** (attempts - 1), self._retry_max_s)
                 self._release_retry_after[cloud_name] = now + retry_in
-                logging.getLogger(__name__).warning(
+                lwd_logger.warning(
                     "[LWD] release failed cloud=%s elapsed=%.3fs "
                     "attempt=%d retry_in=%.1fs reason=%s error=%r",
                     cloud_name,
@@ -495,7 +495,7 @@ class LwdEdgeDiscovery:
         self._driver.on_ready(view)
         previous_session = self._retired_sessions.pop(descriptor.cloud_name, None)
         if previous_session is not None:
-            logging.getLogger(__name__).info(
+            lwd_logger.info(
                 "[LWD] reconnect cloud=%s -old_session=%s +new_session=%s",
                 descriptor.cloud_name,
                 previous_session,
@@ -545,7 +545,7 @@ class LwdEdgeDiscoveryService:
                 self._discovery.run_once()
                 interval = self._scan_interval_s
             except Exception:  # noqa: BLE001
-                logging.getLogger(__name__).exception("[LWD] cloud discovery failed")
+                lwd_logger.exception("[LWD] cloud discovery failed")
                 interval = min(interval * 2, self._missing_retry_max_seconds)
             self._stop.wait(interval)
 

@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import logging
 import threading
 import uuid
 from collections.abc import Callable
@@ -12,6 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
+
+from vllm.lwd_logger import lwd_logger
 
 from .lwd_discovery import (
     LwdCloudScanner,
@@ -336,7 +337,7 @@ def lwd_start_edge_discovery(
         scan_interval_s=discovery.scan_interval_s,
         missing_retry_max_seconds=discovery.missing_retry_max_seconds,
     )
-    logging.getLogger(__name__).info(
+    lwd_logger.info(
         "[LWD] dynamic edge timeouts discovery_http=%.1fs "
         "handshake=%.1fs command=%.1fs release=%.1fs",
         discovery.connect_timeout,

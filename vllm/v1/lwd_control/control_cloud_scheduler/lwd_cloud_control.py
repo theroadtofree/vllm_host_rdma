@@ -30,7 +30,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_probe_answer import (
     lwd_answer_probe,
 )
@@ -1039,7 +1039,7 @@ def start_lwd_cloud_control_server(
             startup_errors[0]
         )
     atexit.register(close)
-    lwd_file_logger.info(
+    lwd_logger.info(
         "[LWD] cloud control HTTP ready on %s ports=%s cloud_id=%s dp_size=%d mode=%s",
         coord_cfg.listen_host,
         [dp.coord_port for dp in local_dps],

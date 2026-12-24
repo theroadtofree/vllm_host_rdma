@@ -38,13 +38,11 @@ import threading
 import time
 from typing import Any, Protocol
 
-from vllm.logger import init_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import ucx_channel as _backend
 from vllm.v1.lwd_comm.data_comm import ucx_shm as _shm
 from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxConfig
 from vllm.v1.lwd_observability import lwd_observability
-
-logger = init_logger(__name__)
 
 _SPAWN_CONNECT_TIMEOUT_S = 10.0
 
@@ -160,7 +158,7 @@ def _kill_stale_daemon(ctl_sock: str) -> None:
         with open(pid_path) as f:
             pid = int(f.read().strip())
         os.kill(pid, signal.SIGKILL)
-        logger.warning(
+        lwd_logger.warning(
             "[ucx-port] killed stale lwd_host_comm pid=%d (ctl proto mismatch)", pid
         )
     except (OSError, ValueError):
@@ -308,7 +306,7 @@ class _PortOp:
             try:
                 cb(self)
             except Exception:  # noqa: BLE001
-                logger.exception("[ucx-port] op cb error tag=%s", self.tag)
+                lwd_logger.exception("[ucx-port] op cb error tag=%s", self.tag)
 
     def done(self) -> bool:
         return self._fin
@@ -455,7 +453,7 @@ class LwdUcxDaemonPort:
             target=self._dispatch_loop, name="ucx-port-disp", daemon=True
         )
         self._disp.start()
-        logger.warning(
+        lwd_logger.warning(
             "[ucx-port] daemon attach ok key=%s staging=%d recv=%d block=%dMiB",
             reply.get("key"),
             reply["n_staging"],
@@ -569,7 +567,7 @@ class LwdUcxDaemonPort:
             self._cmd(_shm.CMD_RECV_DISCARD, tag=tag)
 
     def fail(self, reason: BaseException | str) -> None:
-        logger.error("[ucx-port] fail: %s", reason)
+        lwd_logger.error("[ucx-port] fail: %s", reason)
         lwd_observability.request_snapshot(f"UCX_DAEMON_FAILURE {reason}")
         if not self._stopped:
             self._cmd(_shm.CMD_FAIL)
@@ -672,13 +670,13 @@ class LwdUcxDaemonPort:
                     # A failing cpl must not kill the dispatcher (the ring
                     # would stall and the whole channel would appear dead);
                     # log and continue
-                    logger.exception("[ucx-port] cpl handle error")
+                    lwd_logger.exception("[ucx-port] cpl handle error")
                 if self._stopped:
                     return
             try:
                 self._reap_recycle()
             except Exception:  # noqa: BLE001
-                logger.exception("[ucx-port] recycle error")
+                lwd_logger.exception("[ucx-port] recycle error")
 
     def _on_cpl(
         self, kind: int, _r: int, op_id: int, size: int, err: int, block_idx: int
@@ -741,7 +739,7 @@ class LwdUcxDaemonPort:
                 if not self._try_release(op.block_idx):
                     # transient (full ring): stay pending, retry next round
                     still.append(op)
-                    logger.error(
+                    lwd_logger.error(
                         "[ucx-port] recv release deferred "
                         "(cmd ring full?) blk=%d pending=%d",
                         op.block_idx,
@@ -767,7 +765,7 @@ class LwdUcxDaemonPort:
         the dispatcher retries it)."""
         if not self._try_release(block_idx):
             self._rel_retry.append(block_idx)
-            logger.error(
+            lwd_logger.error(
                 "[ucx-port] recv release queued for retry blk=%d backlog=%d",
                 block_idx,
                 len(self._rel_retry),

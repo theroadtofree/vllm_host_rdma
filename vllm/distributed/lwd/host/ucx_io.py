@@ -51,7 +51,6 @@ from typing import Any, Literal
 
 import torch
 
-from vllm.logger import logger
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm.ucx_channel import (
     LwdHostDoneEvent,
@@ -460,7 +459,7 @@ class LwdBaseUcxChannelIo:
             try:
                 self._do_send(seqno, tensor, aux_tensor, future)
             except Exception as exc:  # noqa: BLE001
-                logger.exception(
+                lwd_logger.exception(
                     "[ucx-trace] %s SEND_FAILED seqno=%s err=%r", self.tag, seqno, exc
                 )
                 with contextlib.suppress(Exception):
