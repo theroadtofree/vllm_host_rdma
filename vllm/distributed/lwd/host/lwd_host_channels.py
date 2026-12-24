@@ -345,14 +345,6 @@ def _resolve_up_block_mb() -> int:
     return plan.up_block_mb
 
 
-# Per-rank host data-plane memory budget in MiB: a display reference --
-# the runtime link-built log reports the running total against it. No
-# gate remains anywhere: capacity is the deployment's own decision (the
-# startup estimate went with dynamic membership; the runtime
-# over-budget warning followed it).
-_HOST_MEM_BUDGET_MB = 12 * 1024
-
-
 def _ensure_cloud_listener(
     conn: LwdDPConnection, addr: str, port: int, backend: str = "uct"
 ) -> LwdUcxListener:
@@ -814,13 +806,12 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
     # error-only deployments still see the data-plane build.
     lwd_logger.error(
         "[LWD] runtime link built: connection %s -> %s:%s "
-        "(role=%s, host budget %d/%d MiB)",
+        "(role=%s, host total %d MiB)",
         conn.connection_id,
         conn.cloud.addr,
         conn.cloud.data_port,
         plan.role,
         _ALLOCATED_MB,
-        _HOST_MEM_BUDGET_MB,
     )
     return True
 
