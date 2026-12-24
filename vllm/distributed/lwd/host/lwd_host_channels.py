@@ -250,14 +250,14 @@ def _host_plane() -> LwdHostDataPlane:
 def _resolve_buffer_counts(role: str) -> tuple[int, int]:
     """(up_count, down_count) of THIS role: the yaml's
     ``data_plane_host.up/down_buffer_count`` when set, else the role
-    default (edge UP 1 / cloud UP 4; DOWN 1 on both roles -- UP carries
-    the [ucx-mr] sizing experiment results: the edge's single staging
-    block is not the bottleneck, the cloud's 4 slots buy ACK-gating
+    default (edge UP 2 / cloud UP 4; DOWN 1 on both roles -- edge 1
+    serialized D2H against the wire and cost TPOT on long-input chunk
+    bursts; 2 restores the overlap, the cloud's 4 slots buy ACK-gating
     headroom)."""
     plane = _host_plane()
     up_c = plane.up_buffer_count
     if up_c is None:
-        up_c = 4 if role == "cloud" else 1
+        up_c = 4 if role == "cloud" else 2
     down_c = plane.down_buffer_count
     if down_c is None:
         down_c = 1

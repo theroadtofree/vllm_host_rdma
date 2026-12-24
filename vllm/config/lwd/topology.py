@@ -137,7 +137,7 @@ class LwdHostDataPlane:
     up_buffer_count: LwdCount | None = None
     """UP (edge->cloud) blocks per channel: the edge's D2H staging depth
     (edge side) and the slot headroom awaiting cloud consumption (cloud
-    side). Omitted = role default: edge 1, cloud 4. Asymmetric counts are
+    side). Omitted = role default: edge 2, cloud 4. Asymmetric counts are
     valid (the sender writes tag % peer_n_slots, the receiver reads
     tag % its own) but must be >= 1."""
 

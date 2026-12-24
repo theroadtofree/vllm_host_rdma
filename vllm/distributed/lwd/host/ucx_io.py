@@ -65,7 +65,7 @@ from ..lwd_types import LwdChannelType, LwdLinkError
 
 # Blocks per channel moved to the topology yaml:
 # ``deployment.data_plane_host.up_buffer_count`` / ``down_buffer_count``
-# (role defaults: edge up 1 / cloud up 4, down 1; see LwdHostDataPlane).
+# (role defaults: edge up 2 / cloud up 4, down 1; see LwdHostDataPlane).
 # Early frames that arrived before their receive was pre-posted. The old
 # branch allowed 4096; leaving this at LwdUcxConfig's default caps the store
 # at the channel's block count and silently drops the oldest frame on
@@ -94,7 +94,7 @@ class LwdBaseUcxChannelIoConfig:
     up_buffer_count: int = 4
     """Blocks of this role's UP channel: the edge's D2H staging depth /
     the cloud's slot headroom. The wiring layer resolves the role default
-    (edge 1, cloud 4) from ``data_plane_host.up_buffer_count``."""
+    (edge 2, cloud 4) from ``data_plane_host.up_buffer_count``."""
     down_buffer_count: int = 4
     """Blocks of this role's DOWN channel; ``data_plane_host
     .down_buffer_count`` (role default 1 on both peers)."""

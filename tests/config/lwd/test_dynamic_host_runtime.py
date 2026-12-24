@@ -436,9 +436,9 @@ def test_dynamic_cloud_uses_prepare_as_its_only_sequence_reset_boundary(
         LwdDP(dp_idx=0, addr="10.30.0.23", data_port=18200),
     )
     # this role's counts as _resolve_buffer_counts resolves them:
-    # cloud up 4, edge up 1, down 1 on both
+    # cloud up 4, edge up 2, down 1 on both
     plan = host.LwdHostLinkPlan(
-        role, "cpu", 1, 1, 4 if role == "cloud" else 1, 1, LwdQosDataPlane(), False
+        role, "cpu", 1, 1, 4 if role == "cloud" else 2, 1, LwdQosDataPlane(), False
     )
 
     host._build_connection_ios(connection, None, plan)
