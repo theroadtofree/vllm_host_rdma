@@ -196,8 +196,35 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
             connection for connection in connections if connection.edge_id == edge_id
         ]
         if len(candidates) != 1:
+            # fan-out diagnostics: pinpoint WHICH resolution source was
+            # missing, so the log answers the question in one line
+            stamped_map = getattr(self, "_lwd_request_connections", {})
+            routes = (
+                getattr(worker, "_lwd_request_route_peers", None)
+                if worker is not None
+                else None
+            )
+            stager = (
+                getattr(worker, "_lwd_stager", None) if worker is not None else None
+            )
+            stager_desc = (
+                f"{type(stager).__name__}"
+                + ("[has _req_connections]" if hasattr(stager, "_req_connections") else "[no _req_connections]")
+                if stager is not None
+                else "None"
+            )
+            worker_desc = (
+                f"{type(worker).__name__}" if worker is not None else "None"
+            )
             raise RuntimeError(
-                f"[LWD] req={req_id} has no unique local connection for edge {edge_id}"
+                f"[LWD] req={req_id} has no unique local connection for edge "
+                f"{edge_id} (fan-out resolution state: "
+                f"stamped={req_id in stamped_map}, "
+                f"stager={stager_desc}, "
+                f"route_peers="
+                f"{'bound:' + str(len(routes)) if routes is not None else 'UNBOUND'}, "
+                f"candidates={len(candidates)}, "
+                f"worker={worker_desc})"
             )
         return candidates[0]
 
