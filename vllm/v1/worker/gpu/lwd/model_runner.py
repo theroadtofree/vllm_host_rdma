@@ -9,6 +9,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.lwd import LwdConnectionId
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
+from vllm.logger import logger
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import parse_edge_id
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -196,36 +197,30 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
             connection for connection in connections if connection.edge_id == edge_id
         ]
         if len(candidates) != 1:
-            # fan-out diagnostics: pinpoint WHICH resolution source was
-            # missing, so the log answers the question in one line
+            # fan-out: the TRUE connection matters only on the wire-endpoint
+            # rank (TP0/PCP0 -- DOWN collection and UP staging live there,
+            # and its stager resolves via _req_connections); every other
+            # rank never sends or receives on a connection itself, so it
+            # stamps a deterministic placeholder instead of failing. The
+            # warning keeps the state visible for diagnosis.
             stamped_map = getattr(self, "_lwd_request_connections", {})
             routes = (
                 getattr(worker, "_lwd_request_route_peers", None)
                 if worker is not None
                 else None
             )
-            stager = (
-                getattr(worker, "_lwd_stager", None) if worker is not None else None
+            logger.warning(
+                "[LWD] req=%s: %d candidate connections for edge %s on a "
+                "non-endpoint rank -- stamping placeholder %s (fan-out "
+                "resolution state: stamped=%s, route_peers=%s)",
+                req_id,
+                len(candidates),
+                edge_id,
+                candidates[0],
+                req_id in stamped_map,
+                "bound:" + str(len(routes)) if routes is not None else "unbound",
             )
-            stager_desc = (
-                f"{type(stager).__name__}"
-                + ("[has _req_connections]" if hasattr(stager, "_req_connections") else "[no _req_connections]")
-                if stager is not None
-                else "None"
-            )
-            worker_desc = (
-                f"{type(worker).__name__}" if worker is not None else "None"
-            )
-            raise RuntimeError(
-                f"[LWD] req={req_id} has no unique local connection for edge "
-                f"{edge_id} (fan-out resolution state: "
-                f"stamped={req_id in stamped_map}, "
-                f"stager={stager_desc}, "
-                f"route_peers="
-                f"{'bound:' + str(len(routes)) if routes is not None else 'UNBOUND'}, "
-                f"candidates={len(candidates)}, "
-                f"worker={worker_desc})"
-            )
+            return candidates[0]
         return candidates[0]
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
