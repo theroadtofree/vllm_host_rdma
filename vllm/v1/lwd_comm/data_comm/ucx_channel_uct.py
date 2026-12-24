@@ -433,7 +433,11 @@ class LwdUcxChannel:
     def __init__(self, cfg: LwdUcxConfig | None = None, *, name: str = "") -> None:
         c = cfg or LwdUcxConfig()
         self._block_bytes = max(1, int(c.block_mb)) << 20
-        self._n_blocks = max(2, int(c.n_blocks))
+        # floor 1 (was 2): a single-block channel is a valid configured
+        # depth (data_plane_host.up/down_buffer_count, role default edge
+        # up=1); raising it here would silently diverge from the UCP
+        # backend and make the deployment log lie about the MR count
+        self._n_blocks = max(1, int(c.n_blocks))
         self._cfg_traffic_class = c.traffic_class
         self._cfg_sl = c.sl
         self._cfg_bind_host = c.bind_host
@@ -1411,7 +1415,17 @@ class LwdUcxChannel:
             return
         if tag & _TAG_ACK:
             (ack_tag,) = _AKP.unpack(data[: _AKP.size])
-            slot = ack_tag % self._n_blocks
+            # the lease bucket must use the SEND-side modulo (the peer's
+            # slot count), not our own pool size: with asymmetric counts
+            # (e.g. edge up=2 / cloud up=4) self._n_blocks files ACKs into
+            # the wrong bucket, the slot never releases and the sender
+            # dead-waits once a slot at or above its own count is reused
+            peer_n = (
+                self._link.peer_n_slots
+                if self._link is not None and self._link.peer_n_slots
+                else self._n_blocks
+            )
+            slot = ack_tag % peer_n
             if ack_tag > self._slot_acked.get(slot, -1):
                 self._slot_acked[slot] = ack_tag
             return

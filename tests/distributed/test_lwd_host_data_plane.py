@@ -191,6 +191,10 @@ def test_sidecar_runtime_cloud_build_needs_no_engine_listener(
         device="npu",
         up_block_mb=1,
         down_block_mb=1,
+        # this role's counts as _resolve_buffer_counts resolves them:
+        # cloud up 4, down 1 -> one pair = 4*1 + 1*1 = 5 MiB
+        up_buffer_count=4,
+        down_buffer_count=1,
         qos=LwdQosDataPlane(),
         sidecar=True,
     )
@@ -224,7 +228,7 @@ def test_sidecar_runtime_cloud_build_needs_no_engine_listener(
     assert [io.stream for io in created] == ["npu", "npu"]
     assert [io.config.device for io in created] == ["npu", "npu"]
     assert all(io.config.listener is None for io in created)
-    assert lwd_host_channels._ALLOCATED_MB == 8
+    assert lwd_host_channels._ALLOCATED_MB == 5
     assert lwd_host_channels.lwd_add_runtime_connection(connection) is True
     assert len(created) == 2
 
@@ -248,6 +252,8 @@ def test_runtime_cloud_build_reuses_the_shared_listener(
         device="npu",
         up_block_mb=1,
         down_block_mb=1,
+        up_buffer_count=4,
+        down_buffer_count=1,
         qos=LwdQosDataPlane(),
         sidecar=False,
         backend="uct",
@@ -283,6 +289,6 @@ def test_runtime_cloud_build_reuses_the_shared_listener(
     assert all(io.config.listener is listener for io in created)
     assert [io.config.op for io in created] == ["recv", "send"]
     assert [io.config.serve for io in created] == [True, True]
-    assert lwd_host_channels._ALLOCATED_MB == 8
+    assert lwd_host_channels._ALLOCATED_MB == 5
     assert lwd_host_channels.lwd_add_runtime_connection(connection) is True
     assert len(created) == 2
