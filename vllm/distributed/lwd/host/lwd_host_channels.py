@@ -345,35 +345,13 @@ def _resolve_up_block_mb() -> int:
     return plan.up_block_mb
 
 
-# Per-rank host data-plane memory budget in MiB: an advisory reference --
-# exceeding it logs a loud warning but no longer blocks startup or
-# runtime link establishment (capacity is the deployment's own decision;
-# the number stays as the documented sizing guideline).
+# Per-rank host data-plane memory budget in MiB: an advisory reference for
+# the RUNTIME link path only -- each dynamically established link accounts
+# its blocks against it and exceeding it logs a loud warning but never
+# refuses the link (capacity is the deployment's own decision). There is
+# no startup estimate: with dynamic membership an init-time total is
+# meaningless (links land one by one through lwd_add_runtime_connection).
 _HOST_MEM_BUDGET_MB = 12 * 1024
-
-
-def _host_memory_need_mb(
-    channels: int,
-    *,
-    up_block_mb: int,
-    down_block_mb: int,
-    up_count: int,
-    down_count: int,
-) -> int:
-    """Host data-plane memory estimate: one pool per channel.
-
-    A send direction reuses its channel's pool as D2H staging, so pools =
-    channels; ``channels=2`` (UP/DOWN per connection) gives
-    up_count*up + down_count*down per connection pair, with THIS role's
-    counts (the two peers pay their own, possibly different, counts).
-    The fixed send-side small tier (4 x 2MiB per send channel, see
-    ucx_io._SMALL_TIER_*) is intentionally not counted: it is three
-    orders below a block and shows per-IO in the blocks-per-channel log.
-    """
-    up_mb = int(up_block_mb)
-    down_mb = int(down_block_mb)
-    pairs = channels // 2
-    return pairs * (int(up_count) * up_mb + int(down_count) * down_mb)
 
 
 def _ensure_cloud_listener(
@@ -515,7 +493,7 @@ def lwd_init_host_channels() -> None:
     the edge owns every connection of its instance. In both cases only the
     (PCP 0, TP 0) process creates IO objects.
     """
-    global _UCX_CHANNELS_INITIALIZED
+    global _UCX_CHANNELS_INITIALIZED, _ALLOCATED_MB
     if _UCX_CHANNELS_INITIALIZED:
         return
     lwd_config = get_current_vllm_config().lwd_config
@@ -542,15 +520,12 @@ def lwd_init_host_channels() -> None:
     # engines ATTACH through the ctl socket ("daemon" mode of open_transport).
     _sidecar = _host_plane().deployment == "sidecar"
 
-    # Host memory budget gate: every link owns one pool per direction (a
-    # send direction reuses its channel's pool as D2H staging, no extra
-    # arena), so need = pairs * (up_count*up + down_count*down) with this
-    # role's counts.
-    #
     # A cloud engine owns exactly one DP (its own); ONE edge engine serves every
     # DP connection of its instance, so it holds them all no matter what its own
     # (always 0) DP index says. The DP's (PCP 0, TP 0) process is the endpoint
-    # process of each connection; the other ranks own no IO.
+    # process of each connection; the other ranks own no IO. No startup memory
+    # estimate: links are established dynamically (the runtime path accounts
+    # each one against the per-rank guideline as it lands).
     local_conns = [
         conn
         for conn in connections
@@ -558,44 +533,6 @@ def lwd_init_host_channels() -> None:
     ]
     endpoint_conns = (
         local_conns if _my_instance_rank() == lwd_dp_endpoint_rank() else []
-    )
-    links = 2 * len(endpoint_conns)
-    need_mb = _host_memory_need_mb(
-        links,
-        up_block_mb=up_block_mb,
-        down_block_mb=down_block_mb,
-        up_count=up_count,
-        down_count=down_count,
-    )
-    limit_mb = _HOST_MEM_BUDGET_MB
-    if need_mb > limit_mb:
-        # advisory: over-budget must NOT block startup -- the deployment
-        # owns the capacity decision; we make the overage unmistakable
-        # in the default-visible log instead
-        lwd_logger.error(
-            "[LWD] host memory plan EXCEEDS the %dMiB per-rank guideline: "
-            "need=%dMiB (links=%d, pools=%d, up_buffer_count=%d, "
-            "down_buffer_count=%d, up_buffer_size=%d, down_buffer_size=%d) "
-            "-- proceeding anyway; verify host memory",
-            limit_mb,
-            need_mb,
-            links,
-            links,
-            up_count,
-            down_count,
-            up_block_mb,
-            down_block_mb,
-        )
-    lwd_file_logger.info(
-        "[LWD] host memory plan links=%d pools=%d need=%dMiB limit=%dMiB "
-        "(up_buffer_count=%d down_buffer_count=%d%s)",
-        links,
-        links,
-        need_mb,
-        limit_mb,
-        up_count,
-        down_count,
-        " OVER" if need_mb > limit_mb else "",
     )
 
     qos = _qos_data_plane()
@@ -644,6 +581,14 @@ def lwd_init_host_channels() -> None:
         )
         if conn in endpoint_conns:
             _build_connection_ios(conn, listener, plan)
+            # Seed the runtime budget accounting with what init ACTUALLY
+            # built, using the runtime path's per-pair formula (there is no
+            # startup estimate anymore; each dynamically added link later
+            # adds the same term through lwd_add_runtime_connection).
+            _ALLOCATED_MB += (
+                plan.up_buffer_count * plan.up_block_mb
+                + plan.down_buffer_count * plan.down_block_mb
+            )
     # Listeners bind at construction; accept loops start only after every
     # channel has registered its token (LwdUcxListener.register rejects
     # duplicates, so registration order does not matter). Daemon mode has
@@ -686,9 +631,8 @@ def lwd_init_host_channels() -> None:
     )
 
     register_cloud_restart_hook(_teardown_cloud_dp)
-    global _CACHED_PLAN, _ALLOCATED_MB
+    global _CACHED_PLAN
     _CACHED_PLAN = plan
-    _ALLOCATED_MB = need_mb
     # The runtime link addition (elastic scale-out, phase C): registering
     # here means the engine's notify can only ever reach an initialized
     # plane, in this process, on this device.
