@@ -487,6 +487,7 @@ class LwdBaseUcxChannelIo:
         # Library-pool staging block (pool depth = in-flight cap, i.e.
         # backpressure; blocks until one frees — the completion callback
         # releases it back; registration/rcache handled by the library).
+        t_acq = time.monotonic()
         stg = self._ch.acquire_staging()
         sent = False
         try:
@@ -501,6 +502,7 @@ class LwdBaseUcxChannelIo:
                         mv[payload_bytes:total], dtype=aux_tensor.dtype
                     )
                     adst.copy_(aux_tensor.reshape(adst.shape))
+            t_d2h = time.monotonic()
             if self._tr_d2h:
                 self._tr_d2h = False
                 lwd_logger.info(
@@ -520,6 +522,24 @@ class LwdBaseUcxChannelIo:
                 tag, stg.addr, total, ref=stg, cb=self._send_done(event, stg, future)
             )
             sent = True
+            # per-frame SEND accounting (error level on purpose -- the
+            # default-visible log must show the UP frame mix): decode frames
+            # are ~batch*hidden*2B and share the staging pool with the
+            # block-sized prefill chunks; acquire>0ms means the pool was
+            # drained (the depth-1 serialization), d2h is the copy the
+            # sender thread cannot overlap with the previous frame's wire.
+            logger.error(
+                "[LWD] host data plane %s: SEND seqno=%s payload=%dB aux=%dB "
+                "total=%dB (%.2fMiB) acquire=%.2fms d2h=%.2fms",
+                self.tag,
+                seqno,
+                payload_bytes,
+                aux_bytes,
+                total,
+                total / (1 << 20),
+                (t0 - t_acq) * 1000.0,
+                (t_d2h - t0) * 1000.0,
+            )
         finally:
             if not sent:
                 self._ch.release_staging(stg)
