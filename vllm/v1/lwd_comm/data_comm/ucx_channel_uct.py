@@ -162,11 +162,6 @@ class LwdUcxConfig:
     block_mb:       per-block capacity (receive side ceiling; staging
                     side per-send ceiling).
     n_blocks:       number of receive/staging blocks.
-    small_n_blocks: send-side small-frame tier depth (pool_staging
-                    channels only): frames at or below small_block_mb
-                    stage here instead of a big block (ucx_pool's tiering
-                    note). 0 disables the tier.
-    small_block_mb: small-tier block capacity in MB.
     hs_timeout_s:   TCP handshake timeout (connect and accept sides).
     token:          channel identity, cross-checked in the handshake.
     early_max:      bound on stored early frames.
@@ -191,8 +186,6 @@ class LwdUcxConfig:
 
     block_mb: int = 64
     n_blocks: int = 4
-    small_n_blocks: int = 0
-    small_block_mb: int = 2
     hs_timeout_s: float = 5.0
     token: int = 0
     early_max: int = 0
@@ -465,23 +458,6 @@ class LwdUcxChannel:
         if self._pool_staging:
             for blk in self._pool.blocks:
                 self._pool.release(blk)
-        # Small-frame staging tier (send side, pool_staging channels only):
-        # frames at or below small_block_bytes stage here instead of
-        # waiting behind a big prefill-chunk block's CQE -- decode-sized
-        # frames (~batch*hidden*2B, three orders below the big block)
-        # then only pay their own D2H+wire. Block indices continue past
-        # the big pool's so the link's memh/rkey/addr registries stay
-        # unique across tiers.
-        self._small_pool: LwdUcxBlockPool | None = None
-        self._small_block_bytes = 0
-        if self._pool_staging and int(c.small_n_blocks) >= 1:
-            self._small_block_bytes = max(1, int(c.small_block_mb)) << 20
-            self._small_pool = LwdUcxBlockPool(
-                int(c.small_n_blocks), self._small_block_bytes
-            )
-            for i, blk in enumerate(self._small_pool.blocks):
-                blk.index = self._n_blocks + i
-                self._small_pool.release(blk)
 
         # recv pairing / early store
         self._expects: dict[int, deque[LwdUcxOp]] = {}
@@ -635,29 +611,18 @@ class LwdUcxChannel:
         self._q.put(("send", tag, addr, len(data), op))
         return op
 
-    def acquire_staging(self, *, small: bool = False) -> LwdUcxBlock:
+    def acquire_staging(self) -> LwdUcxBlock:
         if not self._pool_staging:
             raise RuntimeError(f"acquire_staging on non-staging channel {self._name}")
-        # tier pick: small= takes the small-frame pool (the IO layer routes
-        # by frame size; both pools carry the same acquire semantics)
-        if small:
-            if self._small_pool is None:
-                raise RuntimeError(f"small staging on {self._name} has no small pool")
-            pool = self._small_pool
-        else:
-            pool = self._pool
         while True:
-            blk = pool.get(timeout=0.05)
+            blk = self._pool.get(timeout=0.05)
             if blk is not None:
                 return blk
             if self._stopped:
                 raise RuntimeError(f"staging wait aborted (shutdown) on {self._name}")
 
     def release_staging(self, blk: LwdUcxBlock) -> None:
-        if self._small_pool is not None and blk in self._small_pool.blocks:
-            self._small_pool.release(blk)
-        else:
-            self._pool.release(blk)
+        self._pool.release(blk)
 
     def recv(
         self, tag: int, *, cb: Callable[[LwdUcxOp], None] | None = None
@@ -1373,17 +1338,15 @@ class LwdUcxChannel:
             link.am_bcopy_send(tag, payload, op)
 
     def _find_staging_block(self, addr: int, size: int) -> LwdUcxBlock | None:
-        """Check if the addr falls inside a registered staging block of
-        this channel, either tier (the caller used acquire_staging; a
-        send from unregistered memory returns None and falls back to
-        bcopy)."""
-        for blk in self._pool.blocks:
-            if blk.addr <= addr < blk.addr + self._block_bytes:
-                return blk
-        if self._small_pool is not None:
-            for blk in self._small_pool.blocks:
-                if blk.addr <= addr < blk.addr + self._small_block_bytes:
-                    return blk
+        """Check if the addr falls inside a registered staging block (the
+        caller used acquire_staging; a send from unregistered memory
+        returns None and falls back to bcopy)."""
+        link = self._link
+        if link is None:
+            return None
+        for idx, base in link.block_addr.items():
+            if base <= addr < base + self._block_bytes:
+                return self._pool.blocks[idx]
         return None
 
     def _put_send(
@@ -1718,12 +1681,6 @@ class _Link:
             + pack_caps_mtu(self._link.put_align_mtu)
         )
         self.caps_n_slots = len(ch._pool.blocks)
-        # Small staging tier: register as LOCAL zcopy sources only. The
-        # caps table (and caps_n_slots) stays big-pool only -- those are
-        # the peer's PUT targets, which the small tier is not; the caps
-        # bytes from this second call are discarded.
-        if ch._small_pool is not None:
-            self._link.register_blocks(ch._small_pool.blocks)
         self._pack_closures: list[Any] = []
 
     @property

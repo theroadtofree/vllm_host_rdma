@@ -72,15 +72,6 @@ from ..lwd_types import LwdChannelType, LwdLinkError
 # overflow.
 _EARLY_MAX = 4096
 _HS_TIMEOUT_S = 600.0
-# Small-frame staging tier (FIXED 4 x 2MiB, send side only, not
-# configurable): frames at or below _SMALL_TIER_BYTES stage in the
-# channel's small pool instead of waiting behind a big prefill-chunk
-# block's CQE -- decode batches are ~batch*hidden*2B, three orders
-# below a big block, so the round trip only pays its own sub-MiB
-# D2H+wire (see ucx_pool's tiering note for the sizing rationale).
-_SMALL_TIER_N_BLOCKS = 4
-_SMALL_TIER_BLOCK_MB = 2
-_SMALL_TIER_BYTES = _SMALL_TIER_BLOCK_MB << 20
 # Poll tick of the submit-time reconnect wait (hot path cost when healthy:
 # one attribute read; only a broken link ever enters the loop).
 _RECONNECT_POLL_S = 0.05
@@ -188,36 +179,20 @@ class LwdBaseUcxChannelIo:
             raise RuntimeError(
                 f"{self.tag}: buffer count must be >= 1, got {self._n_blocks}"
             )
-        # Small-frame staging tier (fixed, send side only): frames at or
-        # below _SMALL_TIER_BYTES stage in the channel's small pool
-        # instead of waiting behind a big prefill-chunk block's CQE --
-        # the decode UP/DOWN round trip then only pays its own sub-MiB
-        # D2H+wire. 0 disables (recv channels and daemon mode).
-        self._small_block_bytes = (
-            _SMALL_TIER_BYTES
-            if config.op == "send" and config.transport_mode != "daemon"
-            else 0
-        )
         # error level on purpose: the deployment log must prove the
         # effective MR count without any log-level tuning
         logger.error(
             "[LWD] host data plane %s: blocks-per-channel=%d "
-            "(up_buffer_count=%d, down_buffer_count=%d, small_tier=%dx%dMiB)",
+            "(up_buffer_count=%d, down_buffer_count=%d)",
             self.tag,
             self._n_blocks,
             config.up_buffer_count,
             config.down_buffer_count,
-            _SMALL_TIER_N_BLOCKS if self._small_block_bytes else 0,
-            _SMALL_TIER_BLOCK_MB,
         )
         cfg = make_cfg(
             config.transport_backend,
             block_mb=self._block_bytes >> 20,
             n_blocks=self._n_blocks,
-            small_n_blocks=(
-                _SMALL_TIER_N_BLOCKS if self._small_block_bytes else 0
-            ),
-            small_block_mb=_SMALL_TIER_BLOCK_MB,
             early_max=_EARLY_MAX,
             hs_timeout_s=_HS_TIMEOUT_S,
             token=config.token,
@@ -512,12 +487,7 @@ class LwdBaseUcxChannelIo:
         # Library-pool staging block (pool depth = in-flight cap, i.e.
         # backpressure; blocks until one frees — the completion callback
         # releases it back; registration/rcache handled by the library).
-        # Tier pick: frames at or below the small tier (decode-sized,
-        # ~batch*hidden*2B) take the small pool -- they never wait behind a
-        # big prefill-chunk block's CQE. FIFO order and the sender thread
-        # stay as they are, only the pool differs.
-        use_small = self._small_block_bytes > 0 and total <= self._small_block_bytes
-        stg = self._ch.acquire_staging(small=use_small)
+        stg = self._ch.acquire_staging()
         sent = False
         try:
             tag = seqno if seqno is not None else _NO_SEQNO_TAG
