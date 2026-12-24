@@ -71,6 +71,7 @@ class LwdUcxBlock:
         "t_enq",
         "t_disp",
         "nbytes",
+        "free_since",
     )
 
     def __init__(self, index: int, block_bytes: int) -> None:
@@ -87,6 +88,10 @@ class LwdUcxBlock:
         self.t_enq = 0.0  # enqueue time (set by the submit_send caller thread)
         self.t_disp = 0.0  # dispatch start (IO thread)
         self.nbytes = 0  # frame bytes (for latency sampling)
+        self.free_since: float | None = None
+        # elastic idle tracking: monotonic ts of the last release into the
+        # free pool (None = in use). Set by the channel's release_staging,
+        # cleared on acquire; read by the idle retirement pass.
 
 
 class LwdUcxBlockPool:
@@ -134,3 +139,41 @@ class LwdUcxBlockPool:
         self._free = queue.Queue()
         for blk in self.blocks:
             self._free.put(blk)
+
+    # ------------------------------------------------------------------ #
+    # Elastic staging (send-side pools: grow past n_blocks under burst    #
+    # starvation, retire back after the idle window; see the channels)     #
+    # ------------------------------------------------------------------ #
+    def append_block(self, blk: LwdUcxBlock) -> None:
+        """Admit one freshly built block (elastic growth): index it and put
+        it straight into the free pool."""
+        self.blocks.append(blk)
+        self._free.put(blk)
+
+    def take_idle(self, keep: int, idle_before: float) -> list[LwdUcxBlock]:
+        """Drain the free pool and return the blocks to retire: indices at or
+        above ``keep`` (the grown ones) whose free_since is at or below
+        ``idle_before``. Everything else goes back into the free pool.
+
+        Called from the pool's single consumer (the sender thread's idle
+        tick), so the drain/re-put is safe against concurrent release()
+        producers: a block in the drain list cannot be acquired (we are the
+        only acquirer) and a release during the window only appends."""
+        drained: list[LwdUcxBlock] = []
+        while True:
+            try:
+                drained.append(self._free.get_nowait())
+            except queue.Empty:
+                break
+        retired: list[LwdUcxBlock] = []
+        for blk in drained:
+            if (
+                blk.index >= keep
+                and blk.free_since is not None
+                and blk.free_since <= idle_before
+            ):
+                retired.append(blk)
+                self.blocks.remove(blk)
+            else:
+                self._free.put(blk)
+        return retired
