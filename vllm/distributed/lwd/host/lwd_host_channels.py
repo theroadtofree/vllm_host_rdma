@@ -136,8 +136,6 @@ class LwdHostLinkPlan:
     down_buffer_count: int
     qos: LwdQosDataPlane
     sidecar: bool
-    up_buffer_max: int = 0
-    """Elastic UP pool cap (0 = off; see _resolve_up_max)."""
     backend: Literal["uct", "ucp"] = "uct"
 
 
@@ -270,22 +268,6 @@ def _resolve_buffer_counts(role: str) -> tuple[int, int]:
             f"up={up_c} down={down_c}"
         )
     return up_c, down_c
-
-
-def _resolve_up_max(up_count: int) -> int:
-    """Elastic UP pool cap: the yaml's ``data_plane_host.up_buffer_max``
-    when set, else ``up_buffer_count`` (elastic off). Must be >= the base
-    and, on the edge, should stay <= the cloud's up_buffer_count so the
-    slot ACK gate never binds."""
-    plane = _host_plane()
-    up_max = plane.up_buffer_max
-    up_max = up_count if up_max is None else int(up_max)
-    if up_max < up_count:
-        raise ValueError(
-            "[LWD] data_plane_host.up_buffer_max must be >= up_buffer_count, "
-            f"got max={up_max} count={up_count}"
-        )
-    return up_max
 
 
 def _resolve_up_block_mb() -> int:
@@ -525,7 +507,6 @@ def lwd_init_host_channels() -> None:
     up_block_mb = _resolve_up_block_mb()
     down_block_mb = _host_plane().down_buffer_size
     up_count, down_count = _resolve_buffer_counts(role)
-    up_max = _resolve_up_max(up_count)
     # Sidecar deployment: a dedicated transport daemon owns the listeners and
     # engines ATTACH through the ctl socket ("daemon" mode of open_transport).
     _sidecar = _host_plane().deployment == "sidecar"
@@ -552,7 +533,6 @@ def lwd_init_host_channels() -> None:
         up_block_mb=up_block_mb,
         down_block_mb=down_block_mb,
         up_buffer_count=up_count,
-        up_buffer_max=up_max,
         down_buffer_count=down_count,
         qos=qos,
         sidecar=_sidecar,
@@ -696,7 +676,6 @@ def _build_connection_ios(
                     up_block_mb=plan.up_block_mb,
                     down_block_mb=plan.down_block_mb,
                     up_buffer_count=plan.up_buffer_count,
-                    up_buffer_max=plan.up_buffer_max,
                     down_buffer_count=plan.down_buffer_count,
                     host=addr,
                     port=port,
@@ -826,7 +805,8 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
     # Rare success event (once per runtime connection): kept at error so
     # error-only deployments still see the data-plane build.
     lwd_logger.error(
-        "[LWD] runtime link built: connection %s -> %s:%s (role=%s, host total %d MiB)",
+        "[LWD] runtime link built: connection %s -> %s:%s "
+        "(role=%s, host total %d MiB)",
         conn.connection_id,
         conn.cloud.addr,
         conn.cloud.data_port,

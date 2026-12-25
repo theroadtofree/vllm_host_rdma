@@ -74,10 +74,6 @@ _HS_TIMEOUT_S = 600.0
 # Poll tick of the submit-time reconnect wait (hot path cost when healthy:
 # one attribute read; only a broken link ever enters the loop).
 _RECONNECT_POLL_S = 0.05
-# Idle tick of the sender thread: bounds the queue wait and drives the
-# elastic staging retirement check (retire_idle_staging on the channel;
-# option C -- no extra thread, the sender thread's own periodic wake).
-_LWD_SENDER_TICK_S = 5.0
 
 
 # Reserved tag for frames without a seqno (production request streams all
@@ -98,12 +94,6 @@ class LwdBaseUcxChannelIoConfig:
     """Blocks of this role's UP channel: the edge's D2H staging depth /
     the cloud's slot headroom. The wiring layer resolves the role default
     (edge 2, cloud 4) from ``data_plane_host.up_buffer_count``."""
-    up_buffer_max: int = 0
-    """Elastic UP pool cap (``up_buffer_count`` is the starting depth):
-    under burst starvation the send-side pool may grow toward this and
-    retire back after the idle window. ``data_plane_host.up_buffer_max``;
-    0 = elastic off. UP channel only; keep <= the peer's up_buffer_count
-    (its receive slots) so the slot ACK gate never binds."""
     down_buffer_count: int = 4
     """Blocks of this role's DOWN channel; ``data_plane_host
     .down_buffer_count`` (role default 1 on both peers)."""
@@ -194,24 +184,16 @@ class LwdBaseUcxChannelIo:
         # error only landed this line among real errors.
         lwd_logger.info(
             "[LWD] host data plane %s: blocks-per-channel=%d "
-            "(up_buffer_count=%d, up_buffer_max=%d, down_buffer_count=%d)",
+            "(up_buffer_count=%d, down_buffer_count=%d)",
             self.tag,
             self._n_blocks,
             config.up_buffer_count,
-            config.up_buffer_max,
             config.down_buffer_count,
         )
         cfg = make_cfg(
             config.transport_backend,
             block_mb=self._block_bytes >> 20,
             n_blocks=self._n_blocks,
-            # Elastic cap rides the UP channel only (the DOWN direction's
-            # send pool stays fixed; 0 disables growth entirely).
-            max_n_blocks=(
-                int(config.up_buffer_max)
-                if channel is LwdChannelType.UP and int(config.up_buffer_max) > 0
-                else 0
-            ),
             early_max=_EARLY_MAX,
             hs_timeout_s=_HS_TIMEOUT_S,
             token=config.token,
@@ -469,15 +451,9 @@ class LwdBaseUcxChannelIo:
                 task = (
                     self._sq.get(timeout=1.0)
                     if lwd_observability.enabled
-                    else self._sq.get(timeout=_LWD_SENDER_TICK_S)
+                    else self._sq.get()
                 )
             except queue.Empty:
-                # idle tick: elastic staging maintenance -- retire blocks
-                # that stayed free past the idle window. No-op for the
-                # daemon port and channels without elastic pools.
-                retire = getattr(self._ch, "retire_idle_staging", None)
-                if callable(retire):
-                    retire()
                 continue
             if task is None:
                 break

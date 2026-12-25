@@ -105,10 +105,6 @@ from vllm.v1.lwd_comm.data_comm.ucx_ucp import (
     _SendCb,
 )
 
-# Elastic staging idle window (UCT twin): a grown block that stays free for
-# at least this long is retired back (see LwdUcxChannel.retire_idle_staging).
-_STAGING_IDLE_S = 10.0
-
 
 class LwdHostDoneEvent:
     """Completion event for a send future (host side, device-agnostic).
@@ -172,9 +168,6 @@ class LwdUcxConfig:
                  per-send ceiling.
     n_blocks:    number of receive blocks (the default early-frame
                  store size; also the put slot count).
-    max_n_blocks: elastic send-side cap: the staging pool may grow past
-                 n_blocks under burst starvation and retire back after
-                 the idle window. 0 = fixed pool (elastic off).
     put_thresh: >0 enables the RMA put large-frame path. Needs the same
                  setting on both peers and UCX_RNDV_THRESH unset, or
                  UCX turns small inline frames into rndv.
@@ -201,7 +194,6 @@ class LwdUcxConfig:
 
     block_mb: int = 64
     n_blocks: int = 4
-    max_n_blocks: int = 0
     backend: str = "ucp"  # transport selector tag
     put_thresh: int = 0
     hs_timeout_s: float = 5.0
@@ -569,12 +561,6 @@ class LwdUcxChannel:
             # in recv unbound)
             for blk in self._pool.blocks:
                 self._pool.release(blk)
-        # Elastic staging cap (up_buffer_max, UCT twin): under burst
-        # starvation the send-side pool may grow past _n_blocks and retire
-        # back after the idle window. Equals _n_blocks when the config does
-        # not enable it. The rcache covers grown blocks automatically --
-        # no explicit registration is needed on this backend.
-        self._elastic_max = max(self._n_blocks, int(c.max_n_blocks))
         # recv pairing: tag -> queue of waiters (one tag may be pre-posted several
         # times, each arrival consumes one); _expects_t0 = the moment the queue
         # went from empty to non-empty (used for stuck detection)
@@ -791,49 +777,14 @@ class LwdUcxChannel:
         while True:
             blk = self._pool.get(timeout=0.05)
             if blk is not None:
-                blk.free_since = None
                 return blk
             if self._stopped:
                 raise RuntimeError(f"staging wait aborted (shutdown) on {self._name}")
-            # elastic: the pool starved past one poll and demand persists --
-            # grow by one block up to the cap (burst headroom; the grown
-            # blocks retire after the idle window, see retire_idle_staging)
-            if len(self._pool.blocks) < self._elastic_max:
-                self._grow_staging()
 
     def release_staging(self, blk: LwdUcxBlock) -> None:
         """Return a staging block (called from the send completion
         callback; pairs with acquire_staging)."""
-        blk.free_since = time.monotonic()
         self._pool.release(blk)
-
-    def _grow_staging(self) -> None:
-        """Elastic growth (send side, UCP twin): one block past the base
-        under burst starvation. No explicit registration -- the rcache
-        covers the new block on first send."""
-        blk = LwdUcxBlock(len(self._pool.blocks), self._block_bytes)
-        self._pool.append_block(blk)
-        lwd_logger.info(
-            "[LWD] host %s: staging pool grew to %d block(s) (burst)",
-            self._name,
-            len(self._pool.blocks),
-        )
-
-    def retire_idle_staging(self) -> None:
-        """Retire elastic blocks that stayed free past the idle window
-        (called from the IO-layer sender thread's idle tick; the MR the
-        rcache holds is left to its own invalidation)."""
-        if not self._pool_staging or len(self._pool.blocks) <= self._n_blocks:
-            return
-        retired = self._pool.take_idle(
-            self._n_blocks, time.monotonic() - _STAGING_IDLE_S
-        )
-        if retired:
-            lwd_logger.info(
-                "[LWD] host %s: staging pool shrank to %d block(s) (idle)",
-                self._name,
-                len(self._pool.blocks),
-            )
 
     def recv(
         self, tag: int, *, cb: Callable[[LwdUcxOp], None] | None = None

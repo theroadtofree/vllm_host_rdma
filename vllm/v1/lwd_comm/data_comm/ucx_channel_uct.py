@@ -91,10 +91,6 @@ from vllm.v1.lwd_comm.data_comm.uct_link import (
 )
 from vllm.v1.lwd_comm.data_comm.ucx_pool import LwdUcxBlock, LwdUcxBlockPool
 
-# Elastic staging idle window: a grown block that stays free for at least
-# this long is retired back (see LwdUcxChannel.retire_idle_staging).
-_STAGING_IDLE_S = 10.0
-
 
 class LwdHostDoneEvent:
     """Completion event for a send future (host side, device-agnostic).
@@ -163,9 +159,6 @@ class LwdUcxConfig:
     block_mb:       per-block capacity (receive side ceiling; staging
                     side per-send ceiling).
     n_blocks:       number of receive/staging blocks.
-    max_n_blocks:   elastic send-side cap: the staging pool may grow past
-                    n_blocks under burst starvation and retire back after
-                    the idle window. 0 = fixed pool (elastic off).
     hs_timeout_s:   TCP handshake timeout (connect and accept sides).
     token:          channel identity, cross-checked in the handshake.
     early_max:      bound on stored early frames.
@@ -190,7 +183,6 @@ class LwdUcxConfig:
 
     block_mb: int = 64
     n_blocks: int = 4
-    max_n_blocks: int = 0
     hs_timeout_s: float = 5.0
     token: int = 0
     early_max: int = 0
@@ -463,11 +455,6 @@ class LwdUcxChannel:
         if self._pool_staging:
             for blk in self._pool.blocks:
                 self._pool.release(blk)
-        # Elastic staging cap (up_buffer_max): under burst starvation the
-        # send-side pool may grow past _n_blocks (see acquire_staging) and
-        # retires back after the idle window. Equals _n_blocks when the
-        # config does not enable it -- a fixed pool, zero behavior change.
-        self._elastic_max = max(self._n_blocks, int(c.max_n_blocks))
 
         # recv pairing / early store
         self._expects: dict[int, deque[LwdUcxOp]] = {}
@@ -627,54 +614,12 @@ class LwdUcxChannel:
         while True:
             blk = self._pool.get(timeout=0.05)
             if blk is not None:
-                blk.free_since = None
                 return blk
             if self._stopped:
                 raise RuntimeError(f"staging wait aborted (shutdown) on {self._name}")
-            # elastic: the pool starved past one poll and demand persists --
-            # grow by one block up to the cap (burst headroom; the grown
-            # blocks retire after the idle window, see retire_idle_staging)
-            if len(self._pool.blocks) < self._elastic_max:
-                self._grow_staging()
 
     def release_staging(self, blk: LwdUcxBlock) -> None:
-        blk.free_since = time.monotonic()
         self._pool.release(blk)
-
-    def _grow_staging(self) -> None:
-        """Elastic growth (send side): one block past the base under burst
-        starvation. Registered as a LOCAL zcopy source only -- the caps
-        table is NOT re-sent (the peer never puts into a send-side block),
-        so the wire protocol stays untouched."""
-        blk = LwdUcxBlock(len(self._pool.blocks), self._block_bytes)
-        if self._link is not None:
-            self._link.register_staging_blocks([blk])
-        self._pool.append_block(blk)
-        lwd_logger.info(
-            "[LWD] host %s: staging pool grew to %d block(s) (burst)",
-            self._name,
-            len(self._pool.blocks),
-        )
-
-    def retire_idle_staging(self) -> None:
-        """Retire elastic blocks that stayed free past the idle window.
-        Called from the IO-layer sender thread's idle tick (the pool's
-        single consumer), which is what makes the pool's
-        drain-filter-reput safe."""
-        if not self._pool_staging or len(self._pool.blocks) <= self._n_blocks:
-            return
-        retired = self._pool.take_idle(
-            self._n_blocks, time.monotonic() - _STAGING_IDLE_S
-        )
-        for blk in retired:
-            if self._link is not None:
-                self._link.deregister_staging_block(blk)
-        if retired:
-            lwd_logger.info(
-                "[LWD] host %s: staging pool shrank to %d block(s) (idle)",
-                self._name,
-                len(self._pool.blocks),
-            )
 
     def recv(
         self, tag: int, *, cb: Callable[[LwdUcxOp], None] | None = None
@@ -1742,18 +1687,6 @@ class _Link:
         reading it off the wrapper: AttributeError '_Link' object has no
         attribute 'block_addr')."""
         return self._link.block_addr
-
-    def register_staging_blocks(self, blocks) -> None:
-        """Register extra send-side staging blocks as LOCAL zcopy sources
-        (elastic growth). The caps bytes register_blocks returns are
-        discarded: the peer never puts into a send-side block, so the caps
-        table and caps_n_slots stay as they were."""
-        self._link.register_blocks(blocks)
-
-    def deregister_staging_block(self, blk) -> None:
-        """Retire an elastic staging block's registration (see
-        UctLink.deregister_block)."""
-        self._link.deregister_block(blk)
 
     @property
     def am_max(self) -> int:

@@ -41,7 +41,6 @@ class _IoConfig:
     down_block_mb: int
     up_buffer_count: int = 4
     down_buffer_count: int = 4
-    up_buffer_max: int = 0
     host: str = ""
     port: int = 0
     serve: bool = False

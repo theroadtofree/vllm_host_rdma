@@ -684,17 +684,6 @@ class UctLink:
         )
         return caps
 
-    def deregister_block(self, blk) -> None:
-        """Retire one registered block (elastic staging shrink): dereg its MR
-        and drop the per-index entries. The teardown's blanket dereg skips it
-        via the pop, so no double-dereg of a stale handle."""
-        memh = self.block_memh.pop(blk.index, None)
-        if memh is not None:
-            with contextlib.suppress(Exception):
-                _u.uct_md_mem_dereg(self._md, memh)
-        self.block_rkey.pop(blk.index, None)
-        self.block_addr.pop(blk.index, None)
-
     def unpack_rkey(self, blob: bytes) -> int:
         """Unpack one peer rkey blob with THIS link's component; returns
         the u64 rkey value for put_zcopy. The bundle is kept alive on the
