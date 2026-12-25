@@ -246,6 +246,12 @@ _DEFAULT_HS_TIMEOUT_S = 5.0
 # dangle before it is reported as stuck (frames normally arrive in ms).
 _STATE_SNAPSHOT_S = 10.0
 _EXPECTS_STUCK_S = 5.0
+# No data on a pending recv for this long on a still-ready link = the link
+# is silently dead (a network break without RST raises no error, so nothing
+# else would ever break the channel): fail the pending ops and reconnect.
+# Deliberately far above _EXPECTS_STUCK_S (alarm only) so a merely-slow
+# peer is not falsely killed.
+_EXPECTS_DEAD_S = 60.0
 
 
 def _log_ucx_env_once() -> None:
@@ -1392,10 +1398,35 @@ class LwdUcxChannel:
             # pre-posts dangling >5s: the frame never came (the peer never sent
             # it, or the wire dropped it) or consumption stalled -- frames
             # normally arrive in milliseconds, so a persistent gap is odd
+            stuck_s = now - self._expects_t0
+            if stuck_s > _EXPECTS_DEAD_S and not self._broken:
+                # A posted recv with no data for this long on a link that
+                # still claims ready is a silently dead link: a network
+                # break without RST raises no error, so nothing else would
+                # ever break this channel and the pending ops would hang
+                # forever (the recv expects stuck spam below, with the
+                # request wedged). Fail them -- their requests error out
+                # -- and set the broken event so the supervisor starts
+                # reconnecting; the channel recovers with the network.
+                lwd_logger.error(
+                    "[ucx-chan] %s no data on pending recv for %.1fs: "
+                    "declaring link dead, failing %d tag(s), reconnecting",
+                    self._name,
+                    stuck_s,
+                    len(self._expects),
+                )
+                self._fail_all_pending(
+                    RuntimeError(
+                        f"ucx channel {self._name}: recv pending "
+                        f"{stuck_s:.0f}s without data (link declared dead)"
+                    )
+                )
+                self._broken_event.set()
+                return
             lwd_logger.error(
                 "[ucx-chan] %s recv expects stuck %.1fs: tags=%d min_tag=%d early=%d",
                 self._name,
-                now - self._expects_t0,
+                stuck_s,
                 len(self._expects),
                 min(self._expects),
                 self._early_count,
