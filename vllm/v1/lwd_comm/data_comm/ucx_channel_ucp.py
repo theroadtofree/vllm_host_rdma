@@ -105,10 +105,8 @@ from vllm.v1.lwd_comm.data_comm.ucx_ucp import (
     _SendCb,
 )
 
-# Elastic staging idle window -- DORMANT (UCT twin): retirement is
-# disabled (freed blocks' rcache-held MRs do not unpin). The pool is
-# high-water: it grows toward up_buffer_max once and stays there for the
-# channel's life.
+# Elastic staging idle window (UCT twin): a grown block that stays free for
+# at least this long is retired back (see LwdUcxChannel.retire_idle_staging).
 _STAGING_IDLE_S = 10.0
 
 
@@ -572,9 +570,8 @@ class LwdUcxChannel:
             for blk in self._pool.blocks:
                 self._pool.release(blk)
         # Elastic staging cap (up_buffer_max, UCT twin): under burst
-        # starvation the send-side pool may grow past _n_blocks. HIGH-WATER:
-        # once grown it stays for the channel's life (retiring would leak
-        # the rcache-held MR's pin). Equals _n_blocks when the config does
+        # starvation the send-side pool may grow past _n_blocks and retire
+        # back after the idle window. Equals _n_blocks when the config does
         # not enable it. The rcache covers grown blocks automatically --
         # no explicit registration is needed on this backend.
         self._elastic_max = max(self._n_blocks, int(c.max_n_blocks))
@@ -799,7 +796,8 @@ class LwdUcxChannel:
             if self._stopped:
                 raise RuntimeError(f"staging wait aborted (shutdown) on {self._name}")
             # elastic: the pool starved past one poll and demand persists --
-            # grow by one block up to the cap (burst headroom; high-water)
+            # grow by one block up to the cap (burst headroom; the grown
+            # blocks retire after the idle window, see retire_idle_staging)
             if len(self._pool.blocks) < self._elastic_max:
                 self._grow_staging()
 
@@ -822,9 +820,9 @@ class LwdUcxChannel:
         )
 
     def retire_idle_staging(self) -> None:
-        """DORMANT (UCT twin): nothing calls this -- retiring frees the
-        block but the rcache-held MR does not unpin, leaking pinned memory
-        per cycle. Re-enable only with a verified MR release path."""
+        """Retire elastic blocks that stayed free past the idle window
+        (called from the IO-layer sender thread's idle tick; the MR the
+        rcache holds is left to its own invalidation)."""
         if not self._pool_staging or len(self._pool.blocks) <= self._n_blocks:
             return
         retired = self._pool.take_idle(
