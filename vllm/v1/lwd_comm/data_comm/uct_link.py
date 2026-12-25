@@ -690,8 +690,18 @@ class UctLink:
         via the pop, so no double-dereg of a stale handle."""
         memh = self.block_memh.pop(blk.index, None)
         if memh is not None:
-            with contextlib.suppress(Exception):
-                _u.uct_md_mem_dereg(self._md, memh)
+            rc = _u.uct_md_mem_dereg(self._md, memh)
+            if rc != _u._UCS_OK:
+                # DORMANT-PATH NOTE: with an rcache-wrapped MD the dereg is
+                # a cache put, not an MR destroy -- the block's pages stay
+                # pinned even on success. Log loudly either way; this is
+                # the hook for the MR-release follow-up.
+                lwd_logger.warning(
+                    "[uct][mem-dereg] dev=%r block %d FAILED: %s",
+                    self.dev_name,
+                    blk.index,
+                    _u.status_name(rc),
+                )
         self.block_rkey.pop(blk.index, None)
         self.block_addr.pop(blk.index, None)
 

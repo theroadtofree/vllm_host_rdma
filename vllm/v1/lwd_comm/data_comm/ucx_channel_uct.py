@@ -91,8 +91,11 @@ from vllm.v1.lwd_comm.data_comm.uct_link import (
 )
 from vllm.v1.lwd_comm.data_comm.ucx_pool import LwdUcxBlock, LwdUcxBlockPool
 
-# Elastic staging idle window: a grown block that stays free for at least
-# this long is retired back (see LwdUcxChannel.retire_idle_staging).
+# Elastic staging idle window -- DORMANT: retirement is disabled (the
+# rcache-held MR of a freed block does not unpin, so retiring leaks pinned
+# memory; VmPin grows by one block per grow/regrow cycle). The pool is
+# high-water: it grows toward up_buffer_max once and stays there for the
+# channel's life. Kept for the verified-release follow-up.
 _STAGING_IDLE_S = 10.0
 
 
@@ -464,8 +467,9 @@ class LwdUcxChannel:
             for blk in self._pool.blocks:
                 self._pool.release(blk)
         # Elastic staging cap (up_buffer_max): under burst starvation the
-        # send-side pool may grow past _n_blocks (see acquire_staging) and
-        # retires back after the idle window. Equals _n_blocks when the
+        # send-side pool may grow past _n_blocks (see acquire_staging).
+        # HIGH-WATER: once grown it stays for the channel's life (retiring
+        # would leak the rcache-held MR's pin). Equals _n_blocks when the
         # config does not enable it -- a fixed pool, zero behavior change.
         self._elastic_max = max(self._n_blocks, int(c.max_n_blocks))
 
@@ -632,8 +636,8 @@ class LwdUcxChannel:
             if self._stopped:
                 raise RuntimeError(f"staging wait aborted (shutdown) on {self._name}")
             # elastic: the pool starved past one poll and demand persists --
-            # grow by one block up to the cap (burst headroom; the grown
-            # blocks retire after the idle window, see retire_idle_staging)
+            # grow by one block up to the cap (burst headroom; high-water:
+            # grown blocks stay for the channel's life)
             if len(self._pool.blocks) < self._elastic_max:
                 self._grow_staging()
 
@@ -657,10 +661,11 @@ class LwdUcxChannel:
         )
 
     def retire_idle_staging(self) -> None:
-        """Retire elastic blocks that stayed free past the idle window.
-        Called from the IO-layer sender thread's idle tick (the pool's
-        single consumer), which is what makes the pool's
-        drain-filter-reput safe."""
+        """DORMANT: nothing calls this (the sender idle tick no longer
+        does). Retiring a block frees its bytearray, but the rcache-held
+        MR does not unpin -- freed-but-pinned memory accumulated one block
+        per grow/regrow cycle on the device. Re-enable only together with
+        a VERIFIED MR release path (see UctLink.deregister_block)."""
         if not self._pool_staging or len(self._pool.blocks) <= self._n_blocks:
             return
         retired = self._pool.take_idle(

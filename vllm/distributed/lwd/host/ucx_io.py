@@ -74,10 +74,6 @@ _HS_TIMEOUT_S = 600.0
 # Poll tick of the submit-time reconnect wait (hot path cost when healthy:
 # one attribute read; only a broken link ever enters the loop).
 _RECONNECT_POLL_S = 0.05
-# Idle tick of the sender thread: bounds the queue wait and drives the
-# elastic staging retirement check (retire_idle_staging on the channel;
-# option C -- no extra thread, the sender thread's own periodic wake).
-_LWD_SENDER_TICK_S = 5.0
 
 
 # Reserved tag for frames without a seqno (production request streams all
@@ -100,10 +96,12 @@ class LwdBaseUcxChannelIoConfig:
     (edge 2, cloud 4) from ``data_plane_host.up_buffer_count``."""
     up_buffer_max: int = 0
     """Elastic UP pool cap (``up_buffer_count`` is the starting depth):
-    under burst starvation the send-side pool may grow toward this and
-    retire back after the idle window. ``data_plane_host.up_buffer_max``;
-    0 = elastic off. UP channel only; keep <= the peer's up_buffer_count
-    (its receive slots) so the slot ACK gate never binds."""
+    under burst starvation the send-side pool grows toward this and STAYS
+    there for the channel's life (high-water: grown blocks are never freed
+    -- the rcache-held MR of a freed block does not unpin, so retirement
+    would leak pinned memory; see UctLink.deregister_block). 0 = elastic
+    off. ``data_plane_host.up_buffer_max``. UP channel only; keep <= the
+    peer's up_buffer_count (its receive slots)."""
     down_buffer_count: int = 4
     """Blocks of this role's DOWN channel; ``data_plane_host
     .down_buffer_count`` (role default 1 on both peers)."""
@@ -469,15 +467,9 @@ class LwdBaseUcxChannelIo:
                 task = (
                     self._sq.get(timeout=1.0)
                     if lwd_observability.enabled
-                    else self._sq.get(timeout=_LWD_SENDER_TICK_S)
+                    else self._sq.get()
                 )
             except queue.Empty:
-                # idle tick: elastic staging maintenance -- retire blocks
-                # that stayed free past the idle window. No-op for the
-                # daemon port and channels without elastic pools.
-                retire = getattr(self._ch, "retire_idle_staging", None)
-                if callable(retire):
-                    retire()
                 continue
             if task is None:
                 break

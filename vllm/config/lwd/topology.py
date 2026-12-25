@@ -136,11 +136,12 @@ class LwdHostDataPlane:
 
     up_buffer_max: LwdCount | None = None
     """Elastic UP pool cap (edge side): ``up_buffer_count`` is the starting
-    depth; under burst starvation the edge's send-side staging pool may
-    grow toward this and retire back after an idle window. Omitted =
-    ``up_buffer_count`` (elastic off). Keep <= the cloud's
-    ``up_buffer_count`` (its receive slots) so the slot ACK gate never
-    binds. Edge send channels only; the cloud side ignores it."""
+    depth; under burst starvation the edge's send-side staging pool grows
+    toward this and STAYS there for the channel's life (high-water: a
+    retired block's rcache-held MR does not unpin, so retirement would
+    leak pinned memory). Omitted = ``up_buffer_count`` (elastic off).
+    Keep <= the cloud's ``up_buffer_count`` (its receive slots) so the
+    slot ACK gate never binds. Edge send channels only."""
 
     up_buffer_count: LwdCount | None = None
     """UP (edge->cloud) blocks per channel: the edge's D2H staging depth
