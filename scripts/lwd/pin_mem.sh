@@ -18,9 +18,13 @@
 #
 # -T 实时追踪（检测到系统装有 bpftrace 才执行，需 root）：
 #   VmPin/VmLck 只是总量，/proc 层面看不出"谁申请的"；-T 用 bpftrace 抓注册事件：
-#   - kprobe  ib_umem_get[_peer]      所有 verbs MR 注册（含 inline
-#     ibv_reg_mr_iova2、peer_mem 路径），打印 addr/len/进程 —— 何时/哪段
-#   - uprobe  libibverbs:ibv_reg_mr   注册参数 + 用户态调用栈 —— 谁申请的
+#   - kprobe  umem 注册入口            所有 verbs MR 注册（含 inline ibv_reg_mr_iova2、
+#     peer_mem 路径），打印 addr/len/进程 —— 何时/哪段
+#   - uprobe  libibverbs:ibv_reg_mr    注册参数 + 用户态调用栈 —— 谁申请的
+#   - kprobe 符号自动探测（bpftrace -l，kallsyms 兜底）：优先 __ib_umem_get
+#     （ib_umem_get/_peer 的共同内层入口，单点全覆盖且不重复计数），不可挂时
+#     改用导出 wrapper。运行内核与预期不符时 bpftrace 会报
+#     "xxx is not traceable" 并跳过——脚本会自动改挂实际可用的符号
 #   - [UR] 只覆盖走经典 ibv_reg_mr 符号的调用，inline 路径以 [KR] 事件兜底；
 #     UCX rcache 命中不触发 reg_mr，只有 miss 才有事件
 #   - uprobe 用户栈依赖帧指针，缺帧指针的库栈可能不完整，以 [KR] 为准
@@ -162,10 +166,46 @@ find_libibverbs() {
     return 1
 }
 
+# ---------- -T 追踪部分：解析可挂的 umem kprobe 符号 ----------
+# 优先 bpftrace -l（权威：它列出的才真正可挂），不可用时退回 kallsyms。
+# __ib_umem_get 是 ib_umem_get/_peer 的共同内层入口，单点全覆盖且不重复计数。
+resolve_umem_kprobes() {
+    local raw sym probes kallsyms
+    kallsyms=${KALLSYMS:-/proc/kallsyms}
+    raw=$( { bpftrace -l 'kprobe:*umem*' 2>/dev/null || echo __BT_LIST_UNAVAILABLE__; } )
+
+    if [ "$raw" != "__BT_LIST_UNAVAILABLE__" ]; then
+        if grep -qx 'kprobe:__ib_umem_get' <<<"$raw"; then
+            echo 'kprobe:__ib_umem_get'
+            return 0
+        fi
+        for sym in ib_umem_get ib_umem_get_peer; do
+            if grep -qx "kprobe:$sym" <<<"$raw"; then
+                probes+="${probes:+, }kprobe:$sym"
+            fi
+        done
+    elif grep -qE '[[:space:]]__ib_umem_get$' "$kallsyms" 2>/dev/null; then
+        echo 'kprobe:__ib_umem_get'
+        return 0
+    else
+        for sym in ib_umem_get ib_umem_get_peer; do
+            if grep -qE "[[:space:]]${sym}\$" "$kallsyms" 2>/dev/null; then
+                probes+="${probes:+, }kprobe:$sym"
+            fi
+        done
+    fi
+
+    if [ -n "$probes" ]; then
+        echo "$probes"
+        return 0
+    fi
+    return 1
+}
+
 # ---------- -T 追踪部分：bpftrace uprobe + kprobe ----------
 run_trace() {
     local tpid=$1 tsecs=$2
-    local pred="" hint uprobe_block="" ibv prog
+    local pred="" hint kprobes="" kprobe_block="" uprobe_block="" ibv prog
 
     if ! command -v bpftrace >/dev/null 2>&1; then
         echo
@@ -190,6 +230,12 @@ run_trace() {
         hint="$hint，Ctrl-C 结束"
     fi
 
+    if kprobes=$(resolve_umem_kprobes); then
+        :
+    else
+        kprobes=""
+    fi
+
     if ibv=$(find_libibverbs); then
         if nm -D "$ibv" 2>/dev/null | grep -qw ibv_reg_mr; then
 uprobe_block="
@@ -205,22 +251,45 @@ uprobe:${ibv}:ibv_reg_mr ${pred}
         echo "提示：未找到 libibverbs，仅运行 kprobe（注册事件仍全覆盖，仅缺用户态栈）"
     fi
 
+    if [ -z "$kprobes" ] && [ -z "$uprobe_block" ]; then
+        echo
+        echo "找不到任何可挂的探针（umem kprobe 符号缺失或不可探测，且无 uprobe），无法实时追踪。排查："
+        echo "  uname -r                                     # 运行内核版本（需与带 VmPin 的 openEuler 内核一致）"
+        echo "  bpftrace -l 'kprobe:*umem*'                 # bpftrace 实际能挂的 umem 符号"
+        echo '  grep -E " (ib_umem_get|ib_umem_get_peer|__ib_umem_get)$" /proc/kallsyms'
+        echo "  若 kallsyms 有符号但 bpftrace 报 not traceable：多为 bpftrace 与内核不匹配，或容器内 kallsyms/kprobe 受限"
+        return 0
+    fi
+    if [ -z "$kprobes" ]; then
+        echo "提示：未找到可挂的 umem kprobe 符号，仅运行 uprobe（inline 注册路径的兜底事件缺失）"
+    fi
+
+    if [ -n "$kprobes" ]; then
+kprobe_block="
+${kprobes} ${pred}
+{
+	printf(\"[KR] %s pid=%d addr=%lx len_kb=%lu\n\", comm, pid, arg1, arg2/1024);
+}"
+    fi
+
     prog=$(cat <<EOF
 BEGIN
 {
 	printf("== pin_mem 实时追踪（${hint}）==\n");
-	printf("   [KR] kprobe: ib_umem_get[_peer] —— 所有 verbs MR 注册\n");
-	printf("   [UR] uprobe: ibv_reg_mr —— 注册参数 + 用户态调用栈\n");
 }
 
-kprobe:ib_umem_get, kprobe:ib_umem_get_peer ${pred}
-{
-	printf("[KR] %s pid=%d addr=%lx len_kb=%lu\n", comm, pid, arg1, arg2/1024);
-}
+${kprobe_block}
 ${uprobe_block}
 EOF
 )
 
+    echo
+    echo "   [KR] ${kprobes:-（无）} —— 所有 verbs MR 注册（addr/len/进程）"
+    if [ -n "$uprobe_block" ]; then
+        echo "   [UR] uprobe:${ibv}:ibv_reg_mr —— 注册参数 + 用户态调用栈（谁申请的）"
+    else
+        echo "   [UR] （未启用：无 libibverbs 或无导出符号）"
+    fi
     echo
     if [ -n "$tsecs" ]; then
         timeout -s INT --preserve-status "$tsecs" bpftrace -e "$prog"
