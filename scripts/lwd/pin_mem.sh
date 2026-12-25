@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# [LWD] host pin 内存占用查看：系统总量 + 按进程明细
+# [LWD] host pin 内存占用查看：系统总量 + 按进程明细 + reg 事件实时追踪
 #
 # 用法：
 #   bash pin_mem.sh                     一次性报告
 #   bash pin_mem.sh -t 5                每 5 秒刷新一次（Ctrl-C 退出）
+#   bash pin_mem.sh -T                  报告一次 + bpftrace 实时追踪 reg 事件（Ctrl-C 退出）
+#   bash pin_mem.sh -T -p <pid>         只追踪指定进程的 reg 事件
+#   bash pin_mem.sh -T -p <pid> -d 60   追踪 60 秒后自动停止
 #   LWD_PIN_MIN_MB=10 bash pin_mem.sh   只显示 pin>=10MiB 的进程（默认 0：全部非零）
 #
 # pin 内存的两个来源与各自的记账：
@@ -12,6 +15,15 @@
 #   - RDMA pin 类：UCX MR 注册（uct_md_mem_reg / ibv_reg_mr，内核 FOLL_PIN）
 #     -> 主线内核无 per-process 计数；openEuler / RHEL8 系内核在
 #        /proc/<pid>/status 提供 VmPin，本脚本检测到就一并显示
+#
+# -T 实时追踪（检测到系统装有 bpftrace 才执行，需 root）：
+#   VmPin/VmLck 只是总量，/proc 层面看不出"谁申请的"；-T 用 bpftrace 抓注册事件：
+#   - kprobe  ib_umem_get[_peer]      所有 verbs MR 注册（含 inline
+#     ibv_reg_mr_iova2、peer_mem 路径），打印 addr/len/进程 —— 何时/哪段
+#   - uprobe  libibverbs:ibv_reg_mr   注册参数 + 用户态调用栈 —— 谁申请的
+#   - [UR] 只覆盖走经典 ibv_reg_mr 符号的调用，inline 路径以 [KR] 事件兜底；
+#     UCX rcache 命中不触发 reg_mr，只有 miss 才有事件
+#   - uprobe 用户栈依赖帧指针，缺帧指针的库栈可能不完整，以 [KR] 为准
 #
 # 注意：
 #   - 若本机无 VmPin 字段，RDMA（UCX MR）pin 不会体现在下列数字里，
@@ -24,14 +36,21 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,20p' "$0" >&2
+    awk 'NR > 1 && /^#/  { sub(/^# ?/, ""); print }
+         NR > 1 && !/^#/ { exit }' "$0" >&2
     exit 2
 }
 
 interval=""
-while getopts "t:" opt; do
+trace=0
+tpid=""
+tsecs=""
+while getopts "t:Tp:d:" opt; do
     case "$opt" in
         t) interval="$OPTARG" ;;
+        T) trace=1 ;;
+        p) tpid="$OPTARG" ;;
+        d) tsecs="$OPTARG" ;;
         *) usage ;;
     esac
 done
@@ -41,6 +60,22 @@ case $min_mb in
     '' | *[!0-9]*) min_mb=0 ;;
 esac
 min_kib=$((min_mb * 1024))
+
+case $tpid in
+    *[!0-9]*) usage ;;
+esac
+case $tsecs in
+    *[!0-9]*) usage ;;
+esac
+if [ "$tsecs" = "0" ]; then
+    tsecs=""
+fi
+if [ "$trace" -eq 1 ] && [ -n "$interval" ]; then
+    usage
+fi
+if [ "$trace" -eq 0 ] && [ -n "$tpid$tsecs" ]; then
+    usage
+fi
 
 kib2mib() {
     awk -v k="$1" 'BEGIN { printf "%.1f", k / 1024 }'
@@ -108,7 +143,96 @@ report_once() {
     echo "每进程 UCX 池 pin = 通道数 x blocks-per-channel x block_bytes"
 }
 
-if [ -n "$interval" ]; then
+# ---------- -T 追踪部分：定位 libibverbs ----------
+find_libibverbs() {
+    local p
+    p=$( { ldconfig -p 2>/dev/null || true; } |
+        awk '/libibverbs\.so/{for (i = 1; i < NF; i++) if ($i == "=>") {print $(i + 1); exit}}')
+    if [ -n "$p" ] && [ -e "$p" ]; then
+        echo "$p"
+        return 0
+    fi
+    for p in /usr/lib64/libibverbs.so.1 /usr/local/lib/libibverbs.so.1 \
+             /usr/lib/aarch64-linux-gnu/libibverbs.so.1 /usr/lib/libibverbs.so.1; do
+        if [ -e "$p" ]; then
+            echo "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ---------- -T 追踪部分：bpftrace uprobe + kprobe ----------
+run_trace() {
+    local tpid=$1 tsecs=$2
+    local pred="" hint uprobe_block="" ibv prog
+
+    if ! command -v bpftrace >/dev/null 2>&1; then
+        echo
+        echo "未检测到 bpftrace，跳过实时追踪（报告功能不受影响）"
+        return 0
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+        echo
+        echo "bpftrace 需要 root：请 sudo 重跑，或去掉 -T 只要报告"
+        return 0
+    fi
+
+    if [ -n "$tpid" ]; then
+        pred="/pid == $tpid/"
+        hint="目标进程 $tpid"
+    else
+        hint="全部进程"
+    fi
+    if [ -n "$tsecs" ]; then
+        hint="$hint，${tsecs}s 后自动停止"
+    else
+        hint="$hint，Ctrl-C 结束"
+    fi
+
+    if ibv=$(find_libibverbs); then
+        if nm -D "$ibv" 2>/dev/null | grep -qw ibv_reg_mr; then
+uprobe_block="
+uprobe:${ibv}:ibv_reg_mr ${pred}
+{
+	printf(\"[UR] %s pid=%d reg_mr addr=%lx len_kb=%lu\n\", comm, pid, arg1, arg2/1024);
+	print(ustack);
+}"
+        else
+            echo "提示：$ibv 未检出 ibv_reg_mr 导出符号（或 nm 不可用），仅运行 kprobe"
+        fi
+    else
+        echo "提示：未找到 libibverbs，仅运行 kprobe（注册事件仍全覆盖，仅缺用户态栈）"
+    fi
+
+    prog=$(cat <<EOF
+BEGIN
+{
+	printf("== pin_mem 实时追踪（${hint}）==\n");
+	printf("   [KR] kprobe: ib_umem_get[_peer] —— 所有 verbs MR 注册\n");
+	printf("   [UR] uprobe: ibv_reg_mr —— 注册参数 + 用户态调用栈\n");
+}
+
+kprobe:ib_umem_get, kprobe:ib_umem_get_peer ${pred}
+{
+	printf("[KR] %s pid=%d addr=%lx len_kb=%lu\n", comm, pid, arg1, arg2/1024);
+}
+${uprobe_block}
+EOF
+)
+
+    echo
+    if [ -n "$tsecs" ]; then
+        timeout -s INT --preserve-status "$tsecs" bpftrace -e "$prog"
+    else
+        bpftrace -e "$prog"
+    fi
+}
+
+if [ "$trace" -eq 1 ]; then
+    report_once
+    run_trace "$tpid" "$tsecs"
+elif [ -n "$interval" ]; then
     case $interval in
         '' | *[!0-9]*) usage ;;
     esac
