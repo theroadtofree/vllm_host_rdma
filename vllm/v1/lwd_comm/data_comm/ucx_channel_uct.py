@@ -697,25 +697,13 @@ class LwdUcxChannel:
             with contextlib.suppress(Exception):
                 _sock.c_close(self._srv_fd)
             self._srv_fd = None
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-        for th in (self._sup_thread, self._acc_thread):
-            if th is not None:
-                th.join(timeout=timeout)
-        threads = (self._thread, self._sup_thread, self._acc_thread)
-        if any(th is not None and th.is_alive() for th in threads):
-            raise TimeoutError(
-                f"ucx channel {self._name} threads still running during close"
-            )
-        while True:
-            try:
-                link = self._linkq.get_nowait()
-            except queue.Empty:
-                break
-            link.close()
-        if self._link is not None:
-            self._link.close()
-            self._link = None
+        # Fail every pending op BEFORE waiting on the channel threads: a
+        # thread stuck in a network-bound syscall (supervisor reconnect,
+        # publish_target on the blocking target TCP) used to abort close()
+        # at the joins below BEFORE this cleanup ran, so in-flight requests
+        # waited on futures that never completed and _log_state kept
+        # reporting "recv expects stuck". LwdUcxOp._finish is idempotent,
+        # so a concurrent settle on the IO thread is safe.
         err = RuntimeError("channel closed")
         while True:
             try:
@@ -732,6 +720,31 @@ class LwdUcxChannel:
         self._expects.clear()
         self._early.clear()
         self._early_count = 0
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+        for th in (self._sup_thread, self._acc_thread):
+            if th is not None:
+                th.join(timeout=timeout)
+        threads = (self._thread, self._sup_thread, self._acc_thread)
+        if any(th is not None and th.is_alive() for th in threads):
+            # Everything pending is already failed, so this is a loud
+            # diagnostics-only exit. The UCT link stays open on purpose:
+            # the stuck IO thread may still be inside link.progress(), and
+            # closing UCT under it would crash. It unwinds once the
+            # network-bound syscall returns; a second close() then tears
+            # the link down.
+            raise TimeoutError(
+                f"ucx channel {self._name} threads still running during close"
+            )
+        while True:
+            try:
+                link = self._linkq.get_nowait()
+            except queue.Empty:
+                break
+            link.close()
+        if self._link is not None:
+            self._link.close()
+            self._link = None
 
     def __enter__(self) -> LwdUcxChannel:
         return self
@@ -794,6 +807,11 @@ class LwdUcxChannel:
                 continue
             tries = 0
             backoff = 0.2
+            if self._stopped:
+                # close() began while this attempt was in flight: discard
+                # the link here instead of racing it into _linkq.
+                link.close()
+                break
             self._linkq.put(link)
             link.adopted.wait(timeout=10.0)
 
@@ -1081,7 +1099,14 @@ class LwdUcxChannel:
             with contextlib.suppress(queue.Empty):
                 link = self._linkq.get_nowait()
                 if link is not None:
-                    self._adopt_link(link)
+                    if self._stopped:
+                        # A supervisor completing a reconnect during close()
+                        # races its link past that close's _linkq drain;
+                        # a link built after the stop must be closed,
+                        # never adopted.
+                        link.close()
+                    else:
+                        self._adopt_link(link)
             task = None
             if self._ready.is_set() or self._broken or self._stopped:
                 with contextlib.suppress(queue.Empty):

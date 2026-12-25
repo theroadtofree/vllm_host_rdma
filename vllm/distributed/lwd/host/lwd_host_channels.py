@@ -831,9 +831,12 @@ def lwd_remove_runtime_connection(connection: LwdConnectionId) -> bool:
             lwd_logger.warning(
                 "[LWD] failed to shut down the UCX IO for %s: %r", key, exc
             )
-        else:
-            if _UCX_IOS.get(key) is io:
-                _UCX_IOS.pop(key, None)
+        # Pop even on a failed shutdown (same policy as the build rollback
+        # in _build_connection_ios): a half-closed IO must never be reused
+        # -- the idempotent replay in lwd_add_runtime_connection would keep
+        # serving requests through dead channels instead of rebuilding.
+        if _UCX_IOS.get(key) is io:
+            _UCX_IOS.pop(key, None)
     if failures:
         raise RuntimeError(
             f"[LWD] runtime connection {connection} has unclosed UCX IOs: "
