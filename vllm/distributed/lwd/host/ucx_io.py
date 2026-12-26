@@ -397,6 +397,13 @@ class LwdBaseUcxChannelIo:
         discard recv (dedup within one peer session)."""
         if seqno is None or self._op != "recv":
             return
+        if self._stopped:
+            # A released connection's channel is closed: arming a wire
+            # discard is pointless (the frames will never arrive) and the
+            # channel would raise "closed" up through the skip chain into
+            # the caller (the cloud's pre-recv drain paths). The queue-side
+            # skip bookkeeping -- the FIFO advance -- already ran.
+            return
         with self._skip_lock:
             self._sync_skip_peer_session()
             if seqno in self._skip_armed:
