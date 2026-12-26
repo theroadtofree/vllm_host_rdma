@@ -38,6 +38,7 @@ from typing import Any
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import uct as _u
 from vllm.v1.lwd_comm.data_comm.uct import (
+    UCS_ERR_CANCELED,
     UCS_THREAD_MODE_SERIALIZED,
     UCT_AM_ID_MAX,
     UCT_EP_PARAM_FIELD_IFACE,
@@ -905,6 +906,15 @@ class UctLink:
         def _cb(_comp_ptr):  # noqa: ANN001
             with contextlib.suppress(ValueError):
                 link._pending_comps.remove(holder)
+            if holder.comp.status == UCS_ERR_CANCELED:
+                # Purged at link teardown: uct_ep_destroy cancels every
+                # outstanding op and invokes its completion synchronously.
+                # The affected send ops were already settled by the
+                # channel's failure path -- the side effects must not run
+                # twice. (The holder and this closure must stay alive
+                # through the purge: close() keeps _pending_comps intact
+                # until every ep is destroyed.)
+                return
             try:
                 on_done()
             except Exception:  # noqa: BLE001
@@ -923,11 +933,6 @@ class UctLink:
         with contextlib.suppress(ValueError):
             self._pending_comps.remove(holder)
 
-    def _fail_pending_comps(self) -> None:
-        """Link teardown: nothing fires anymore -- drop the pending
-        holders (their ops are settled by the channel's failure path)."""
-        self._pending_comps.clear()
-
     def progress(self) -> int:
         """Drive completions (AM receive callbacks + zcopy completions
         fire inside this call). Returns the number of operations advanced
@@ -939,9 +944,17 @@ class UctLink:
     # ------------------------------------------------------------------ #
     def close(self) -> None:
         u = self._u
-        # nothing can fire after teardown: drop the pending completions
-        # (the channel's failure path settles the affected ops)
-        self._fail_pending_comps()
+        # NOTE: _pending_comps is deliberately NOT cleared here. The
+        # in-flight holders (each uct_completion_t plus its ctypes
+        # closure) must stay valid while uct_ep_destroy purges
+        # outstanding ops below and invokes their completions with
+        # CANCELED -- clearing the list first freed the comp structs and
+        # closures mid-purge and segfaulted the worker inside
+        # uct_invoke_completion (use-after-free). The CANCELED branch in
+        # the completion callback skips the side effects (the channel's
+        # failure path already settled the affected ops); the holders
+        # die with this link object once close() returns and the
+        # channel drops its reference.
         if getattr(self, "_peer_bundles", None):
             for bundle in self._peer_bundles:
                 with contextlib.suppress(Exception):

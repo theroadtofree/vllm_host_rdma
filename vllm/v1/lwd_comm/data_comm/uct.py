@@ -96,6 +96,9 @@ def _require_uct() -> ctypes.CDLL:
 
 
 _UCS_OK = 0
+# uct_ep_destroy cancels every outstanding op and invokes its completion
+# with this status (ucs/type/status.h; the name map above spells it out).
+UCS_ERR_CANCELED = -16
 # ucs_status_t (ucs/type/status.h:44-53): UCS_OK=0 and UCS_INPROGRESS=+1
 # are POSITIVE-domain successes (operation queued, completion fires in
 # progress); failures are negative, starting at -1 = UCS_ERR_NO_MESSAGE.
