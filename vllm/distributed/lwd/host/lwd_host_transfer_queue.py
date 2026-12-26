@@ -88,6 +88,15 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
 
     def _io(self) -> LwdBaseUcxChannelIo | None:
         io = self._ucx_io
+        # A released runtime connection shuts its IOs down, but this queue
+        # outlives them in the plane registry: the cached IO's threads are
+        # gone and its submits would silently vanish. When the connection
+        # is rebuilt, the fresh IO lands in _UCX_IOS under the same key --
+        # re-resolve so the queue follows the rebuild instead of feeding a
+        # dead sender.
+        if io is not None and io.stopped:
+            self._ucx_io = None
+            io = None
         if io is None:
             try:
                 # Resolve the link by the full connection identity: one process

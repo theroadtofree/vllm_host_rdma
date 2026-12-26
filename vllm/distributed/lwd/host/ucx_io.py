@@ -299,6 +299,13 @@ class LwdBaseUcxChannelIo:
                 "[lwd-ucx] %s submit waited out a reconnect window", self.tag
             )
 
+    @property
+    def stopped(self) -> bool:
+        """Whether shutdown() has begun on this IO: its threads are gone or
+        leaving, so a queued task would silently vanish (a send's future
+        never resolves and nobody errors). Submitters must fail fast."""
+        return self._stopped
+
     def submit_send(
         self,
         seqno: int | None,
@@ -307,6 +314,12 @@ class LwdBaseUcxChannelIo:
         req: Any,
         future: Any,
     ) -> None:
+        if self._stopped:
+            # shutdown() put the sentinel in _sq and the sender thread is
+            # gone: queueing here is a silent void (the future would never
+            # resolve). This IO belongs to a released connection; the
+            # queue layer re-resolves the rebuilt connection's fresh IO.
+            raise RuntimeError(f"{self.tag}: IO is stopped (connection released)")
         # Fast fail on the edge: a frame larger than the negotiated block
         # can never reach the cloud. Queueing it would leave the request
         # awaiting forever because _do_send only finalizes the future.
@@ -343,6 +356,12 @@ class LwdBaseUcxChannelIo:
         post_h2d: Any = None,
         wire_event: threading.Event | None = None,
     ) -> None:
+        if self._stopped:
+            # Symmetric with submit_send: the released connection's channel
+            # would raise "closed" at the transport anyway -- fail here so
+            # the caller sees a request-level error instead of a stuck
+            # future.
+            raise RuntimeError(f"{self.tag}: IO is stopped (connection released)")
         tag = seqno if seqno is not None else _NO_SEQNO_TAG
         if self._tr_submit_recv:
             self._tr_submit_recv = False

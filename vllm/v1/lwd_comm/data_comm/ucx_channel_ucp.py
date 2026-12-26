@@ -1400,17 +1400,42 @@ class LwdUcxChannel:
             # normally arrive in milliseconds, so a persistent gap is odd
             stuck_s = now - self._expects_t0
             if stuck_s > _EXPECTS_DEAD_S and not self._broken:
-                # A posted recv with no data for this long on a link that
-                # still claims ready is a silently dead link: a network
-                # break without RST raises no error, so nothing else would
-                # ever break this channel and the pending ops would hang
-                # forever (the recv expects stuck spam below, with the
-                # request wedged). Fail them -- their requests error out
-                # -- and set the broken event so the supervisor starts
-                # reconnecting; the channel recovers with the network.
+                if self._role == "connect":
+                    # A posted recv with no data for this long on a link that
+                    # still claims ready is a silently dead link: a network
+                    # break without RST raises no error, so nothing else
+                    # would ever break this channel and the pending ops
+                    # would hang forever (the recv expects stuck spam
+                    # below, with the request wedged). Fail them -- their
+                    # requests error out -- and set the broken event so the
+                    # supervisor starts reconnecting; the channel recovers
+                    # with the network.
+                    lwd_logger.error(
+                        "[ucx-chan] %s no data on pending recv for %.1fs: "
+                        "declaring link dead, failing %d tag(s), reconnecting",
+                        self._name,
+                        stuck_s,
+                        len(self._expects),
+                    )
+                    self._fail_all_pending(
+                        RuntimeError(
+                            f"ucx channel {self._name}: recv pending "
+                            f"{stuck_s:.0f}s without data (link declared dead)"
+                        )
+                    )
+                    self._broken_event.set()
+                    return
+                # Serve role: this channel never reconnects on its own --
+                # marking it broken would wedge the pair forever (the fresh
+                # peer has no reason to reconnect). Fail the pending ops so
+                # their requests error out, but keep the link ready: a
+                # genuinely dead wire surfaces through the peer's next
+                # send ep-erroring, which drives the normal reconnect +
+                # re-adopt recovery; a merely-lost step costs one request,
+                # not the connection.
                 lwd_logger.error(
                     "[ucx-chan] %s no data on pending recv for %.1fs: "
-                    "declaring link dead, failing %d tag(s), reconnecting",
+                    "failing %d tag(s), link kept (serve)",
                     self._name,
                     stuck_s,
                     len(self._expects),
@@ -1419,9 +1444,9 @@ class LwdUcxChannel:
                     RuntimeError(
                         f"ucx channel {self._name}: recv pending "
                         f"{stuck_s:.0f}s without data (link declared dead)"
-                    )
+                    ),
+                    keep_link=True,
                 )
-                self._broken_event.set()
                 return
             lwd_logger.error(
                 "[ucx-chan] %s recv expects stuck %.1fs: tags=%d min_tag=%d early=%d",
@@ -1760,12 +1785,18 @@ class LwdUcxChannel:
 
     # ---------------- Broken-link cleanup ----------------------------- #
 
-    def _fail_all_pending(self, error: BaseException) -> None:
+    def _fail_all_pending(
+        self, error: BaseException, *, keep_link: bool = False
+    ) -> None:
         """Broken-link cleanup (single idempotent entry point): fail every
         in-flight send and every op waiting for a pair (expects), clear
         the request routing tables, set the broken event and fire
-        on_broken."""
-        self._broken = True
+        on_broken. ``keep_link`` keeps the channel usable: nothing is
+        marked broken and no event/callback fires -- for the serve role,
+        whose channels never reconnect on their own, so breaking here
+        would wedge the pair until the peer happens to reconnect."""
+        if not keep_link:
+            self._broken = True
         for op, _tag, _size in self._send_reqs.values():
             with contextlib.suppress(Exception):
                 op._finish(error=error)
@@ -1780,21 +1811,22 @@ class LwdUcxChannel:
         self._early.clear()
         self._early_count = 0
         self._reset_put_state()
-        self._broken_event.set()
-        lwd_logger.error(
-            "[ucx-chan] %s broken (%s): %r",
-            self._name,
-            "auto-reconnecting"
-            if self._role == "connect"
-            else "waiting for the peer to reconnect",
-            error,
-        )
-        cb = self._broken_cb
-        if cb is not None:
-            try:
-                cb(error)
-            except Exception:  # noqa: BLE001
-                lwd_logger.exception("[ucx-chan] %s on_broken cb error", self._name)
+        if not keep_link:
+            self._broken_event.set()
+            lwd_logger.error(
+                "[ucx-chan] %s broken (%s): %r",
+                self._name,
+                "auto-reconnecting"
+                if self._role == "connect"
+                else "waiting for the peer to reconnect",
+                error,
+            )
+            cb = self._broken_cb
+            if cb is not None:
+                try:
+                    cb(error)
+                except Exception:  # noqa: BLE001
+                    lwd_logger.exception("[ucx-chan] %s on_broken cb error", self._name)
 
 
 def _check_tag(tag: int) -> None:
