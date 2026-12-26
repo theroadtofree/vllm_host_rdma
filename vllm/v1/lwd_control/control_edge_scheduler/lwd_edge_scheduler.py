@@ -616,10 +616,85 @@ class LwdEdgeScheduler(LwdBaseScheduler):
 
     def _lwd_schedule_unembed(self) -> SchedulerOutput:
         """Consume a c2e notify to produce an UNEMBED batch."""
-        if self.unembed_notify_queue:
-            dp_idx, notify = self.unembed_notify_queue.popleft()
-            return lwd_build_unembed_batch(dp_idx, notify)
-        return SchedulerOutput.make_empty()
+        if not self.unembed_notify_queue:
+            return SchedulerOutput.make_empty()
+        dp_idx, notify = self.unembed_notify_queue.popleft()
+        if (
+            notify.hidden_num_elements > 0
+            and notify.down_seqno >= 0
+            and not self._lwd_notify_has_live_request(notify)
+        ):
+            # Every request of this step is already finished/aborted AND
+            # it still carries hidden states: posting that DOWN receive
+            # would block on data the cloud will never re-deliver (a dead
+            # request's frames -- typically a pre-break C2E backlog
+            # draining after recovery), cycling the dead-link breaker
+            # every _EXPECTS_DEAD_S. Strip the request rows instead of
+            # dropping the notify: the batch still runs the worker's
+            # empty-rows early exit (no receive, no lm_head, UP watermarks
+            # still advance) and delivery still settles the stale rows
+            # through the normal machinery -- dropping the whole notify
+            # (a previous attempt at this fix) also skipped those side
+            # effects AND left a hole in the DOWN recv queue's strict
+            # seqno FIFO, wedging the connection's next request behind it.
+            # The skip below advances the FIFO past the dead seqno and
+            # arms the wire-level discard recv, so a frame the cloud does
+            # deliver still gets consumed and ACKed.
+            lwd_logger.error(
+                "[edge] strip dead-request rows from cloud step: "
+                "dp=%s seqno=%s reqs=%s",
+                dp_idx,
+                notify.down_seqno,
+                notify.req_ids,
+            )
+            self._lwd_skip_down_seqno(dp_idx, notify)
+            out = lwd_build_unembed_batch(dp_idx, notify)
+            out.lwd_batch.batch_meta.req_ids = []
+            out.lwd_batch.batch_meta.num_accept_tokens = []
+            return out
+        return lwd_build_unembed_batch(dp_idx, notify)
+
+    def _lwd_skip_down_seqno(
+        self, connection_id: LwdConnectionId, notify: LwdC2eNotify
+    ) -> None:
+        """Advance the DOWN recv FIFO past a dead request's seqno."""
+        from vllm.distributed.lwd.lwd_data_plane import lwd_get_data_plane
+        from vllm.distributed.lwd.lwd_types import LwdChannelType
+
+        try:
+            lwd_get_data_plane().skip_seqno(
+                LwdChannelType.DOWN,
+                notify.down_seqno,
+                connection_id,
+                op="recv",
+            )
+        except Exception:
+            # The plane may not be initialized (no host comm): nothing to
+            # advance, and the batch strip above already prevented the
+            # never-filling receive.
+            lwd_logger.exception(
+                "[edge] skip_seqno failed for dead DOWN step seqno=%s",
+                notify.down_seqno,
+            )
+
+    def _lwd_notify_has_live_request(self, notify: LwdC2eNotify) -> bool:
+        """A step whose requests this edge already aborted must not post a
+        DOWN receive: the cloud's hidden states for a dead request never
+        arrive, and the receive would cycle the dead-link breaker forever.
+        Delivery for dead rows is idempotently dropped anyway, so
+        stripping the batch's rows loses nothing. Liveness is two-keyed,
+        and ``_lwd_route`` (admitted, not yet settled) comes FIRST: it
+        covers requests announced to the cloud but not yet in
+        ``self.requests`` (prefix-control waiters between admit and
+        READY); judging those by ``self.requests`` alone stripped a LIVE
+        request's receive and wedged it forever."""
+        for request_id in notify.req_ids:
+            if request_id in self._lwd_route:
+                return True
+            request = self.requests.get(request_id)
+            if request is not None and not request.is_finished():
+                return True
+        return False
 
     def update_from_output(self, scheduler_output, model_runner_output):
         """LWD harvest (the return value is the engine step output; none of
