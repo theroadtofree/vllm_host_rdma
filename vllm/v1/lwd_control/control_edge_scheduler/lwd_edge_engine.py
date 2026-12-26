@@ -1291,6 +1291,15 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                         retryable=True,
                     ),
                 )
+                # error level: the delivery itself must be observable -- a
+                # missing curl response with this line present means the
+                # frontend dropped it; without this line, containment
+                # never reached the delivery.
+                lwd_logger.error(
+                    "[edge] transfer failure delivered req=%s client=%d",
+                    request_id,
+                    client_index,
+                )
         # Empty outputs: the batch produced nothing, but the engine keeps
         # stepping. Matches the step_with_batch_queue return contract.
         return {}, False
