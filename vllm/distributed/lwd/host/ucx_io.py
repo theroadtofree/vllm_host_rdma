@@ -449,11 +449,20 @@ class LwdBaseUcxChannelIo:
         if self._send_thread is not None:
             self._sq.put(None)
             self._send_thread.join(timeout=timeout)
-            if self._send_thread.is_alive():
-                raise TimeoutError(
-                    f"{self.tag}: sender thread still running after {timeout}s shutdown"
-                )
+        # The channel close MUST run even when the sender thread missed the
+        # join budget: close() unregisters the serve channel from the
+        # shared listener FIRST. The old order (raise before close) left
+        # the token registered on a stale half-dead channel -- every later
+        # rebuild of the connection then died on "duplicate UHC3 token"
+        # while the stale channel kept accepting the peer's new links,
+        # wedging the recovery forever. close() itself does its full
+        # cleanup before any raise, so it is safe to call here.
         self._ch.close(timeout=timeout)
+        if self._send_thread is not None and self._send_thread.is_alive():
+            # Diagnostics-only loud exit, AFTER the cleanup above.
+            raise TimeoutError(
+                f"{self.tag}: sender thread still running after {timeout}s shutdown"
+            )
         with self._skip_lock:
             self._skip_armed.clear()
 
