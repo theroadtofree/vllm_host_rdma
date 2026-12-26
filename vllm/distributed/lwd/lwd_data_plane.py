@@ -54,10 +54,19 @@ class LwdDataPlane:
 
     @classmethod
     def instance(cls) -> LwdDataPlane:
-        with cls._instance_lock:
-            if cls._instance is None:
-                cls._instance = cls()
-            return cls._instance
+        # Store on the BASE class explicitly. ``cls._instance = ...`` with a
+        # subclass (the ascend platform's LwdDataPlane override) would write
+        # the SUBCLASS's own __dict__ and shadow this attribute, splitting
+        # the singleton: the worker would hold the subclass plane while a
+        # base-class lwd_get_data_plane() call constructed a second, empty
+        # plane -- a skip_seqno routed there vanished into its
+        # _pending_skips, the real queue's seqno FIFO never advanced, and
+        # the next submit was held forever on a deferred future.
+        base = LwdDataPlane
+        with base._instance_lock:
+            if base._instance is None:
+                base._instance = cls()
+            return base._instance
 
     def __init__(self) -> None:
         self._queues: dict[
