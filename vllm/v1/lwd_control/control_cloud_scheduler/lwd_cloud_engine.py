@@ -1579,12 +1579,28 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             for notify in self.scheduler.pending_c2e:
                 if not notify.req_ids:
                     continue
+                # Teardown race: retire → remove wipes both route maps for a
+                # released connection while one of its C2E notifies is still
+                # pending here. The old unconditional raise killed the whole
+                # engine thread on that race (the engine died, the API server
+                # kept answering, the edge's rebuilt connection was never
+                # adopted and every request got 503 forever). Unknown-route
+                # rows are expected there: drop the notify -- the edge-side
+                # delivery discards unknown rows idempotently anyway, and
+                # the request was already retired with an error C2E.
                 peers = {
                     self._lwd_ledger.request_routes.get(request_id)
                     or self._lwd_ledger.retired_routes.get(request_id)
                     for request_id in notify.req_ids
-                }
-                if len(peers) != 1 or None in peers:
+                } - {None}
+                if not peers:
+                    lwd_logger.error(
+                        "[LWD] dropping C2E notify for released connection: "
+                        "reqs=%s",
+                        list(notify.req_ids),
+                    )
+                    continue
+                if len(peers) != 1:
                     raise RuntimeError(
                         "[LWD] one C2E batch must have exactly one known source edge"
                     )
