@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from vllm.lwd_logger import lwd_logger
+
 from .lwd_protocol import (
     LwdConnectionKey,
     LwdPrepareRequest,
@@ -187,10 +189,29 @@ class LwdCloudEngineAdapter:
 
     def remove_connection(self, key: LwdConnectionKey) -> None:
         connection_id = self._connection(key).connection_id
-        results = self._engine.model_executor.collective_rpc(
-            "lwd_remove_runtime_connection", args=(connection_id,)
-        )
-        self._require_one_worker("remove", connection_id, results, allow_absent=True)
+        try:
+            results = self._engine.model_executor.collective_rpc(
+                "lwd_remove_runtime_connection", args=(connection_id,)
+            )
+            self._require_one_worker("remove", connection_id, results, allow_absent=True)
+        except Exception:
+            # Mirror of the edge's finish_release tolerance. A worker whose
+            # channel thread is stuck in a network-bound syscall cannot
+            # finish shutdown within its 2s budget; its IOs were popped from
+            # _UCX_IOS regardless of the failure (lwd_remove_runtime_
+            # connection pops even on a failed shutdown), so they will
+            # never be reused. The connection-state cleanup below MUST
+            # still complete -- aborting here left the drain wedged in
+            # DRAINING and the edge's every preconnect got 409 Conflict
+            # with no path back. (A worker that never ran the RPC at all
+            # -- dead executor -- leaves its IOs registered; that class
+            # has no data plane anyway and only a process restart
+            # recovers it.)
+            lwd_logger.exception(
+                "[LWD] dynamic cloud data-plane removal for %s incomplete; "
+                "finishing the connection-state release anyway",
+                connection_id,
+            )
         for queues in (self._engine._lwd_hint_mqs, self._engine._lwd_done_mqs):
             mq = queues.pop(connection_id, None)
             if mq is not None:
