@@ -141,6 +141,10 @@ class LwdCloudMembershipRuntime:
         if connection.draining:
             return
         connection.draining = True
+        # [drain-trace] error level on purpose: the default log config only
+        # shows error, and these transition markers make the release flow
+        # observable end to end during network-break reproduction.
+        lwd_logger.error("[drain-trace] drain START (release command) key=%s", key)
         self._adapter.retire_requests(key)
         self._drain(key)
 
@@ -204,6 +208,10 @@ class LwdCloudMembershipRuntime:
                 if connection.draining:
                     continue
                 connection.draining = True
+                # [drain-trace] error level on purpose (see release()).
+                lwd_logger.error(
+                    "[drain-trace] drain START (peer timed out) key=%s", key
+                )
                 lwd_logger.warning(
                     "[LWD] dynamic cloud peer timed out: %s after %.1fs",
                     key,
@@ -252,6 +260,15 @@ class LwdCloudMembershipRuntime:
             if not connection.removed:
                 if not self._adapter.connection_idle(key):
                     if not connection.timed_out:
+                        # [drain-trace] error level on purpose: the silent
+                        # wait-for-idle return is where a drain can sit
+                        # invisibly -- one line each poll cycle while it
+                        # waits makes that state observable.
+                        lwd_logger.error(
+                            "[drain-trace] drain WAITING for idle key=%s "
+                            "(requests not quiesced yet)",
+                            key,
+                        )
                         return
                     if not connection.expired:
                         self._adapter.expire_connection(key)
@@ -271,8 +288,14 @@ class LwdCloudMembershipRuntime:
                 )
             if completed:
                 self._connections.pop(key, None)
+                lwd_logger.error("[drain-trace] drain COMPLETE key=%s", key)
             else:
                 connection.report_pending = True
+                lwd_logger.error(
+                    "[drain-trace] drain report pending key=%s (reporting "
+                    "not completed; connection popped once it lands)",
+                    key,
+                )
         except Exception:
             lwd_logger.exception(
                 "[LWD] dynamic cloud connection stays DRAINING: %s", key

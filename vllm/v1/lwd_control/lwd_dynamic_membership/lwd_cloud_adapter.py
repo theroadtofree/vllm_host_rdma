@@ -189,11 +189,22 @@ class LwdCloudEngineAdapter:
 
     def remove_connection(self, key: LwdConnectionKey) -> None:
         connection_id = self._connection(key).connection_id
+        # [drain-trace] error level on purpose: the default log config only
+        # shows error, and these action markers make the remove leg of the
+        # release flow observable during network-break reproduction.
+        lwd_logger.error(
+            "[drain-trace] remove ENTERED conn=%s", connection_id
+        )
         try:
             results = self._engine.model_executor.collective_rpc(
                 "lwd_remove_runtime_connection", args=(connection_id,)
             )
             self._require_one_worker("remove", connection_id, results, allow_absent=True)
+            lwd_logger.error(
+                "[drain-trace] remove rpc OK conn=%s results=%r",
+                connection_id,
+                results,
+            )
         except Exception:
             # Mirror of the edge's finish_release tolerance. A worker whose
             # channel thread is stuck in a network-bound syscall cannot
@@ -230,6 +241,10 @@ class LwdCloudEngineAdapter:
             for peer in self._engine._lwd_edges
             if self._engine._lwd_connection_of(peer) != connection_id
         }
+        lwd_logger.error(
+            "[drain-trace] remove CLEANUP DONE conn=%s", connection_id
+        )
 
     def revoke_connection(self, key: LwdConnectionKey) -> None:
+        lwd_logger.error("[drain-trace] revoke ENTERED key=%s", key)
         self._engine._lwd_control_plane.revoke_dynamic_edge(key.edge_name)
