@@ -23,6 +23,7 @@ single-cloud behaviour.
 from __future__ import annotations
 
 import copy
+import time
 from bisect import bisect_right
 from collections import deque
 from collections.abc import Callable
@@ -217,6 +218,13 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         # delivering link's dp_idx, consumed within a scheduling step to
         # produce an UNEMBED batch
         self.unembed_notify_queue: deque[tuple[LwdConnectionId, LwdC2eNotify]] = deque()
+        # Settle causes, consumed by the dead-request strip classification:
+        # how each request left the scheduler ("finish" / "abort" / "cancel"
+        # / "stale" / "settle") + monotonic time for pruning. A stripped
+        # trailing alignment row reads "finish"+acc==0 (expected once per
+        # normal request); a post-break backlog row reads "abort"; anything
+        # else at strip time is a liveness-misjudgment suspect.
+        self._lwd_settle_cause: dict[str, tuple[str, float]] = {}
         # Per-model-family admission metadata: whole-prompt M-RoPE
         # positions for multimodal families. Computed once at admission from
         # the real prompt (only the edge holds it) and announced with the
@@ -639,14 +647,68 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             # seqno FIFO, wedging the connection's next request behind it.
             # The skip below advances the FIFO past the dead seqno and
             # arms the wire-level discard recv, so a frame the cloud does
-            # deliver still gets consumed and ACKed.
-            lwd_logger.error(
-                "[edge] strip dead-request rows from cloud step: "
-                "dp=%s seqno=%s reqs=%s",
-                dp_idx,
-                notify.down_seqno,
-                notify.req_ids,
-            )
+            # deliver still gets consumed and ACKed. warning level, NOT
+            # error: the cloud sends a trailing zero-accept alignment row
+            # (acc=0, fin=-1, hidden>0) after every normally-finished
+            # request, and that row lands here exactly once per request --
+            # an error-level line on every healthy request reads as a
+            # fault. It is still visible under VLLM_LWD_LOG_LEVEL=warning
+            # when debugging a break backlog.
+            #
+            # The log classifies WHY the rows are dead, from each request's
+            # recorded settle cause (_lwd_settle_cause):
+            #  * trailing alignment row -- the cloud sends one zero-accept
+            #    row (acc=0, fin=-1, hidden>0) after every normally-finished
+            #    request: "finish" causes + all-accepted==0. Expected once
+            #    per healthy request -> info, silent by default.
+            #  * dead-request steps -- "abort" causes (containment/membership
+            #    aborts: the post-break backlog drain), or steps still racing
+            #    a "finish" -> warning, visible when debugging.
+            #  * anything else ("cancel"/"stale"/"settle"/unknown) at strip
+            #    time means the liveness judgment's premise is suspect ->
+            #    error, default-visible alarm.
+            now = time.monotonic()
+            if len(self._lwd_settle_cause) > 256:
+                self._lwd_settle_cause = {
+                    rid: rec
+                    for rid, rec in self._lwd_settle_cause.items()
+                    if now - rec[1] < 600.0
+                }
+            causes = {
+                self._lwd_settle_cause.get(rid, ("unknown", 0.0))[0]
+                for rid in notify.req_ids
+            }
+            accepted_total = sum(notify.num_accepted_tokens)
+            if causes == {"finish"} and accepted_total == 0:
+                lwd_logger.info(
+                    "[edge] strip trailing alignment row (request "
+                    "finished normally): dp=%s seqno=%s reqs=%s",
+                    dp_idx,
+                    notify.down_seqno,
+                    notify.req_ids,
+                )
+            elif causes <= {"finish", "abort"}:
+                lwd_logger.warning(
+                    "[edge] strip dead-request step (post-break backlog "
+                    "or racing finish; causes=%s): dp=%s seqno=%s reqs=%s "
+                    "accepted=%d",
+                    sorted(causes),
+                    dp_idx,
+                    notify.down_seqno,
+                    notify.req_ids,
+                    accepted_total,
+                )
+            else:
+                lwd_logger.error(
+                    "[edge] strip rows with unexpected settle causes "
+                    "(possible liveness misjudgment; causes=%s): dp=%s "
+                    "seqno=%s reqs=%s accepted=%d",
+                    sorted(causes),
+                    dp_idx,
+                    notify.down_seqno,
+                    notify.req_ids,
+                    accepted_total,
+                )
             self._lwd_skip_down_seqno(dp_idx, notify)
             out = lwd_build_unembed_batch(dp_idx, notify)
             out.lwd_batch.batch_meta.req_ids = []
@@ -861,7 +923,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 # to clean them -- a leak would hold the gate forever
                 # (both sides then idle: the edge gates every engine, the
                 # cloud has no work).
-                self._lwd_settle_request(request_id)
+                self._lwd_settle_request(request_id, cause="finish")
                 self.finish_requests(
                     [request_id],
                     _LWD_FINISH_STATUS.get(
@@ -1115,7 +1177,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         return True
 
     def lwd_edge_cancel_admission(self, request_id: str) -> None:
-        self._lwd_settle_request(request_id)
+        self._lwd_settle_request(request_id, cause="cancel")
         self.lwd_model_family.release(request_id)
 
     def lwd_mrope_positions(self, request_id: str) -> bytes:
@@ -1376,7 +1438,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 routed_aborts.append((dp_idx, request_id))
                 self._lwd_aborted_req_ids[dp_idx].append(request_id)
             self.lwd_model_family.release(request_id)
-            self._lwd_settle_request(request_id)
+            self._lwd_settle_request(request_id, cause="abort")
         return routed_aborts
 
     def lwd_edge_up_batch_request_ids(
@@ -1404,7 +1466,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             # books may still hold it if the finish path did not pass
             # through here (stale payload drop idempotent). Clean the
             # account, or leaked pending state holds the gate forever.
-            self._lwd_settle_request(request_id)
+            self._lwd_settle_request(request_id, cause="stale")
             lwd_logger.warning(
                 "[edge-deliver] stale result for req=%s (not awaiting)",
                 request_id,
@@ -1430,9 +1492,11 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         )
         return stats
 
-    def _lwd_settle_request(self, request_id: str) -> None:
+    def _lwd_settle_request(self, request_id: str, cause: str = "settle") -> None:
         """Drop all request state on finish/abort. Send watermarks alone
-        release pending batches after the first token."""
+        release pending batches after the first token. ``cause`` feeds the
+        strip classification (see _lwd_settle_cause)."""
+        self._lwd_settle_cause[request_id] = (cause, time.monotonic())
         self._lwd_prefix_hits.pop(request_id, None)
         account = self._lwd_account_of(request_id)
         if account is None:
