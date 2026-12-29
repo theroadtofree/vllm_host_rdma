@@ -490,7 +490,7 @@ class LwdCloudScheduler(LwdBaseScheduler):
             )
         return LwdConnectionId(
             edge_id,
-            cloud_id,
+            lwd_config.instance_id,
             self.vllm_config.parallel_config.data_parallel_index,
         )
 
