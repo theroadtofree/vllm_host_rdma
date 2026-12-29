@@ -610,7 +610,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         owner_epoch: int,
         request_ids: Iterable[str],
     ) -> bool:
-        """Calibrate the connection epoch from the first Range after registration.
+        """Calibrate the connection epoch from the edge's Ranges.
 
         Each edge registration can produce a different number of cloud-side
         restarts (for example, an old pending control link registers just before
@@ -618,12 +618,25 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         again).  The edge's Range is the first place its local owner epoch is
         observable.  Adopt that value only when its request generation belongs
         to the latest registration; stale Range traffic must still be rejected.
+
+        Outside the post-registration window a strictly NEWER edge generation
+        is still adoptable: the edge's own resets (heartbeat confirmed silent,
+        control gap, discarded output) bump its epoch WITHOUT any
+        re-registration, and without this door the cloud keeps its old epoch
+        and drops every post-reset Range as "old-epoch" -- the prefill data of
+        every request after a mid-life reset. A newer value is safe: the edge
+        epoch is monotonic per process, so stale in-flight Ranges can never
+        carry a HIGHER value than the live generation. Older values stay
+        rejected (stale traffic from a superseded generation).
         """
         awaiting = getattr(self, "_lwd_awaiting_edge_epoch", None)
-        if not awaiting or connection not in awaiting:
-            return False
         current = self._lwd_connection_epochs.get(connection, 0)
+        in_window = awaiting is not None and connection in awaiting
+        if not in_window and owner_epoch <= current:
+            return False
         if owner_epoch == current:
+            # in_window is True here (a <= current outside the window
+            # already returned above).
             awaiting.discard(connection)
             return True
         request_ids = tuple(request_ids)
@@ -640,13 +653,18 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         if not affected.issuperset(request_ids):
             return False
         self._lwd_connection_epochs[connection] = owner_epoch
-        awaiting.discard(connection)
-        lwd_logger.warning(
+        if awaiting is not None:
+            awaiting.discard(connection)
+        # error level: this adoption is the recovery point itself (it ends
+        # the epoch skew that dropped every post-reset Range); error-only
+        # deployments must see which value was adopted and from where.
+        lwd_logger.error(
             "[LWD][cloud] adopted edge owner epoch conn=%s cloud_epoch=%d "
-            "edge_epoch=%d from latest edge registration",
+            "edge_epoch=%d from %s",
             connection,
             current,
             owner_epoch,
+            "latest edge registration" if in_window else "newer edge generation",
         )
         for request_id in affected:
             ledger.request_epochs[request_id] = owner_epoch
