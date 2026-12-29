@@ -65,6 +65,10 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
         self._wait_up_wire = False
         self._lifecycle_lock = threading.Lock()
         self._shutdown = False
+        # True once _io() detached a stopped IO: rebinding after that is a
+        # rebuild follow, not the initial bind, and is logged at error for
+        # recovery forensics.
+        self._io_rebound_once = False
 
     def submit(self, request: LwdTransferRequest) -> LwdTransferFuture:
         with self._lifecycle_lock:
@@ -153,6 +157,18 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
         if io is not None and io.stopped:
             self._ucx_io = None
             io = None
+            # error level: this queue's IO was shut down (connection
+            # removal). Everything until the rebind below fails loudly --
+            # the pair of lines brackets whether the queue followed the
+            # rebuild.
+            self._io_rebound_once = True
+            lwd_logger.error(
+                "[LWD] transfer queue detached stopped IO conn=%s "
+                "channel=%s op=%s; re-resolving on the next submit",
+                self.connection,
+                self.channel_type.value,
+                self.op,
+            )
         if io is None:
             try:
                 # Resolve the link by the full connection identity: one process
@@ -169,6 +185,15 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
                 # Not an endpoint rank of this connection (or channels not
                 # initialized): leave it unset; _execute would fail loudly.
                 return None
+            if self._io_rebound_once:
+                lwd_logger.error(
+                    "[LWD] transfer queue bound rebuilt IO conn=%s "
+                    "channel=%s op=%s tag=%s",
+                    self.connection,
+                    self.channel_type.value,
+                    self.op,
+                    getattr(io, "tag", "?"),
+                )
             self._ucx_io = io
         return io
 

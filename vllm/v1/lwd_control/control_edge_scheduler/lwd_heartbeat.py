@@ -136,7 +136,10 @@ class LwdHeartbeatMonitor:
                 recovered = False
         if recovered:
             self._emit()
-            lwd_logger.info(
+            # error level: this line (or its absence after "silent after
+            # ...s and 3 PINGs") is THE liveness verdict for recovery
+            # forensics -- it proves cloud traffic reached the edge again.
+            lwd_logger.error(
                 "[edge] %s recovered after consecutive activity", connection
             )
         if boot_changed:

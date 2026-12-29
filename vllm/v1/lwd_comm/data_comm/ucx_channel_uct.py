@@ -484,6 +484,10 @@ class LwdUcxChannel:
         # In-flight send ops are failed by link break/replacement, matching the
         # UCP backend's _send_reqs contract.
         self._send_ops: set[LwdUcxOp] = set()
+        # Every-10th gate for non-transient handshake failures logged at
+        # error: a permanently mis-paired peer fails every retry, and the
+        # log must stay readable while still marking the condition.
+        self._hs_fail_log: int = 0
         # slot leases released by the consumer: (gen, tag) pairs
         # ACKed from the IO loop (UCT posts must stay single-threaded)
         self._ack_todo: deque[int] = deque()
@@ -988,7 +992,10 @@ class LwdUcxChannel:
                 hdr, self._block_bytes, self._token
             )
             caps = _hs_recv_exact(fd, caps_len) if caps_len else b""
-            lwd_logger.info(
+            # error level: the session id here is the primary recovery-
+            # forensics marker -- whether THIS side ever completed a
+            # handshake, and with which peer generation.
+            lwd_logger.error(
                 "[ucx-chan][hs] %s: peer hello parsed (max_msg=%d "
                 "session=%d n_slots=%d caps_len=%d am_max %d->%d)",
                 self._name,
@@ -1006,7 +1013,9 @@ class LwdUcxChannel:
             # the body starts after the fixed header: the peer's
             # pack_addresses() blob is the first part of the caps
             link.connect_peer(caps)
-            lwd_logger.info(
+            # error level: link-up is the one-shot success marker of the
+            # connect-side handshake (failures below keep their own levels).
+            lwd_logger.error(
                 "[ucx-chan][hs] %s: uct_ep_connect_to_ep done -- link up",
                 self._name,
             )
@@ -1028,13 +1037,22 @@ class LwdUcxChannel:
                     exc,
                 )
             else:
-                lwd_logger.warning(
-                    "[ucx-chan][hs] %s: handshake with %s:%d failed",
-                    self._name,
-                    host,
-                    port,
-                    exc_info=True,
-                )
+                # error level with an every-10th gate: a real (non-transient)
+                # handshake failure means the retry loop can never succeed
+                # (token mismatch, caps parse, ep connect) -- error-only
+                # deployments must see it, but a persistent condition must
+                # not flood. Adopting any link resets the counter.
+                self._hs_fail_log += 1
+                if self._hs_fail_log == 1 or self._hs_fail_log % 10 == 0:
+                    lwd_logger.error(
+                        "[ucx-chan][hs] %s: handshake with %s:%d failed "
+                        "(occurrence %d)",
+                        self._name,
+                        host,
+                        port,
+                        self._hs_fail_log,
+                        exc_info=True,
+                    )
             with contextlib.suppress(Exception):
                 _sock.c_close(fd)
             link.close()
@@ -1061,7 +1079,10 @@ class LwdUcxChannel:
                 hdr, self._block_bytes, self._token
             )
             caps = _hs_recv_exact(fd, caps_len) if caps_len else b""
-            lwd_logger.info(
+            # error level (recovery forensics, same as the connect side): the
+            # serve side seeing the peer's session is the cloud-side proof
+            # that the edge's rebuilt link reached this worker.
+            lwd_logger.error(
                 "[ucx-chan][hs] %s: peer hello parsed (serve: max_msg=%d "
                 "session=%d n_slots=%d caps_len=%d am_max %d->%d)",
                 self._name,
@@ -1086,7 +1107,9 @@ class LwdUcxChannel:
             link.peer_am_max = peer_am
             link.set_peer_caps(n_slots, caps)
             link.connect_peer(caps)
-            lwd_logger.info(
+            # error level: serve-side link-up completes the pair with the
+            # connect-side marker above.
+            lwd_logger.error(
                 "[ucx-chan][hs] %s: uct_ep_connect_to_ep done -- link up (serve)",
                 self._name,
             )
@@ -1120,7 +1143,10 @@ class LwdUcxChannel:
         """After the shared listener routed a connection here."""
         link = self._build_from_fd(fd, hdr)
         self._linkq.put(link)
-        lwd_logger.warning(
+        # error level: the serve side accepted a peer connection (the
+        # token routed); the adopt marker above follows when the IO thread
+        # takes it live.
+        lwd_logger.error(
             "[ucx-chan] %s accepted from %s port %d",
             self._name,
             peer,
@@ -1432,7 +1458,12 @@ class LwdUcxChannel:
             self._ready.set()
             self._broken_event.clear()
             self._gen += 1
-            lwd_logger.warning(
+            self._hs_fail_log = 0
+            # error level: the adopt is the handshake-completed milestone
+            # (gen and peer_session identify WHICH incarnation is live);
+            # without it, error-only deployments cannot tell a recovered
+            # link from one stuck in the supervisor retry loop.
+            lwd_logger.error(
                 "[ucx-chan] %s up gen=%d peer_session=%016x%s max_msg=%dMiB "
                 "put=%s paths=%d lanes=%d eps=%d",
                 self._name,

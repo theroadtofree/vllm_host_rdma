@@ -230,6 +230,10 @@ class LwdBaseUcxChannelIo:
             listener=config.listener,
         )
         self._submit_wait_ready_s = config.submit_wait_ready_s
+        # One error line per not-ready episode: the sender thread blocking
+        # in _wait_reconnect_window is invisible otherwise (submits crawl
+        # to the budget and then fail fast).
+        self._wait_episode_logged = False
         # Peer-restart recovery (embedded): the port IS the channel in
         # embedded mode, so the session-fingerprint restart event reaches
         # the queue/ledger resets registered by lwd_host_channels. The
@@ -329,12 +333,24 @@ class LwdBaseUcxChannelIo:
         while not getattr(self._ch, "ready", True):
             waited = True
             if time.monotonic() >= deadline:
-                return
+                break
             time.sleep(_RECONNECT_POLL_S)
         if waited:
-            lwd_logger.info(
-                "[lwd-ucx] %s submit waited out a reconnect window", self.tag
-            )
+            # error level, once per not-ready episode: this submit (and the
+            # whole sender thread behind it) is parking inside the budget
+            # while the channel is not ready -- the recovery must show it,
+            # but a submit loop under a sustained outage must not flood.
+            if not self._wait_episode_logged:
+                lwd_logger.error(
+                    "[lwd-ucx] %s submit waited out a reconnect window "
+                    "(channel not ready; submits fail fast past the "
+                    "%.1fs budget)",
+                    self.tag,
+                    self._submit_wait_ready_s,
+                )
+                self._wait_episode_logged = True
+        else:
+            self._wait_episode_logged = False
 
     @property
     def stopped(self) -> bool:
