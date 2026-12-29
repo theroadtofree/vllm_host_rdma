@@ -462,9 +462,22 @@ class LwdCloudScheduler(LwdBaseScheduler):
         edge_id, _ = parse_edge_id(request_id)
         lwd_config = self.vllm_config.lwd_config
         assert lwd_config is not None
+        # The carrier must match the data plane's connection key. Dynamic
+        # membership keys connections by the instance NAME (the same
+        # lwd_config.instance.name the listener bootstrap in
+        # lwd_init_host_channels uses), while static topologies key by the
+        # integer instance id. lwd_config.instance_id is always an int (0
+        # under dynamic membership), so using it here made every sparse
+        # abort notice arrive on a connection the worker does not own and
+        # the worker dropped them all (leaking stager/early-recv state).
+        cloud_id = (
+            lwd_config.instance.name
+            if lwd_config.topology.dynamic_membership
+            else lwd_config.instance_id
+        )
         return LwdConnectionId(
             edge_id,
-            lwd_config.instance_id,
+            cloud_id,
             self.vllm_config.parallel_config.data_parallel_index,
         )
 
