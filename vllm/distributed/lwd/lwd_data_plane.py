@@ -116,7 +116,15 @@ class LwdDataPlane:
                         "SEND_ABORTED" if op == "send" else "RECV_ABORTED",
                         seqno,
                     )
+                lwd_logger.warning(
+                    "[LWD] skip_seqno deferred: FIFO missing key=%s seqno=%d",
+                    key,
+                    seqno,
+                )
                 return
+        lwd_logger.info(
+            "[LWD] skip_seqno dispatch: FIFO hit key=%s seqno=%d", key, seqno
+        )
         queue.skip_seqno(seqno)
 
     def inflight_wire_events(

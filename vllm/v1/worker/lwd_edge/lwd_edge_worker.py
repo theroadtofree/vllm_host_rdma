@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
+from vllm.distributed import get_tensor_model_parallel_rank
+from vllm.distributed.lwd.host import lwd_host_channels
 from vllm.distributed.lwd.host.lwd_host_channels import lwd_destroy_host_channels
 from vllm.distributed.lwd.host.lwd_host_transfer_queue import (
     lwd_init_host_data_plane,
@@ -32,6 +34,7 @@ from .lwd_edge_execution import LwdEdgeExecutionMixin
 from .lwd_edge_gpu_model_runner import LwdEdgeGPUModelRunner
 
 if TYPE_CHECKING:
+    from vllm.config.lwd import LwdConnectionId, LwdDPConnection
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.worker.gpu.lwd.edge_model_runner import LwdEdgeGPUModelRunnerV2
 
@@ -93,6 +96,32 @@ class LwdEdgeWorker(Worker):
     def lwd_model_runner_kind(self) -> LwdRunnerKind:
         model_runner = cast(LwdEdgeExecutionMixin, self.model_runner)
         return model_runner.runner_kind
+
+    def lwd_build_runtime_connection(self, conn: LwdDPConnection) -> bool | None:
+        if get_tensor_model_parallel_rank() != 0:
+            return None
+        result = lwd_host_channels.lwd_add_runtime_connection(conn)
+        if result is True:
+            self.comm_service.reset_connection(conn.connection_id)
+        return result
+
+    def lwd_wait_runtime_connection(
+        self, connection_id: LwdConnectionId, timeout_s: float
+    ) -> bool | None:
+        if get_tensor_model_parallel_rank() != 0:
+            return None
+        return lwd_host_channels.lwd_wait_runtime_connection(connection_id, timeout_s)
+
+    def lwd_remove_runtime_connection(
+        self, connection_id: LwdConnectionId
+    ) -> bool | None:
+        if not lwd_host_channels.lwd_host_has_io():
+            return None
+        removed = lwd_host_channels.lwd_remove_runtime_connection(connection_id)
+        self.comm_service.abort_connection(
+            connection_id, RuntimeError("[LWD] dynamic connection was replaced")
+        )
+        return removed
 
     def shutdown(self) -> None:
         try:

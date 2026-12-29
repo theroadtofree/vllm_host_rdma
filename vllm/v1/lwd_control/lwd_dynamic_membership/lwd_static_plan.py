@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
 
 from .lwd_protocol import LwdCloudDescriptor, LwdPrepareRequest
 from .lwd_sessions import LwdLocalCloud, LwdMembershipError, LwdPrepareResponse
@@ -24,22 +23,13 @@ def lwd_static_cloud_name(cloud_id: int) -> str:
 
 
 def lwd_static_plan_coord_endpoint(dp: LwdDP) -> tuple[str, int]:
-    """Return the endpoint a static-plan cloud advertises to members.
-
-    An explicit coord_url wins (DNS/NAT), otherwise the DP address and
-    coord_port are used. The endpoint is used both to scan the cloud and as
-    the descriptor's own coordinator address.
-    """
+    """Return the endpoint a static-plan cloud advertises to members: the
+    DP address and coord_port. The endpoint is used both to scan the cloud
+    and as the descriptor's own coordinator address."""
     coord_port = dp.coord_port
     if coord_port is None:
         raise ValueError("[LWD] static plan requires coord_port on every cloud DP")
-    coord_url = dp.coord_url
-    if coord_url is None:
-        return dp.addr, coord_port
-    parsed = urlsplit(coord_url)
-    if parsed.hostname is None or parsed.port is None:
-        raise ValueError("[LWD] invalid cloud coord_url")
-    return parsed.hostname, parsed.port
+    return dp.addr, coord_port
 
 
 def lwd_static_plan_mark_ready(

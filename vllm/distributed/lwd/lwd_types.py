@@ -14,10 +14,15 @@ from vllm.config.lwd.topology import LwdConnectionId as ConnectionId
 
 
 class LwdLinkError(ConnectionError):
-    """A transport link failure (peer restart or network outage) as opposed
-    to an application-level error. Consumers classify on this type: link
-    failures stay transient (the peer is coming back, no permanent marking),
-    while protocol violations and the like keep the failure path."""
+    """A confirmed transport break requiring connection-level recovery."""
+
+
+class LwdSeqnoError(Exception):
+    """A failure isolated to one transfer seqno, not the whole connection."""
+
+
+class LwdSeqnoDiscarded(LwdSeqnoError):
+    """The matching receive/send was deliberately discarded by its watchdog."""
 
 
 def connection_from(metadata: Any) -> ConnectionId:
@@ -109,6 +114,10 @@ class LwdTransferRequest:
     # recv: optional segmented D2H destinations. Each tuple contains a pinned
     # host view, a flat source element offset, and the number of elements.
     stage_segments: list[tuple[Any, int, int]] | None = None
+    # Host snapshot accounting, populated before clone and carried to sender.
+    snapshot_epoch: int = field(default=0, kw_only=True)
+    snapshot_bytes: int = field(default=0, kw_only=True)
+    snapshot_reserved: bool = field(default=False, kw_only=True)
 
     @property
     def connection(self) -> ConnectionId:

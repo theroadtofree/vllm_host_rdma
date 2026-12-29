@@ -43,6 +43,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdMessage,
     lwd_encode_message,
 )
+from vllm.v1.lwd_control.lwd_comm.lwd_model_config import lwd_model_config_hash
 from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.serial_utils import MsgpackDecoder
 
@@ -109,10 +110,11 @@ class _LwdEngineListener:
             )
         try:
             self._engine._lwd_on_payload(peer, payload)
-        except Exception as e:
-            # Keep the IO thread alive; the engine fails on its own thread.
-            lwd_logger.exception("[comm] handling a payload from %s failed", peer)
-            self._engine._lwd_fail(f"handling a payload from {peer}: {e!r}")
+        except Exception:
+            # A malformed or unsupported payload belongs to one peer/message.
+            # Keep the shared engine and control IO alive; business handlers
+            # perform request-scoped containment after successful decoding.
+            lwd_logger.exception("[comm] dropping invalid payload from %s", peer)
 
     def on_fatal(self, reason: str) -> None:
         # The plane has logged the crash.
@@ -348,6 +350,7 @@ class LwdBaseEngineCore(EngineCoreProc):
             dp_rank,
             self._lwd_dp_size,
             runner_kind=runner_kind,
+            config_hash=lwd_model_config_hash(self.vllm_config.model_config.model),
             generation=generation,
         )
         self._lwd_control_plane = plane

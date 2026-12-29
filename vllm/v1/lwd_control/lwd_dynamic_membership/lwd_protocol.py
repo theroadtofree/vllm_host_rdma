@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass
+from ipaddress import ip_address
 from typing import Any, ClassVar
 
 import regex as re
@@ -108,6 +109,7 @@ class LwdDPEndpoint:
     addr: str
     ctrl_port: int
     data_port: int
+    coord_port: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.dp_idx) is not int or self.dp_idx < 0:
@@ -115,9 +117,14 @@ class LwdDPEndpoint:
         _string(self.addr, "dp.addr")
         _port(self.ctrl_port)
         _port(self.data_port)
+        if self.coord_port is not None:
+            _port(self.coord_port)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        result = asdict(self)
+        if self.coord_port is None:
+            result.pop("coord_port")
+        return result
 
 
 @dataclass(frozen=True)
@@ -130,6 +137,7 @@ class LwdCloudDescriptor:
     coord_port: int
     capability_digest: str
     dp: tuple[LwdDPEndpoint, ...]
+    cloud_dp_size: int | None = None
 
     discovery_fields: ClassVar[tuple[str, ...]] = (
         "protocol_version",
@@ -156,8 +164,14 @@ class LwdCloudDescriptor:
         if not self.dp:
             raise ValueError("[LWD] dp must contain at least 1 endpoint")
         indices = [endpoint.dp_idx for endpoint in self.dp]
-        if indices != list(range(len(self.dp))):
-            raise ValueError("[LWD] dp indices must be contiguous from zero")
+        if self.cloud_dp_size is None:
+            if indices != list(range(len(self.dp))):
+                raise ValueError("[LWD] dp indices must be contiguous from zero")
+        else:
+            if type(self.cloud_dp_size) is not int or self.cloud_dp_size < 1:
+                raise ValueError("[LWD] cloud_dp_size must be a positive integer")
+            if len(indices) != 1 or not 0 <= indices[0] < self.cloud_dp_size:
+                raise ValueError("[LWD] scoped dp must contain one valid dp_idx")
 
     @property
     def descriptor_revision(self) -> str:
@@ -173,16 +187,81 @@ class LwdCloudDescriptor:
         return {field: getattr(self, field) for field in self.discovery_fields}
 
     def to_dict(self) -> dict[str, Any]:
-        return {**asdict(self), "dp": [endpoint.to_dict() for endpoint in self.dp]}
+        result = {**asdict(self), "dp": [endpoint.to_dict() for endpoint in self.dp]}
+        if self.cloud_dp_size is None:
+            result.pop("cloud_dp_size")
+        return result
 
     @classmethod
     def from_dict(cls, raw: Any) -> LwdCloudDescriptor:
         raw = _mapping(raw)
-        if set(raw) != set(cls.fields):
+        if not set(cls.fields) <= set(raw) <= {*cls.fields, "cloud_dp_size"}:
             raise ValueError("[LWD] descriptor has missing or unknown fields")
         if not isinstance(raw["dp"], list):
             raise ValueError("[LWD] dp must be a list")
         return cls(**(raw | {"dp": tuple(LwdDPEndpoint(**item) for item in raw["dp"])}))
+
+
+@dataclass(frozen=True)
+class LwdCloudMembership:
+    cloud_dp_size: int
+    coord_port: int
+    dp_addr: str
+    ctrl_port: int
+    data_port: int
+    boot_id: str
+    config_revision: str
+    capability_digest: str
+
+    fields: ClassVar[tuple[str, ...]] = (
+        "cloud_dp_size",
+        "coord_port",
+        "dp_addr",
+        "ctrl_port",
+        "data_port",
+        "boot_id",
+        "config_revision",
+        "capability_digest",
+    )
+
+    def __post_init__(self) -> None:
+        if type(self.cloud_dp_size) is not int or self.cloud_dp_size < 1:
+            raise ValueError("[LWD] cloud_dp_size must be a positive integer")
+        for field in ("coord_port", "ctrl_port", "data_port"):
+            _port(getattr(self, field))
+        try:
+            address = ip_address(self.dp_addr)
+        except ValueError as exc:
+            raise ValueError("[LWD] dp_addr must be an IP address") from exc
+        if address.is_unspecified or address.is_multicast:
+            raise ValueError("[LWD] dp_addr must be a unicast endpoint IP")
+        for field in ("boot_id", "config_revision", "capability_digest"):
+            _string(getattr(self, field), field)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LwdCloudMembership:
+        raw = _mapping(raw)
+        if set(raw) != set(cls.fields):
+            raise ValueError("[LWD] cloud_membership has missing or unknown fields")
+        return cls(**raw)
+
+    def to_descriptor(self, cloud_name: str, dp_idx: int) -> LwdCloudDescriptor:
+        if type(dp_idx) is not int or not 0 <= dp_idx < self.cloud_dp_size:
+            raise ValueError("[LWD] dp_idx is outside cloud_dp_size")
+        return LwdCloudDescriptor(
+            protocol_version=1,
+            cloud_name=cloud_name,
+            boot_id=self.boot_id,
+            config_revision=self.config_revision,
+            coord_addr=self.dp_addr,
+            coord_port=self.coord_port,
+            capability_digest=self.capability_digest,
+            dp=(LwdDPEndpoint(dp_idx, self.dp_addr, self.ctrl_port, self.data_port),),
+            cloud_dp_size=self.cloud_dp_size,
+        )
 
 
 @dataclass(frozen=True)

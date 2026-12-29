@@ -312,6 +312,7 @@ def test_shard_grammar_output(tp_size: int):
     grammar_output = GrammarOutput(
         structured_output_request_ids=grammar_req_ids,
         grammar_bitmask=bitmask,
+        use_xgrammar_apply=False,
     )
 
     kept_total = 0
@@ -323,6 +324,7 @@ def test_shard_grammar_output(tp_size: int):
             assert local is None
             continue
         assert local is not None
+        assert local.use_xgrammar_apply is False
         assert local.structured_output_request_ids == [req_ids[i] for i in expected_idx]
         expected_rows = np.concatenate(
             [

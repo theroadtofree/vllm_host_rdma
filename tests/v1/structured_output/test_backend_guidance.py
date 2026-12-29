@@ -3,11 +3,12 @@
 import json
 import time
 from concurrent.futures import Future
+from types import SimpleNamespace
 
 import pytest
 from transformers import AutoTokenizer
 
-from vllm.config import StructuredOutputsConfig, VllmConfig
+from vllm.config import DeviceConfig, StructuredOutputsConfig, VllmConfig
 from vllm.config.model import ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.speculative import SpeculativeConfig
@@ -30,6 +31,55 @@ def mistral_tokenizer():
         tokenizer_name="mistralai/Mistral-Small-3.2-24B-Instruct-2506",
         tokenizer_mode="mistral",
     )
+
+
+def test_mixed_guidance_compiles_prepared_handle(monkeypatch):
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+    tokenizer.mixed = SimpleNamespace(
+        control_ids={
+            "tokenizer_eos": [tokenizer.eos_token_id],
+            "generation_eos": [tokenizer.eos_token_id],
+        }
+    )
+    matcher = object()
+
+    class Compiler:
+        eos_token_ids = frozenset({tokenizer.eos_token_id})
+
+        def __init__(self, actual_tokenizer, vocab_size):
+            assert actual_tokenizer is tokenizer
+            assert vocab_size == len(tokenizer)
+
+        def create_deployed_matcher(self, handle):
+            assert handle == "lgram_" + "0" * 64
+            return matcher
+
+    monkeypatch.setattr(
+        "mixed_tokenizer.process_runtime.process_isolation_enabled", lambda: False
+    )
+    monkeypatch.setattr(
+        "mixed_tokenizer.lgram_runtime.MixedLLGuidanceCompiler", Compiler
+    )
+    backend = GuidanceBackend(
+        VllmConfig(
+            model_config=ModelConfig(model=TOKENIZER, tokenizer=TOKENIZER),
+            device_config=DeviceConfig(device="cpu"),
+            structured_outputs_config=StructuredOutputsConfig(backend="guidance"),
+        ),
+        tokenizer=tokenizer,
+        vocab_size=len(tokenizer),
+    )
+    grammar = backend.compile_grammar(
+        StructuredOutputOptions.SERIALIZED_GRAMMAR,
+        "lgram_" + "0" * 64,
+        {tokenizer.eos_token_id},
+    )
+
+    from vllm.v1.structured_output.backend_guidance import Scheme3GuidanceGrammar
+
+    assert isinstance(grammar, Scheme3GuidanceGrammar)
+    assert grammar.ll_matcher is matcher
+    assert grammar.eos_token_ids == frozenset({tokenizer.eos_token_id})
 
 
 def test_backend_guidance_rejects_grammar_matcher_cannot_build():
@@ -338,3 +388,65 @@ def test_disable_additional_properties_accepts_literal_with_properties_key(
 
     assert grammar.validate_tokens(valid_tokens) == valid_tokens
     assert grammar.validate_tokens(rewritten_tokens) != rewritten_tokens
+
+
+class _PreparedMatcher:
+    def __init__(self, *, error=False, stopped=False):
+        self.error = error
+        self.stopped = stopped
+        self.consumed = []
+        self.rollbacks = []
+
+    def is_error(self):
+        return self.error
+
+    def is_stopped(self):
+        return self.stopped
+
+    def consume_tokens(self, tokens):
+        self.consumed.append(tokens)
+        return True
+
+    def validate_tokens(self, tokens):
+        return len(tokens)
+
+    def rollback(self, count):
+        self.rollbacks.append(count)
+
+    def reset(self):
+        self.stopped = False
+
+
+def test_scheme3_guidance_rejects_error_and_generation_only_stop():
+    from vllm.v1.structured_output.backend_guidance import Scheme3GuidanceGrammar
+
+    error_matcher = _PreparedMatcher(error=True)
+    error_grammar = Scheme3GuidanceGrammar(error_matcher, 8, frozenset({1}))
+    assert not error_grammar.accept_tokens("request", [2])
+    assert error_grammar.validate_tokens([2]) == []
+
+    matcher = _PreparedMatcher()
+    grammar = Scheme3GuidanceGrammar(
+        matcher, 8, frozenset({1}), outer_stop_token_ids=frozenset({1, 2})
+    )
+    assert not grammar.accept_tokens("request", [2])
+    assert matcher.consumed == []
+    assert grammar.accept_tokens("request", [3])
+    assert matcher.consumed == [[3]]
+
+
+def test_scheme3_guidance_eos_rollback_uses_matcher_lag():
+    from vllm.v1.structured_output.backend_guidance import Scheme3GuidanceGrammar
+
+    matcher = _PreparedMatcher(stopped=True)
+    grammar = Scheme3GuidanceGrammar(
+        matcher, 8, frozenset({1}), outer_stop_token_ids=frozenset({1, 2})
+    )
+
+    assert grammar.accept_tokens("request", [1])
+    assert grammar.is_terminated()
+    grammar.rollback(1)
+
+    assert matcher.rollbacks == [0]
+    assert not grammar.is_terminated()
+    assert grammar.accept_tokens("request", [2])

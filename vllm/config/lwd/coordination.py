@@ -22,13 +22,6 @@ class LwdCoordinationConfig(LwdCoordination):
         return cls(**(defaults | raw))
 
     def validate_role(self, role: str) -> None:
-        if (
-            self.enabled
-            and role == "edge"
-            and not self.tenant_key_file
-            and not self.placement_only
-        ):
-            raise ValueError(
-                "[LWD] edge coordination requires tenant_key_file "
-                "unless placement_only is true"
-            )
+        # Tenant-key setup warnings live at engine assembly, where
+        # enable_prefix_caching is available; nothing to enforce here.
+        del role

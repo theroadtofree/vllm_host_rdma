@@ -90,6 +90,15 @@ class LwdCloudMembershipRuntime:
             else:
                 return
         self._connections[key] = _LwdCloudConnection(request, key)
+        lwd_logger.info(
+            "[LWD] dynamic link prepare cloud=%s edge=%s session=%s "
+            "dp=%d replacement=%s",
+            request.cloud_name,
+            request.edge_name,
+            request.session,
+            self._dp_idx,
+            existing is not None,
+        )
         self._advance(key)
 
     def note_registered(self, key: LwdConnectionKey) -> None:
@@ -104,6 +113,15 @@ class LwdCloudMembershipRuntime:
         if connection is None or connection.draining or not connection.report_pending:
             return
         connection.report_pending = False
+        lwd_logger.info(
+            "[LWD] dynamic link ready cloud=%s edge=%s session=%s dp=%d "
+            "elapsed_ms=%.0f",
+            key.cloud_name,
+            key.edge_name,
+            connection.request.session,
+            self._dp_idx,
+            (time.monotonic() - connection.created_at) * 1000.0,
+        )
         connection.ready = True
 
     def note_ready_report_failed(self, key: LwdConnectionKey) -> None:
@@ -114,6 +132,16 @@ class LwdCloudMembershipRuntime:
     def note_released_reported(self, key: LwdConnectionKey) -> None:
         connection = self._connections.get(key)
         if connection is not None and connection.draining and connection.report_pending:
+            lwd_logger.info(
+                "[LWD] dynamic link released cloud=%s edge=%s session=%s dp=%d "
+                "reason=%s elapsed_ms=%.0f",
+                key.cloud_name,
+                key.edge_name,
+                connection.request.session,
+                self._dp_idx,
+                "timeout" if connection.timed_out else "release",
+                (time.monotonic() - connection.created_at) * 1000.0,
+            )
             self._connections.pop(key, None)
 
     def note_release_report_failed(self, key: LwdConnectionKey) -> None:
@@ -213,8 +241,17 @@ class LwdCloudMembershipRuntime:
                     "[drain-trace] drain START (peer timed out) key=%s", key
                 )
                 lwd_logger.warning(
-                    "[LWD] dynamic cloud peer timed out: %s after %.1fs",
-                    key,
+                    "[LWD] dynamic cloud peer timed out cloud=%s edge=%s "
+                    "session=%s dp=%d reason=%s after=%.1fs",
+                    key.cloud_name,
+                    key.edge_name,
+                    connection.request.session,
+                    self._dp_idx,
+                    (
+                        "preconnect_unregistered"
+                        if preconnect_timed_out
+                        else "stale_peer"
+                    ),
                     self._peer_liveness_timeout_s,
                 )
                 self._adapter.retire_requests(key)
@@ -246,6 +283,15 @@ class LwdCloudMembershipRuntime:
                 self._adapter.wait_connection(key)
                 connection.waited = True
             if self._adapter.report_ready(connection.request, self._dp_idx):
+                lwd_logger.info(
+                    "[LWD] dynamic link ready cloud=%s edge=%s session=%s dp=%d "
+                    "elapsed_ms=%.0f",
+                    key.cloud_name,
+                    key.edge_name,
+                    connection.request.session,
+                    self._dp_idx,
+                    (time.monotonic() - connection.created_at) * 1000.0,
+                )
                 connection.ready = True
             else:
                 connection.report_pending = True
@@ -287,6 +333,16 @@ class LwdCloudMembershipRuntime:
                     connection.request, self._dp_idx
                 )
             if completed:
+                lwd_logger.info(
+                    "[LWD] dynamic link released cloud=%s edge=%s session=%s "
+                    "dp=%d reason=%s elapsed_ms=%.0f",
+                    key.cloud_name,
+                    key.edge_name,
+                    connection.request.session,
+                    self._dp_idx,
+                    "timeout" if connection.timed_out else "release",
+                    (time.monotonic() - connection.created_at) * 1000.0,
+                )
                 self._connections.pop(key, None)
                 lwd_logger.error("[drain-trace] drain COMPLETE key=%s", key)
             else:

@@ -23,6 +23,7 @@ from sample_topologies import (
     edge_share_attach_payload,
     host_cluster_payload,
     shared_payload,
+    topology_payload,
 )
 
 _ADDR = "10.0.0.1"
@@ -123,18 +124,32 @@ def test_api_is_projected_into_the_serve_view(tmp_path: Path) -> None:
     assert not standalone.api.requested
 
 
-def test_edge_share_shares_one_engine_even_without_api_blocks(
+def test_edge_share_shares_one_engine_with_primary_api_block(
     tmp_path: Path,
 ) -> None:
-    """The shared engine is decided by the scene, not by the api block."""
+    """The shared engine is decided by the scene; edge 0 declares its primary."""
     path = _write(tmp_path, None)
     topology = LwdTopology.from_file(str(path))
     for identity in range(3):
         assert topology.engine_primary("edge", identity) == 0
         assert topology.engine_members("edge", identity) == (0, 1, 2)
         config = LwdConfig.from_topology(str(path), "edge", identity, topology)
-        assert not config.api.requested
+        assert config.api.requested == (identity == 0)
         assert {c.connection_id.edge_id for c in config.connections} == {0, 1, 2}
+
+
+def test_edge_share_requires_edge_zero_api_rpc_port() -> None:
+    payload = edge_share_attach_payload()
+    payload["edges"][0].pop("api")
+    with pytest.raises(ValueError, match=r"edge 0.*api\.rpc_port"):
+        LwdTopology.from_dict(payload)
+
+
+def test_device_edge_share_requires_edge_zero_api_rpc_port() -> None:
+    payload = topology_payload("s2_edge_share_1dp.yaml")
+    payload["edges"][0].pop("api")
+    with pytest.raises(ValueError, match=r"edge 0.*api\.rpc_port"):
+        LwdTopology.from_dict(payload)
 
 
 def test_frontend_attaches_to_the_endpoint_owner() -> None:
@@ -160,11 +175,11 @@ def test_shared_engine_owns_every_member_connection(tmp_path: Path) -> None:
         assert len(config.connections) == 3
 
 
-def test_frontend_digest_is_stable_across_api_blocks() -> None:
-    with_api = LwdTopology.from_dict(shared_payload())
-    without_api = LwdTopology.from_dict(edge_share_attach_payload())
-    assert with_api.frontend_digest == without_api.frontend_digest
-    assert with_api.digest != without_api.digest
+def test_frontend_digest_is_stable_across_optional_attach_blocks() -> None:
+    with_attach = LwdTopology.from_dict(shared_payload())
+    without_attach = LwdTopology.from_dict(edge_share_attach_payload())
+    assert with_attach.frontend_digest == without_attach.frontend_digest
+    assert with_attach.digest != without_attach.digest
 
 
 def test_resolve_lwd_config_without_topology_has_no_api() -> None:

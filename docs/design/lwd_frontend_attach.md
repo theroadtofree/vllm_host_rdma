@@ -19,8 +19,9 @@ edges:
 ```
 
 A **shared edge engine exists only in `scene: edge_share`**: every logical edge
-is a frontend of the one engine whose primary is edge 0, whether or not that
-edge declares an `api` block. In every other scene each instance runs its own
+is a frontend of the one engine whose primary is edge 0. Static `edge_share`
+requires edge 0 to declare `api.rpc_port`; other edges may omit an `api` block
+and run their own API server. In every other scene each instance runs its own
 independent engine, and `rpc_port` / `attach` are rejected outright on both
 data planes.
 
@@ -30,7 +31,8 @@ declared by edge 0); it accepts the frontends of every edge whose
 to that primary instead of launching a second API server. Exactly one of the
 two fields may be set, `api` is edge-only, every `rpc_port` has one owner and
 every `attach` must resolve to a declared `rpc_port`
-(`LwdTopology._validate_api`).
+(`LwdTopology._validate_api`). Dynamic-membership `edge_share` has no static
+edge inventory and is excluded from the mandatory primary check.
 
 The primary edge is client index 0 and is the only command that launches
 engines. Each attached edge runs one API-server child and registers with the

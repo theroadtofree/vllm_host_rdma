@@ -228,6 +228,12 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
             return None
 
     @staticmethod
+    def _get_lwd_api_key(raw_request: Request | None) -> str | None:
+        if raw_request is None:
+            return None
+        return raw_request.headers.get("api-key")
+
+    @staticmethod
     def _get_session_id_from_headers(raw_request: Request | None) -> str | None:
         if raw_request is None:
             return None

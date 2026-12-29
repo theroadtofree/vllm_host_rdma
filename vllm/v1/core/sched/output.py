@@ -87,9 +87,6 @@ class LwdUnembedBatch:
     # Per request: rank of the received Nth most probable token
     # (position in the descending logits order).
     top_id_ths: list[list[int]] = field(default_factory=list)
-    token_ids: list[list[int]] = field(
-        default_factory=list
-    )  # diagnostic bypass: per-request accepted token ids from cloud (skip-sample mode)
     connection_id: LwdConnectionId = LwdConnectionId(0, 0, 0)
     """Full edge -> cloud DP connection; the worker selects its DOWN channel."""
 
@@ -420,3 +417,4 @@ class GrammarOutput:
     # the first -1 placeholder with the all-permissive `_full_mask`, so drafts
     # from this index on must not be accepted. None invalidates every draft.
     num_acceptable_drafts: list[int] | None = None
+    use_xgrammar_apply: bool = True

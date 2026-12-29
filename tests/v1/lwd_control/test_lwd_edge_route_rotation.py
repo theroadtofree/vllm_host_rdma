@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from vllm.config.lwd.topology import LwdConnectionId
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_cloud_dp_account import (
     LwdCloudDpAccount,
@@ -91,3 +93,21 @@ def test_consecutive_admissions_rotate_before_first_dispatch() -> None:
     assert scheduler.lwd_select_probe_target(_request(1), hits) == first
     assert scheduler._lwd_route_request("preferred", 1, preferred) == preferred
     assert scheduler._lwd_route_request("second", 1) == second
+
+
+def test_route_filters_incompatible_mixed_cloud_dps() -> None:
+    scheduler = _scheduler(0)
+    compatible = LwdConnectionId(0, 1, 1)
+
+    routed = scheduler._lwd_route_request(
+        "req",
+        0,
+        preferred=LwdConnectionId(0, 0, 0),
+        candidate_filter=lambda connection: connection == compatible,
+    )
+
+    assert routed == compatible
+    with pytest.raises(RuntimeError, match="no compatible cloud connection"):
+        scheduler._lwd_route_request(
+            "other", 0, candidate_filter=lambda _connection: False
+        )

@@ -4,27 +4,39 @@
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from threading import Event
+from typing import Any, cast
 
 import numpy as np
 import pytest
 from transformers import AutoTokenizer
 
+from tests.v1.core.utils import create_scheduler
 from vllm.config import (
     DeviceConfig,
     SchedulerConfig,
     StructuredOutputsConfig,
     VllmConfig,
 )
+from vllm.config.lwd import LwdConfig, LwdConnectionId, LwdTopology
 from vllm.config.model import ModelConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.structured_outputs import StructuredOutputsBackend
 from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
 from vllm.parser.engine.parser_engine import ReasoningEnd
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
-from vllm.v1.request import Request
+from vllm.v1.engine import FinishReason
+from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_scheduler import (
+    LwdEdgeScheduler,
+    lwd_build_unembed_batch,
+)
+from vllm.v1.lwd_control.lwd_comm.lwd_messages import LWD_NOT_FINISHED, LwdC2eNotify
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.structured_output.backend_outlines import OutlinesBackend, OutlinesGrammar
+from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
 from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
 from vllm.v1.structured_output.request import get_structured_output_key
 
@@ -94,6 +106,35 @@ class MockEngineReasoner(ParserEngineReasoningAdapter):
             if token in self.reasoning_end_token_ids:
                 return ReasoningEnd(offset, token == self.marker)
         return ReasoningEnd(len(token_ids), False)
+
+
+def test_locked_backend_is_scoped_to_each_manager(tokenizer, caplog):
+    caplog.set_level("INFO", logger="vllm.v1.structured_output")
+    first, _ = _build_harness(
+        tokenizer, "xgrammar", use_reasoner=False, num_spec_tokens=0
+    )
+    second, _ = _build_harness(
+        tokenizer, "guidance", use_reasoner=False, num_spec_tokens=0
+    )
+
+    assert first.locked_backend == "xgrammar"
+    assert second.locked_backend == "guidance"
+    selected_messages = [
+        record.message
+        for record in caplog.records
+        if "Structured output backend selected" in record.message
+    ]
+    assert selected_messages == [
+        "Structured output backend selected: xgrammar",
+        "Structured output backend selected: guidance",
+    ]
+    assert first.use_xgrammar_apply is True
+    assert second.use_xgrammar_apply is True
+
+    assert first.backend is not None
+    cast(Any, first.backend)._mixed_byte_mode = True
+    assert first.use_xgrammar_apply is False
+    assert second.use_xgrammar_apply is True
 
 
 def _single_token(tokenizer, text: str) -> int:
@@ -787,3 +828,433 @@ def test_clear_backend_without_grammar(skip_tokenizer_init, max_num_seqs):
     for executor in executors:
         with pytest.raises(RuntimeError, match="cannot schedule new futures"):
             executor.submit(int, 0)
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("mixed_cloud", [False, True])
+def test_lwd_mixed_cloud_loads_deployment_tokenizer(monkeypatch, mixed_cloud):
+    from mixed_tokenizer.vllm_tokenizer import MixedVllmTokenizer
+
+    native_calls = []
+    mixed_calls = []
+
+    def load_native_tokenizer(**kwargs):
+        native_calls.append(kwargs)
+        return "native-tokenizer"
+
+    def load_mixed_tokenizer(cls, path):
+        mixed_calls.append(path)
+        return "mixed-tokenizer"
+
+    monkeypatch.setattr(
+        "vllm.v1.structured_output.cached_tokenizer_from_config",
+        load_native_tokenizer,
+    )
+    monkeypatch.setattr(
+        MixedVllmTokenizer,
+        "from_pretrained",
+        classmethod(load_mixed_tokenizer),
+    )
+    config = VllmConfig(
+        model_config=ModelConfig(tokenizer="mixed-deployment"),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    if mixed_cloud:
+        topology = LwdTopology.from_dict(
+            {
+                "deployment": {
+                    "scene": "lwd_cluster",
+                    "hccl_world_size": 2,
+                    "edges_num": 1,
+                    "clouds_num": 1,
+                },
+                "feature_ctrl": {"mixed_structured_output": True},
+                "edges": [
+                    {"id": 0, "dp": [{"dp_idx": 0, "addr": "10.0.0.1", "ranks": [0]}]}
+                ],
+                "clouds": [
+                    {
+                        "id": 0,
+                        "dp": [
+                            {
+                                "dp_idx": 0,
+                                "addr": "10.0.0.2",
+                                "ranks": [1],
+                                "ctrl_port": 6000,
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        config.lwd_config = LwdConfig.from_topology("test.yaml", "cloud", 0, topology)
+
+    manager = StructuredOutputManager(config)
+    try:
+        assert manager.tokenizer == (
+            "mixed-tokenizer" if mixed_cloud else "native-tokenizer"
+        )
+        assert mixed_calls == (["mixed-deployment"] if mixed_cloud else [])
+        assert len(native_calls) == int(not mixed_cloud)
+    finally:
+        manager.clear_backend()
+
+
+def test_dp_backend_lock_rejects_only_conflicting_request(tokenizer):
+    from vllm.exceptions import VLLMValidationError
+
+    manager, _ = _build_harness(
+        tokenizer, "xgrammar", use_reasoner=False, num_spec_tokens=0
+    )
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(json=JSON_SCHEMA)
+    )
+    assert params.structured_outputs is not None
+    params.structured_outputs._backend = "guidance"
+    params.update_from_generation_config({}, tokenizer.eos_token_id)
+    request = Request(
+        request_id="conflicting-guidance",
+        prompt_token_ids=[],
+        sampling_params=params,
+        pooling_params=None,
+    )
+
+    with pytest.raises(VLLMValidationError, match="locked_backend=xgrammar"):
+        manager.grammar_init(request)
+
+    assert manager.locked_backend == "xgrammar"
+    assert request.structured_output_request is not None
+    assert request.structured_output_request.grammar is None
+
+
+class _ReplayGrammar(StructuredOutputGrammar):
+    def __init__(self, allowed: tuple[frozenset[int], ...]) -> None:
+        self.allowed = allowed
+        self.position = 0
+        self.accepted: list[int] = []
+        self.closed = False
+        self.reject = False
+
+    def _accept(self, token: int) -> bool:
+        return (
+            self.position < len(self.allowed) and token in self.allowed[self.position]
+        )
+
+    def accept_tokens(self, request_id: str, tokens: list[int]) -> bool:
+        if self.reject:
+            return False
+        for token in tokens:
+            if not self._accept(token):
+                return False
+            self.position += 1
+            self.accepted.append(token)
+        return True
+
+    def validate_tokens(self, tokens: list[int]) -> list[int]:
+        position = self.position
+        accepted = []
+        for token in tokens:
+            if position >= len(self.allowed) or token not in self.allowed[position]:
+                break
+            accepted.append(token)
+            position += 1
+        return accepted
+
+    def rollback(self, num_tokens: int) -> None:
+        self.position -= num_tokens
+        del self.accepted[-num_tokens:]
+
+    def fill_bitmask(self, bitmask, batch_index: int) -> None:
+        row = bitmask[batch_index]
+        row.zero_()
+        if self.position < len(self.allowed):
+            words = row.numpy().view(np.uint32)
+            for token_id in self.allowed[self.position]:
+                words[token_id >> 5] |= np.uint32(1 << (token_id & 31))
+        else:
+            row.fill_(-1)
+
+    def is_terminated(self) -> bool:
+        return self.position >= len(self.allowed)
+
+    def reset(self) -> None:
+        self.position = 0
+        self.accepted.clear()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _replay_scheduler() -> LwdEdgeScheduler:
+    topology = LwdTopology.from_dict(
+        {
+            "deployment": {
+                "scene": "lwd_cluster",
+                "edges_num": 1,
+                "clouds_num": 1,
+                "hccl_world_size": 2,
+            },
+            "feature_ctrl": {},
+            "edges": [
+                {
+                    "id": 0,
+                    "dp": [{"dp_idx": 0, "addr": "127.0.0.1", "ranks": [0]}],
+                }
+            ],
+            "clouds": [
+                {
+                    "id": 0,
+                    "dp": [
+                        {
+                            "dp_idx": 0,
+                            "addr": "127.0.0.1",
+                            "ranks": [1],
+                            "ctrl_port": 5550,
+                        }
+                    ],
+                }
+            ],
+            "instance_links": [{"edge": 0, "cloud": 0}],
+        }
+    )
+    scheduler = create_scheduler(
+        skip_tokenizer_init=True,
+        device="cpu",
+        scheduler_cls=LwdEdgeScheduler,
+        lwd_config=LwdConfig(path="", role="edge", instance_id=0, topology=topology),
+    )
+    assert isinstance(scheduler, LwdEdgeScheduler)
+    return scheduler
+
+
+def _add_remote_request(
+    scheduler: LwdEdgeScheduler,
+    request_id: str,
+    allowed: tuple[frozenset[int], ...] | None,
+    *,
+    nonce: int = 0,
+) -> tuple[Request, _ReplayGrammar | None]:
+    request = Request(
+        request_id=request_id,
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(
+            structured_outputs=StructuredOutputsParams(regex="[a-z]+")
+        ),
+        pooling_params=None,
+    )
+    request.lwd_prefix_nonce = nonce
+    structured = request.structured_output_request
+    assert structured is not None
+    structured.wait_for_remote_grammar(30.0)
+    grammar = None if allowed is None else _ReplayGrammar(allowed)
+    if grammar is not None:
+        structured.replay_grammar = grammar
+    scheduler.lwd_admit_request(request)
+    scheduler.add_request(request)
+    structured.mark_remote_grammar_ready()
+    return request, grammar
+
+
+def _add_plain_request(scheduler: LwdEdgeScheduler, request_id: str) -> Request:
+    request = Request(
+        request_id=request_id,
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+    )
+    scheduler.lwd_admit_request(request)
+    scheduler.add_request(request)
+    return request
+
+
+def _run_unembed(
+    scheduler: LwdEdgeScheduler, notify: LwdC2eNotify, sampled: list[list[int]]
+):
+    scheduler_output = lwd_build_unembed_batch(LwdConnectionId(0, 0, 0), notify)
+    output = ModelRunnerOutput(
+        req_ids=list(notify.req_ids),
+        req_id_to_index={
+            request_id: index for index, request_id in enumerate(notify.req_ids)
+        },
+        sampled_token_ids=sampled,
+    )
+    return scheduler.update_from_output(scheduler_output, output)
+
+
+def test_remote_replay_recovers_signed_ordinals_and_advances_state():
+    scheduler = _replay_scheduler()
+    request, grammar = _add_remote_request(
+        scheduler, "remote", (frozenset({1, 3}), frozenset({2})), nonce=4
+    )
+    plain = _add_plain_request(scheduler, "plain")
+    notify = LwdC2eNotify(
+        hidden_num_elements=3,
+        top_id_ths=[[-2, -1], [0]],
+        num_accepted_tokens=[2, 1],
+        req_ids=["remote", "plain"],
+        finish_reasons=[LWD_NOT_FINISHED, LWD_NOT_FINISHED],
+        prefix_nonces=[4, 0],
+        down_seqno=9,
+    )
+
+    outputs = _run_unembed(scheduler, notify, [[-1, -1], [7]])
+
+    assert outputs[0].outputs[0].new_token_ids == [3, 2]
+    assert outputs[0].outputs[1].new_token_ids == [7]
+    assert list(request.output_token_ids) == [3, 2]
+    assert list(plain.output_token_ids) == [7]
+    assert grammar is not None and grammar.accepted == [3, 2]
+    assert not grammar.closed
+
+
+def test_plain_request_rejects_signed_ordinal():
+    scheduler = _replay_scheduler()
+    request = _add_plain_request(scheduler, "plain")
+    notify = LwdC2eNotify(
+        hidden_num_elements=1,
+        top_id_ths=[[-1]],
+        num_accepted_tokens=[1],
+        req_ids=["plain"],
+        finish_reasons=[LWD_NOT_FINISHED],
+    )
+
+    outputs = _run_unembed(scheduler, notify, [[-1]])
+
+    output = outputs[0].outputs[0]
+    assert output.new_token_ids == []
+    assert output.finish_reason == FinishReason.ERROR
+    assert output.error is not None and output.error.code == "replay_error"
+    assert request.is_finished()
+
+
+@pytest.mark.parametrize(
+    ("code", "raw_token_id"),
+    [(-(1 << 31), -1), (-3, -1), (0, -1), (0, 1)],
+)
+def test_remote_replay_failure_is_request_scoped(code, raw_token_id):
+    scheduler = _replay_scheduler()
+    _add_remote_request(scheduler, "remote", (frozenset({1, 3}),))
+    _add_plain_request(scheduler, "plain")
+    request, grammar = _add_remote_request(scheduler, "failing", (frozenset({1, 3}),))
+    notify = LwdC2eNotify(
+        hidden_num_elements=2,
+        top_id_ths=[[code], [0]],
+        num_accepted_tokens=[1, 1],
+        req_ids=["failing", "plain"],
+        finish_reasons=[LWD_NOT_FINISHED, LWD_NOT_FINISHED],
+        prefix_nonces=[0, 0],
+    )
+
+    outputs = _run_unembed(scheduler, notify, [[raw_token_id], [7]])
+
+    failed = outputs[0].outputs[0]
+    assert failed.request_id == "failing"
+    assert failed.new_token_ids == []
+    assert failed.finish_reason == FinishReason.ERROR
+    assert failed.error is not None and failed.error.code == "replay_error"
+    assert outputs[0].outputs[1].new_token_ids == [7]
+    assert grammar is not None and grammar.closed
+    assert request.is_finished()
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+
+
+def test_remote_replay_delivers_only_valid_prefix_before_error():
+    scheduler = _replay_scheduler()
+    request, grammar = _add_remote_request(
+        scheduler, "remote", (frozenset({1}), frozenset({2}))
+    )
+    notify = LwdC2eNotify(
+        hidden_num_elements=2,
+        top_id_ths=[[-1, -(1 << 31)]],
+        num_accepted_tokens=[2],
+        req_ids=["remote"],
+        finish_reasons=[LWD_NOT_FINISHED],
+    )
+
+    outputs = _run_unembed(scheduler, notify, [[-1, -1]])
+
+    output = outputs[0].outputs[0]
+    assert output.new_token_ids == [1]
+    assert output.error is not None and output.error.code == "replay_error"
+    assert list(request.output_token_ids)[:1] == [1]
+    assert grammar is not None and grammar.accepted == [1]
+
+
+def test_remote_replay_rejects_missing_matcher_and_local_rejection():
+    for allowed in (None, (frozenset({1}),)):
+        scheduler = _replay_scheduler()
+        _, grammar = _add_remote_request(scheduler, "remote", allowed)
+        if grammar is not None:
+            grammar.reject = True
+        notify = LwdC2eNotify(
+            hidden_num_elements=1,
+            top_id_ths=[[-1]],
+            num_accepted_tokens=[1],
+            req_ids=["remote"],
+            finish_reasons=[LWD_NOT_FINISHED],
+        )
+
+        outputs = _run_unembed(scheduler, notify, [[-1]])
+
+        output = outputs[0].outputs[0]
+        assert output.new_token_ids == []
+        assert output.error is not None and output.error.code == "replay_error"
+
+
+def test_stale_remote_generation_does_not_advance_matcher():
+    scheduler = _replay_scheduler()
+    request, grammar = _add_remote_request(
+        scheduler, "remote", (frozenset({1}),), nonce=7
+    )
+    notify = LwdC2eNotify(
+        hidden_num_elements=1,
+        top_id_ths=[[-1]],
+        num_accepted_tokens=[1],
+        req_ids=["remote"],
+        finish_reasons=[LWD_NOT_FINISHED],
+        prefix_nonces=[6],
+    )
+
+    outputs = _run_unembed(scheduler, notify, [[-1]])
+
+    assert outputs == {}
+    assert grammar is not None and grammar.accepted == []
+    assert not grammar.closed
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert grammar.closed
+
+
+def test_remote_replay_preserves_implicit_reasoning_transition(tokenizer):
+    manager = StructuredOutputManager(
+        VllmConfig(
+            model_config=ModelConfig(tokenizer=TOKENIZER),
+            device_config=DeviceConfig(device="cpu"),
+        )
+    )
+    manager.reasoner_cls = partial(MockEngineReasoner, marker=2)
+    request = Request(
+        request_id="remote-reasoning",
+        prompt_token_ids=[],
+        sampling_params=SamplingParams(
+            structured_outputs=StructuredOutputsParams(regex="[a-z]+")
+        ),
+        pooling_params=None,
+        reasoning_ended=False,
+    )
+    structured = request.structured_output_request
+    assert structured is not None
+    structured.wait_for_remote_grammar(30.0)
+    grammar = _ReplayGrammar((frozenset({2}), frozenset({4})))
+    structured.replay_grammar = grammar
+
+    first = manager.replay_token(request, raw_token_id=2, replay_code=0)
+    request.append_output_token_ids(first)
+    assert manager.accept_tokens(request, [first])
+    second = manager.replay_token(request, raw_token_id=-1, replay_code=-1)
+    request.append_output_token_ids(second)
+    assert manager.accept_tokens(request, [second])
+
+    assert (first, second) == (2, 4)
+    assert grammar.accepted == [2, 4]
+    assert structured.reasoning_ended is True
+    manager.clear_backend()

@@ -29,6 +29,16 @@ def test_rank_replay_uses_stable_token_id_order_for_equal_logits() -> None:
     assert select_token_batch(logits, [1, 0]) == [1, 1]
 
 
+def test_rank_replay_leaves_negative_ordinal_as_placeholder() -> None:
+    logits = torch.tensor([[3.0, 2.0, 1.0, 0.0]]).repeat(3, 1)
+
+    assert select_token_batch(logits, [-1, 0, torch.iinfo(torch.int32).min]) == [
+        -1,
+        0,
+        -1,
+    ]
+
+
 class _ReceiveEvent:
     def __init__(self) -> None:
         self.ready = False

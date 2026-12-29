@@ -30,8 +30,8 @@ deployment/feature_ctrl/control_plane 一字不许动，qos 例外是部署保�
 **既有实例字节不变（R2）；链路只加不减（R3）；新增形状按场景（R4**——edge_share 整对加
 且新链不许跨新旧实例，lwd_cluster 任意一侧加（共享云形态就是只加边、每条新链打向既有
 云），全联接由标准校验保证**）**。R2 没有豁免：`control_url_map` 已废弃，写出该字段会在解析时直接
-拒绝；新云的协调地址放在新云自己的 DP 块中，显式 `coord_url` 优先，否则由 `addr` 和
-`coord_port` 派生，不需要也不允许为扩容改动既有边实例。
+拒绝；新云的协调地址放在新云自己的 DP 块中，由该 DP 的 `addr` 和
+`coord_port` 组成，不需要也不允许为扩容改动既有边实例。
 
 **4. 同一份变更只处理一次（digest 记账）**
 以 canonical digest 记账：mtime 变了但内容语义没变（只改了注释），一条日志了事，不
@@ -68,8 +68,8 @@ SimpleQueue，控制面 IO 线程在下一拍排空建线——**建线动作不
 不拒——云起来后第一波 UP 帧的 UHC1 握手自然完成。
 
 **3. 探针目标注册（新连接的 URL 从哪来）**
-URL 来自新云自己的 DP 块：显式 `coord_url` 优先；未显式填写时，拓扑解析根据云 DP 的
-`addr + coord_port` 派生。没有协调端点的 DP 不注册探针目标。注册接口是
+URL 来自新云自己的 DP 块：按云 DP 的
+`addr + coord_port` 构造，没有其他来源。没有协调端点的 DP 不注册探针目标。注册接口是
 `register_connection(connection_id, url)`，目标粒度包含 edge/cloud/DP，不使用已废弃的边侧
 `control_url_map`。
 
@@ -144,7 +144,7 @@ lwd_cluster 边引擎和云引擎都开 watcher，各自收自己的增量（共
 自愈：3 次失败进 60 秒冷却，冷却完探一拍成功即恢复全员轮转；全员冷却才 fail-open。
 
 **4. 探针 URL 来自云 DP**
-同 edge_share 第 3 条：显式 `coord_url` 优先，否则由该 DP 的 `addr + coord_port` 派生；
+同 edge_share 第 3 条：由该 DP 的 `addr + coord_port` 构造；
 不使用边侧 map，也不借用边启动 URL。首次注册生效——同一增量重放不改写。
 
 **5. 部分死亡路由（2026-11-20，云停掉后请求不能一半失败）**

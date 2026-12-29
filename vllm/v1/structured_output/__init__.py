@@ -56,6 +56,7 @@ class StructuredOutputManager:
         # currently we support only one backend per engine
         # This is a known limitation
         self.backend_name: str | None = None
+        self._mixed_grammar_wait_timeout_s: float | None = None
         # We only store the class of the reasoner in the manager.
         # The parser instance is request-scoped because some reasoning parsers
         # depend on per-request chat-template kwargs.
@@ -94,9 +95,21 @@ class StructuredOutputManager:
             # of CPUs.
             max_workers = max(1, (multiprocessing.cpu_count() + 1) // 2)
             self.executor = ThreadPoolExecutor(max_workers=max_workers)
-            self.tokenizer = cached_tokenizer_from_config(
-                model_config=self.vllm_config.model_config
-            )
+            lwd_config = self.vllm_config.lwd_config
+            if (
+                lwd_config is not None
+                and lwd_config.role == "cloud"
+                and lwd_config.topology.feature_ctrl.mixed_structured_output
+            ):
+                from mixed_tokenizer.vllm_tokenizer import MixedVllmTokenizer
+
+                self.tokenizer = MixedVllmTokenizer.from_pretrained(
+                    self.vllm_config.model_config.tokenizer
+                )
+            else:
+                self.tokenizer = cached_tokenizer_from_config(
+                    model_config=self.vllm_config.model_config
+                )
             reasoning_parser_plugin = (
                 self.vllm_config.structured_outputs_config.reasoning_parser_plugin
             )
@@ -114,6 +127,25 @@ class StructuredOutputManager:
         self.enable_in_reasoning = (
             self.vllm_config.structured_outputs_config.enable_in_reasoning
         )
+
+    @property
+    def locked_backend(self) -> str | None:
+        return self.backend_name
+
+    @property
+    def use_xgrammar_apply(self) -> bool:
+        return not getattr(self.backend, "_mixed_byte_mode", False)
+
+    @staticmethod
+    def _grammar_for_request(
+        request: "Request",
+    ) -> StructuredOutputGrammar | Exception | None:
+        structured = request.structured_output_request
+        if structured is None:
+            return None
+        if structured.uses_remote_grammar:
+            return structured.replay_grammar
+        return structured.grammar
 
     def _get_reasoner(self, request: "Request") -> "ReasoningParser | None":
         structured_req = request.structured_output_request
@@ -144,7 +176,8 @@ class StructuredOutputManager:
             raise VLLMValidationError(
                 "Structured output processing only supports one backend per engine. "
                 f"The engine is already using '{self.backend_name}', but this "
-                f"request resolved to '{request_backend}'. Configure "
+                f"request resolved to '{request_backend}'. "
+                f"locked_backend={self.backend_name}. Configure "
                 "`structured_outputs_config.backend` explicitly or use schemas "
                 "supported by the initialized backend."
             )
@@ -191,6 +224,19 @@ class StructuredOutputManager:
                     f"Unsupported structured output backend: {request_backend}"
                 )
             self.backend_name = request_backend
+            logger.info("Structured output backend selected: %s", request_backend)
+
+        if structured_outputs.serialized_grammar_handle is not None:
+            if self._mixed_grammar_wait_timeout_s is None:
+                lwd_config = self.vllm_config.lwd_config
+                self._mixed_grammar_wait_timeout_s = (
+                    30.0
+                    if lwd_config is None
+                    else lwd_config.topology.feature_ctrl.mixed_grammar_wait_timeout_s
+                )
+            request.structured_output_request.arm_grammar_wait_deadline(
+                self._mixed_grammar_wait_timeout_s
+            )
 
         grammar: Future[StructuredOutputGrammar] | StructuredOutputGrammar
         if self._use_async_grammar_compilation:
@@ -270,7 +316,7 @@ class StructuredOutputManager:
             masked: tuple[int, ...] = ()
             reasoner = self._get_reasoner(request)
             if isinstance(reasoner, ParserEngineReasoningAdapter):
-                grammar = structured_req.grammar
+                grammar = self._grammar_for_request(request)
                 assert isinstance(grammar, StructuredOutputGrammar)
                 masked = tuple(
                     token_id
@@ -372,7 +418,7 @@ class StructuredOutputManager:
         structured_req = request.structured_output_request
         if TYPE_CHECKING:
             assert structured_req is not None
-        grammar = structured_req.grammar
+        grammar = self._grammar_for_request(request)
         if TYPE_CHECKING:
             assert isinstance(grammar, StructuredOutputGrammar)
         prefix = spec_tokens[:grammar_start]
@@ -395,15 +441,32 @@ class StructuredOutputManager:
         mask_stride = max_num_spec_tokens + (0 if is_diffusion else 1)
 
         if self._grammar_bitmask is None:
-            assert self.backend is not None
             max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
+            remote_replay = any(
+                request.structured_output_request is not None
+                and request.structured_output_request.uses_remote_grammar
+                for request_id in structured_output_request_ids
+                if (request := requests[request_id]) is not None
+            )
 
             # Allocate a bitmask for each token needing to be checked:
             # one for each speculative position, and one more for the
             # bonus token / non-speculative token.
-            self._grammar_bitmask = self.backend.allocate_token_bitmask(
-                max_batch_size * (1 + max_num_spec_tokens)
-            )
+            if remote_replay:
+                vocab_size = self.vllm_config.model_config.get_vocab_size()
+                self._grammar_bitmask = torch.full(
+                    (
+                        max_batch_size * (1 + max_num_spec_tokens),
+                        (vocab_size + 31) // 32,
+                    ),
+                    -1,
+                    dtype=torch.int32,
+                )
+            else:
+                assert self.backend is not None
+                self._grammar_bitmask = self.backend.allocate_token_bitmask(
+                    max_batch_size * (1 + max_num_spec_tokens)
+                )
 
         # Generate a batched bitmask for all structured output requests.
         # When speculative decoding is enabled, we need to include multiple
@@ -424,7 +487,7 @@ class StructuredOutputManager:
                 structured_output_request = request.structured_output_request
                 if TYPE_CHECKING:
                     assert structured_output_request is not None
-                grammar = structured_output_request.grammar
+                grammar = self._grammar_for_request(request)
                 if TYPE_CHECKING:
                     assert isinstance(grammar, StructuredOutputGrammar)
 
@@ -455,7 +518,7 @@ class StructuredOutputManager:
 
                 if TYPE_CHECKING:
                     assert structured_output_request is not None
-                grammar = structured_output_request.grammar
+                grammar = self._grammar_for_request(request)
                 if TYPE_CHECKING:
                     assert isinstance(grammar, StructuredOutputGrammar)
 
@@ -530,6 +593,30 @@ class StructuredOutputManager:
         # and deserialization when sending this to the GPU workers.
         return bitmask_tensor.numpy()
 
+    def replay_token(
+        self, request: "Request", raw_token_id: int, replay_code: int
+    ) -> int:
+        """Recover one cloud token without consulting edge logits ordering."""
+        structured = request.structured_output_request
+        if structured is None or not structured.uses_remote_grammar:
+            raise ValueError("replay requires a remote structured output request")
+        if structured.replay_grammar is None:
+            raise ValueError("remote replay grammar is not available")
+        bitmask = self.grammar_bitmask(
+            {request.request_id: request},
+            [request.request_id],
+            {},
+        )
+        assert bitmask is not None
+        from vllm.v1.lwd_control.lwd_mixed.lwd_replay import decode_replay_code
+
+        return decode_replay_code(
+            bitmask,
+            raw_token_id=raw_token_id,
+            replay_code=replay_code,
+            vocab_size=self.vllm_config.model_config.get_vocab_size(),
+        )
+
     def accept_tokens(self, request: "Request", new_token_ids: list[int]) -> bool:
         """Advance grammar with accepted tokens. Returns False on rejection."""
         if not request.use_structured_output or not new_token_ids:
@@ -538,7 +625,7 @@ class StructuredOutputManager:
         structured_req = request.structured_output_request
         if TYPE_CHECKING:
             assert structured_req is not None
-        grammar = structured_req.grammar
+        grammar = self._grammar_for_request(request)
         if TYPE_CHECKING:
             assert isinstance(grammar, StructuredOutputGrammar)
 

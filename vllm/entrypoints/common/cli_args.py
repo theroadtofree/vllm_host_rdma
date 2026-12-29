@@ -500,6 +500,43 @@ def validate_grpc_port_arg(args: argparse.Namespace) -> None:
         raise ValueError("--grpc-port must differ from --port when HTTP uses TCP")
 
 
+def validate_lwd_coord_ports_arg(args: argparse.Namespace) -> None:
+    raw = getattr(args, "lwd_coord_ports", None)
+    if raw is None:
+        return
+    from vllm.config.lwd import resolve_lwd_config
+    from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_identity import (
+        parse_lwd_coord_ports,
+        validate_lwd_coord_port_coverage,
+    )
+
+    coord_ports = parse_lwd_coord_ports(raw)
+    assert coord_ports is not None
+    config = resolve_lwd_config(getattr(args, "additional_config", None))
+    if config is None:
+        raise ValueError("[LWD] --lwd-coord-ports requires lwd_config")
+    local_size = args.data_parallel_size_local or args.data_parallel_size
+    start = args.data_parallel_start_rank
+    if start is None:
+        start = args.data_parallel_rank
+    if start is None:
+        start = (args.node_rank or 0) * local_size
+    local_indices = tuple(range(start, start + local_size))
+    if args.data_parallel_rank is not None and local_size == 1:
+        validate_lwd_coord_port_coverage(
+            config, coord_ports, tuple(sorted(coord_ports))
+        )
+        if args.data_parallel_rank not in coord_ports or any(
+            not 0 <= index < args.data_parallel_size for index in coord_ports
+        ):
+            raise ValueError(
+                "[LWD] --lwd-coord-ports must contain the current DP and "
+                "stay within data_parallel_size"
+            )
+        return
+    validate_lwd_coord_port_coverage(config, coord_ports, local_indices)
+
+
 def validate_parsed_serve_args(args: argparse.Namespace):
     """Quick checks for model serve args that raise prior to loading."""
     # `vllm launch <component>` builds its parser with make_arg_parser too (see
@@ -519,6 +556,7 @@ def validate_parsed_serve_args(args: argparse.Namespace):
         )
 
     validate_grpc_port_arg(args)
+    validate_lwd_coord_ports_arg(args)
 
     # Enable auto tool needs a tool call parser to be valid
     if args.enable_auto_tool_choice and not args.tool_call_parser:

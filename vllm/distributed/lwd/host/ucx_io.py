@@ -60,7 +60,12 @@ from vllm.v1.lwd_comm.data_comm.ucx_channel import (
 from vllm.v1.lwd_comm.data_comm.ucx_port import LwdUcxTransportPort, open_transport
 from vllm.v1.lwd_observability import lwd_observability
 
-from ..lwd_types import LwdChannelType, LwdLinkError
+from ..lwd_types import (
+    LwdChannelType,
+    LwdLinkError,
+    LwdSeqnoDiscarded,
+    LwdSeqnoError,
+)
 
 # Blocks per channel moved to the topology yaml:
 # ``deployment.data_plane_host.up_buffer_count`` / ``down_buffer_count``
@@ -74,6 +79,8 @@ _HS_TIMEOUT_S = 600.0
 # Poll tick of the submit-time reconnect wait (hot path cost when healthy:
 # one attribute read; only a broken link ever enters the loop).
 _RECONNECT_POLL_S = 0.05
+_RECV_RETRY_MIN_S = 0.01
+_RECV_RETRY_MAX_S = 0.5
 
 
 # Reserved tag for frames without a seqno (production request streams all
@@ -122,6 +129,10 @@ class LwdBaseUcxChannelIoConfig:
     (the shared code constant ``LWD_SUBMIT_WAIT_READY_S`` flows in from the
     channel wiring; identical on both peers by construction); beyond it the
     submit proceeds and fails fast like any broken-link op."""
+    recv_pairing_timeout_s: float = 60.0
+    """Bounded posted-receive wait, independent of peer liveness."""
+    seqno_gap_timeout_s: float = 5.0
+    """Grace for reordering before a later early frame shortens that wait."""
 
 
 class LwdBaseUcxChannelIo:
@@ -230,11 +241,37 @@ class LwdBaseUcxChannelIo:
         # allocates its own memory/MR).
         self._sq: queue.Queue[tuple | None] = queue.Queue()
         self._send_thread: threading.Thread | None = None
+        self._budget_lock = threading.Lock()
+        self._snapshot_epoch = 0
+        self._snapshot_batches = 0
+        self._snapshot_bytes = 0
+        self._send_tombstones: set[int] = set()
+        self._send_active: dict[int, int] = {}
+        self._recv_pairing_timeout_s = config.recv_pairing_timeout_s
+        self._seqno_gap_timeout_s = config.seqno_gap_timeout_s
+        self._recv_cond = threading.Condition()
+        self._recv_deadlines: dict[int, tuple[float, int, int]] = {}
+        self._recv_gap_evidence: dict[int, tuple[int, float, int]] = {}
+        self._recv_watchdog: threading.Thread | None = None
+        self._broken_callbacks: list[Callable[[BaseException], None]] = []
         if config.op == "send":
             self._send_thread = threading.Thread(
                 target=self._sender_loop, name=f"lwd-ucx-send-{self.tag}", daemon=True
             )
             self._send_thread.start()
+        else:
+            self._recv_watchdog = threading.Thread(
+                target=self._recv_watchdog_loop,
+                name=f"lwd-ucx-recv-timeout-{self.tag}",
+                daemon=True,
+            )
+            self._recv_watchdog.start()
+        on_broken = getattr(self._ch, "on_broken", None)
+        if on_broken is not None:
+            on_broken(self._on_transport_broken)
+        on_early = getattr(self._ch, "on_early", None)
+        if config.op == "recv" and on_early is not None:
+            on_early(self._on_early_frame)
         # skip arming (only meaningful on the recv side)
         self._skip_armed: set[int] = set()
         self._skip_peer_session: int | None = getattr(self._ch, "peer_session", None)
@@ -306,6 +343,191 @@ class LwdBaseUcxChannelIo:
         never resolves and nobody errors). Submitters must fail fast."""
         return self._stopped
 
+    def reserve_snapshot(self, tensor: Any, aux_tensor: Any) -> tuple[int, int]:
+        """Attach the current epoch and retain usage accounting without a quota."""
+        size = self._frame_nbytes(tensor, aux_tensor)
+        with self._budget_lock:
+            if self._stopped:
+                raise RuntimeError(f"{self.tag}: host IO is shut down")
+            self._snapshot_batches += 1
+            self._snapshot_bytes += size
+            return self._snapshot_epoch, size
+
+    def release_snapshot(self, size: int) -> None:
+        with self._budget_lock:
+            if self._snapshot_batches == 0:
+                return
+            self._snapshot_batches -= 1
+            self._snapshot_bytes = max(0, self._snapshot_bytes - size)
+
+    def _discard_queued_snapshots(self) -> None:
+        discarded: list[tuple] = []
+        while True:
+            try:
+                task = self._sq.get_nowait()
+            except queue.Empty:
+                break
+            if task is None:
+                self._sq.put(None)
+                break
+            discarded.append(task)
+        for seqno, _tensor, _aux, future, epoch, size, _transport_epoch in discarded:
+            if seqno is not None:
+                with self._budget_lock:
+                    if self._send_active.get(seqno) == epoch:
+                        self._send_active.pop(seqno, None)
+            self.release_snapshot(size)
+            future._finalize(
+                error=LwdSeqnoDiscarded(f"{self.tag}: old epoch discarded")
+            )
+
+    def advance_snapshot_epoch(self) -> None:
+        with self._budget_lock:
+            self._snapshot_epoch += 1
+            self._send_tombstones.clear()
+        self._discard_queued_snapshots()
+        with self._recv_cond:
+            self._recv_gap_evidence.clear()
+            self._recv_cond.notify_all()
+
+    def on_broken(self, callback: Callable[[BaseException], None]) -> None:
+        self._broken_callbacks.append(callback)
+
+    def _on_early_frame(self, tag: int, epoch: int) -> None:
+        updated = False
+        with self._recv_cond:
+            for op_id, (
+                _deadline,
+                expected_tag,
+                _attempts,
+            ) in self._recv_deadlines.items():
+                if expected_tag >= tag:
+                    continue
+                previous = self._recv_gap_evidence.get(op_id)
+                if previous is not None and previous[0] == epoch:
+                    continue
+                self._recv_gap_evidence[op_id] = (epoch, time.monotonic(), tag)
+                updated = True
+            if updated:
+                self._recv_cond.notify_all()
+
+    def _on_transport_broken(self, error: BaseException) -> None:
+        self.advance_snapshot_epoch()
+        with self._recv_cond:
+            self._recv_deadlines.clear()
+            self._recv_cond.notify_all()
+        for callback in tuple(self._broken_callbacks):
+            try:
+                callback(error)
+            except Exception:
+                lwd_logger.exception("[LWD] %s broken callback failed", self.tag)
+
+    def _recv_watchdog_loop(self) -> None:
+        while not self._stopped:
+            with self._recv_cond:
+                if not self._recv_deadlines:
+                    self._recv_cond.wait(timeout=0.5)
+                    continue
+                now = time.monotonic()
+                current_epoch = getattr(self._ch, "epoch", self._snapshot_epoch)
+
+                def effective_deadline(
+                    item: tuple[int, tuple[float, int, int]],
+                    current_epoch: int = current_epoch,
+                ) -> float:
+                    op_id, (pairing_deadline, _tag, _attempts) = item
+                    evidence = self._recv_gap_evidence.get(op_id)
+                    if evidence is not None and evidence[0] == current_epoch:
+                        return min(
+                            pairing_deadline,
+                            evidence[1] + self._seqno_gap_timeout_s,
+                        )
+                    return pairing_deadline
+
+                op_id, (deadline, tag, attempts) = min(
+                    self._recv_deadlines.items(), key=effective_deadline
+                )
+                deadline = effective_deadline((op_id, (deadline, tag, attempts)))
+                if deadline > now:
+                    self._recv_cond.wait(timeout=min(0.5, deadline - now))
+                    continue
+                evidence = self._recv_gap_evidence.get(op_id)
+                gap_confirmed = (
+                    evidence is not None
+                    and evidence[0] == current_epoch
+                    and evidence[1] + self._seqno_gap_timeout_s <= now
+                )
+                if gap_confirmed:
+                    lwd_logger.warning(
+                        "[LWD] %s data gap confirmed: seqno=%d later_seqno=%d "
+                        "epoch=%d grace=%.1fs; discarding",
+                        self.tag,
+                        tag,
+                        evidence[2],
+                        current_epoch,
+                        self._seqno_gap_timeout_s,
+                    )
+                attempts += 1
+                # Reserve this attempt while the ring write runs outside the
+                # lock. Completion can still disarm the op concurrently.
+                reserved = (now + _RECV_RETRY_MAX_S, tag, attempts)
+                self._recv_deadlines[op_id] = reserved
+            discard = getattr(self._ch, "discard_recv", None)
+            if discard is None:
+                with self._recv_cond:
+                    if self._recv_deadlines.get(op_id) == reserved:
+                        self._recv_deadlines.pop(op_id, None)
+                        self._recv_gap_evidence.pop(op_id, None)
+                self._ch.fail(RuntimeError(f"{self.tag}: recv timeout unsupported"))
+                continue
+            with self._budget_lock:
+                epoch = self._snapshot_epoch
+            try:
+                discard(tag, op_id, epoch=epoch)
+            except Exception as exc:  # noqa: BLE001
+                # A full/broken shm ring is a local transient, not proof that
+                # the network link is broken. Keep this op armed with bounded
+                # backoff; never kill the watchdog or force a reconnect here.
+                delay = min(
+                    _RECV_RETRY_MAX_S, _RECV_RETRY_MIN_S * (1 << min(attempts - 1, 20))
+                )
+                with self._recv_cond:
+                    if self._recv_deadlines.get(op_id) == reserved:
+                        self._recv_deadlines[op_id] = (
+                            time.monotonic() + delay,
+                            tag,
+                            attempts,
+                        )
+                        self._recv_cond.notify_all()
+                if attempts == 1 or attempts % 16 == 0:
+                    lwd_logger.warning(
+                        "[LWD] %s recv discard seqno=%s attempt=%d failed: %r; "
+                        "retrying",
+                        self.tag,
+                        tag,
+                        attempts,
+                        exc,
+                    )
+            else:
+                with self._recv_cond:
+                    if self._recv_deadlines.get(op_id) == reserved:
+                        self._recv_deadlines.pop(op_id, None)
+                        self._recv_gap_evidence.pop(op_id, None)
+
+    def _arm_recv_timeout(self, tag: int, op: Any) -> None:
+        with self._recv_cond:
+            self._recv_deadlines[op.op_id] = (
+                time.monotonic() + self._recv_pairing_timeout_s,
+                tag,
+                0,
+            )
+            self._recv_cond.notify_all()
+
+    def _disarm_recv_timeout(self, op: Any) -> None:
+        with self._recv_cond:
+            self._recv_deadlines.pop(op.op_id, None)
+            self._recv_gap_evidence.pop(op.op_id, None)
+
     def submit_send(
         self,
         seqno: int | None,
@@ -327,6 +549,10 @@ class LwdBaseUcxChannelIo:
         # Absorb the reconnect window (peer restart / network break): a
         # send landing inside the gap would fail its op fail-fast.
         self._wait_reconnect_window()
+        # Snapshot epochs belong to the upper-layer queue and may advance
+        # without a transport break. Capture the transport generation too;
+        # the channel validates it again at the real UCX commit point.
+        transport_epoch = getattr(self._ch, "epoch", req.snapshot_epoch)
         # The caller enqueues the snapshot clone asynchronously on the
         # producer stream, while the sender thread D2Hs on this channel
         # stream. Order the D2H after that producer work or it can read
@@ -343,7 +569,27 @@ class LwdBaseUcxChannelIo:
                 (self._nbytes(aux_tensor) if aux_tensor is not None else 0),
                 self._sq.qsize(),
             )
-        self._sq.put((seqno, tensor, aux_tensor, future))
+        # Serialize the final admission check with shutdown's sentinel. A task
+        # admitted after the sender exits would never release its snapshot or
+        # finalize its future.
+        with self._budget_lock:
+            if self._stopped:
+                raise RuntimeError(f"{self.tag}: host IO is shut down")
+            if req.snapshot_epoch != self._snapshot_epoch:
+                raise LwdSeqnoDiscarded(f"{self.tag}: stale snapshot epoch")
+            if seqno is not None:
+                self._send_active[seqno] = req.snapshot_epoch
+            self._sq.put(
+                (
+                    seqno,
+                    tensor,
+                    aux_tensor,
+                    future,
+                    req.snapshot_epoch,
+                    req.snapshot_bytes,
+                    transport_epoch,
+                )
+            )
 
     def submit_recv(
         self,
@@ -377,9 +623,10 @@ class LwdBaseUcxChannelIo:
                 else 0,  # symbolic-meta-ok: log-only size
                 req.stage_segments is not None,
             )
-        self._ch.recv(
+        op = self._ch.recv(
             tag, cb=self._recv_cb(buffer, aux_buffer, future, req, post_h2d, wire_event)
         )
+        self._arm_recv_timeout(tag, op)
 
     def _sync_skip_peer_session(self) -> None:
         """Drop old-session dedup entries; caller holds ``_skip_lock``."""
@@ -409,14 +656,24 @@ class LwdBaseUcxChannelIo:
             if seqno in self._skip_armed:
                 return
             self._skip_armed.add(seqno)
-        # daemon mode goes through recv_discard (occupies no recv block,
-        # produces no completion); embedded falls back to the generic path
-        # (a cb that discards).
-        discard = getattr(self._ch, "recv_discard", None)
-        if discard is not None:
-            discard(seqno)
+        add_tombstone = getattr(self._ch, "add_recv_tombstone", None)
+        if add_tombstone is not None:
+            with self._budget_lock:
+                epoch = self._snapshot_epoch
+            add_tombstone(seqno, epoch=epoch)
         else:
-            self._ch.recv(seqno, cb=lambda op: None)
+            # Daemon fallback retains its existing discard-receive protocol.
+            discard = getattr(self._ch, "recv_discard", None)
+            if discard is not None:
+                discard(seqno)
+            else:
+                self._ch.recv(seqno, cb=lambda op: None)
+        # The skipped frame may have been dropped before its normal doorbell
+        # ACK was sent.  Release the sender's slot lease explicitly; otherwise
+        # its next frame on that slot waits forever.
+        ack_skipped = getattr(self._ch, "ack_recv_skipped", None)
+        if ack_skipped is not None:
+            ack_skipped(seqno)
 
     def wait_ready(self, timeout: float | None = None) -> bool:
         return self._ch.wait_ready(timeout=timeout)
@@ -427,11 +684,38 @@ class LwdBaseUcxChannelIo:
             self._skip_armed.clear()
             self._skip_peer_session = getattr(self._ch, "peer_session", None)
 
+    def discard_send(self, seqno: int) -> None:
+        with self._budget_lock:
+            self._send_tombstones.add(seqno)
+            active = seqno in self._send_active
+            epoch = self._snapshot_epoch
+        if not active:
+            self._retire_send_tombstone(seqno, epoch)
+
+    def _retire_send_tombstone(self, seqno: int | None, epoch: int) -> None:
+        if seqno is None:
+            return
+        with self._budget_lock:
+            if self._send_active.get(seqno) == epoch:
+                self._send_active.pop(seqno, None)
+        retire = getattr(self._ch, "retire_recv_tombstone", None)
+        if retire is None:
+            return
+        try:
+            retire(seqno, epoch)
+        except Exception:
+            # A missing notice is safe: the peer keeps the tombstone until reset.
+            lwd_logger.exception("[LWD] %s failed to retire seqno=%s", self.tag, seqno)
+
+    def reset_epoch(self, reason: str) -> None:
+        self.advance_snapshot_epoch()
+        self._ch.fail(reason)
+
     def force_teardown(self, reason: str) -> None:
         """Fail the current link and let the transport supervisor rebuild it."""
         with self._skip_lock:
             self._skip_armed.clear()
-        self._ch.fail(reason)
+        self.reset_epoch(reason)
 
     def on_peer_restart(self, cb: Callable[[], None]) -> None:
         """Register the peer-restart hook (fires on the transport IO thread
@@ -452,9 +736,14 @@ class LwdBaseUcxChannelIo:
         register(on_restart)
 
     def shutdown(self, timeout: float = 2.0) -> None:
-        self._stopped = True
+        with self._budget_lock:
+            if not self._stopped:
+                self._stopped = True
+                if self._send_thread is not None:
+                    self._sq.put(None)
+        with self._recv_cond:
+            self._recv_cond.notify_all()
         if self._send_thread is not None:
-            self._sq.put(None)
             self._send_thread.join(timeout=timeout)
         # The channel close MUST run even when the sender thread missed the
         # join budget: close() unregisters the serve channel from the
@@ -492,9 +781,23 @@ class LwdBaseUcxChannelIo:
                 continue
             if task is None:
                 break
-            seqno, tensor, aux_tensor, future = task
+            seqno, tensor, aux_tensor, future, epoch, size, transport_epoch = task
+            posted = False
             try:
-                self._do_send(seqno, tensor, aux_tensor, future)
+                with self._budget_lock:
+                    stale = epoch != self._snapshot_epoch or (
+                        seqno is not None and seqno in self._send_tombstones
+                    )
+                if stale:
+                    future._finalize(
+                        error=LwdSeqnoDiscarded(
+                            f"{self.tag}: send seqno={seqno} discarded"
+                        )
+                    )
+                    continue
+                posted = self._do_send(
+                    seqno, tensor, aux_tensor, future, epoch, transport_epoch
+                )
             except Exception as exc:  # noqa: BLE001
                 lwd_logger.exception(
                     "[ucx-trace] %s SEND_FAILED seqno=%s err=%r", self.tag, seqno, exc
@@ -502,6 +805,9 @@ class LwdBaseUcxChannelIo:
                 with contextlib.suppress(Exception):
                     future._finalize(error=exc)
             finally:
+                if not posted:
+                    self._retire_send_tombstone(seqno, epoch)
+                self.release_snapshot(size)
                 if lwd_observability.enabled:
                     lwd_observability.heartbeat(
                         "ucx_sender",
@@ -510,8 +816,14 @@ class LwdBaseUcxChannelIo:
                     )
 
     def _do_send(
-        self, seqno: int | None, tensor: Any, aux_tensor: Any, future: Any
-    ) -> None:
+        self,
+        seqno: int | None,
+        tensor: Any,
+        aux_tensor: Any,
+        future: Any,
+        epoch: int,
+        transport_epoch: int,
+    ) -> bool:
         payload_bytes = self._nbytes(tensor)
         aux_bytes = self._nbytes(aux_tensor) if aux_tensor is not None else 0
         total = payload_bytes + aux_bytes
@@ -526,6 +838,11 @@ class LwdBaseUcxChannelIo:
         stg = self._ch.acquire_staging()
         sent = False
         try:
+            with self._budget_lock:
+                if epoch != self._snapshot_epoch or (
+                    seqno is not None and seqno in self._send_tombstones
+                ):
+                    raise LwdSeqnoDiscarded(f"{self.tag}: stale send seqno={seqno}")
             tag = seqno if seqno is not None else _NO_SEQNO_TAG
             t0 = time.monotonic()
             with torch.inference_mode(), self._stream:
@@ -553,15 +870,21 @@ class LwdBaseUcxChannelIo:
             future._bind(handles=[], done_event=event)
             future._mark_posted()
             self._ch.send(
-                tag, stg.addr, total, ref=stg, cb=self._send_done(event, stg, future)
+                tag,
+                stg.addr,
+                total,
+                ref=stg,
+                cb=self._send_done(event, stg, future, epoch),
+                epoch=transport_epoch,
             )
             sent = True
         finally:
             if not sent:
                 self._ch.release_staging(stg)
+        return sent
 
     def _send_done(
-        self, event: LwdHostDoneEvent, stg: Any, future: Any
+        self, event: LwdHostDoneEvent, stg: Any, future: Any, epoch: int
     ) -> Callable[[Any], None]:
         def cb(op) -> None:  # noqa: ANN001 - LwdUcxOp (lib IO thread)
             if lwd_observability.enabled:
@@ -581,16 +904,32 @@ class LwdBaseUcxChannelIo:
                 )
             # op completion = data handed over: return the staging block
             # to the library pool.
-            self._ch.release_staging(stg)
-            event.set()
-            if op.error is not None:
-                with contextlib.suppress(Exception):
-                    # Transport op errors are link-class: the consumers
-                    # classify LwdLinkError as transient (peer restart /
-                    # network outage) instead of a permanent failure.
-                    future._finalize(
-                        error=LwdLinkError(f"{self.tag} send failed: {op.error!r}")
-                    )
+            try:
+                self._ch.release_staging(stg)
+                self._retire_send_tombstone(op.tag, epoch)
+                if op.cancelled:
+                    with contextlib.suppress(Exception):
+                        future._finalize(
+                            error=LwdSeqnoDiscarded(
+                                f"{self.tag} send seqno={op.tag} discarded: "
+                                f"{op.error!r}"
+                            )
+                        )
+                elif op.error is not None:
+                    with contextlib.suppress(Exception):
+                        error_type = (
+                            LwdLinkError
+                            if getattr(op, "link_broken", False)
+                            else LwdSeqnoError
+                        )
+                        future._finalize(
+                            error=error_type(f"{self.tag} send failed: {op.error!r}")
+                        )
+                else:
+                    future._finalize()
+            finally:
+                # Publish completion only after the terminal state is fixed.
+                event.set()
 
         return cb
 
@@ -617,6 +956,12 @@ class LwdBaseUcxChannelIo:
         def cb(op) -> None:  # noqa: ANN001 - LwdUcxOp (lib IO thread)
             if wire_event is not None:
                 wire_event.set()
+            self._disarm_recv_timeout(op)
+            if op.cancelled:
+                future._finalize(
+                    error=LwdSeqnoDiscarded(f"{tag_str} recv seqno={op.tag} discarded")
+                )
+                return
             if self._device_index is not None:
                 torch.accelerator.set_device_index(self._device_index)
             if lwd_observability.enabled:
@@ -636,11 +981,13 @@ class LwdBaseUcxChannelIo:
                 )
             if op.error is not None:
                 with contextlib.suppress(Exception):
-                    # Transport op errors are link-class: the consumers
-                    # classify LwdLinkError as transient (peer restart /
-                    # network outage) instead of a permanent failure.
+                    error_type = (
+                        LwdLinkError
+                        if getattr(op, "link_broken", False)
+                        else LwdSeqnoError
+                    )
                     future._finalize(
-                        error=LwdLinkError(f"{tag_str} recv failed: {op.error!r}")
+                        error=error_type(f"{tag_str} recv failed: {op.error!r}")
                     )
                 return
             data = op.data

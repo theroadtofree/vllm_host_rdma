@@ -45,7 +45,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdRangeNotify,
     LwdRequestNotify,
 )
-from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
 from vllm.v1.request import RequestStatus
 
 
@@ -151,6 +150,13 @@ def _scheduler(request: _Request) -> LwdCloudScheduler:
         parallel_config=SimpleNamespace(data_parallel_index=0),
     )
     return scheduler
+
+
+def _lwd_test_carrier(
+    request_id: str = "p",
+) -> tuple[torch.Tensor, list[str], int, int]:
+    """Minimal harvested DOWN carrier for one request."""
+    return torch.tensor([0, 0, 1], dtype=torch.int32), [request_id], 1, 0
 
 
 def test_decode_requests_include_all_native_waiting_queues() -> None:
@@ -1005,21 +1011,67 @@ def test_update_c2e_preserves_nonce_after_finish_and_abort(
     ) -> dict[int, SimpleNamespace]:
         self.requests.clear()
         output = SimpleNamespace(
-            request_id="p", finish_reason=finish_code, new_token_ids=[]
+            request_id="p",
+            finish_reason=finish_code,
+            new_token_ids=[],
+            error=None,
         )
         return {0: SimpleNamespace(finished_requests={"p"}, outputs=[output])}
 
     monkeypatch.setattr(AsyncScheduler, "update_from_output", finish_and_delete)
-    monkeypatch.setattr(LwdControlDiag, "disable_down_enabled", lambda: True)
-    monkeypatch.setattr(LwdControlDiag, "disable_down_rows", lambda outputs: {"p": []})
 
     scheduler.update_from_output(
-        SchedulerOutput.make_empty(), SimpleNamespace(lwd_down_carriers=None)
+        SchedulerOutput.make_empty(),
+        SimpleNamespace(lwd_down_carriers=[_lwd_test_carrier()]),
     )
 
     assert scheduler.requests == {}
     assert scheduler.pending_c2e[0].prefix_nonces == [nonce]
     assert scheduler.pending_c2e[0].finish_reasons == [finish_code]
+    assert scheduler.pending_c2e[0].error_codes == [""]
+    assert scheduler.pending_c2e[0].error_messages == [""]
+
+
+def test_update_c2e_carries_request_error_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cloud-side RequestError must reach the edge with its code and
+    message: the finish code alone would leave the client with a bare
+    internal-error abort."""
+    from vllm.outputs import RequestError
+    from vllm.v1.engine import FinishReason
+
+    request = _request()
+    scheduler = _scheduler(request)
+    scheduler.pending_c2e = []
+    scheduler._lwd_diag = SimpleNamespace(observe_spec_acceptance=Mock())
+
+    def finish_with_error(
+        self, scheduler_output: object, model_runner_output: object
+    ) -> dict[int, SimpleNamespace]:
+        self.requests.clear()
+        output = SimpleNamespace(
+            request_id="p",
+            finish_reason=int(FinishReason.ERROR),
+            new_token_ids=[],
+            error=RequestError(
+                code="validation_error",
+                message="Invalid structured outputs: bad grammar",
+            ),
+        )
+        return {0: SimpleNamespace(finished_requests={"p"}, outputs=[output])}
+
+    monkeypatch.setattr(AsyncScheduler, "update_from_output", finish_with_error)
+
+    scheduler.update_from_output(
+        SchedulerOutput.make_empty(),
+        SimpleNamespace(lwd_down_carriers=[_lwd_test_carrier()]),
+    )
+
+    notify = scheduler.pending_c2e[0]
+    assert notify.finish_reasons == [int(FinishReason.ERROR)]
+    assert notify.error_codes == ["validation_error"]
+    assert notify.error_messages == ["Invalid structured outputs: bad grammar"]
 
 
 def test_visible_set_releases_only_successful_prefix_allocation(

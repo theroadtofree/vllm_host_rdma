@@ -4,7 +4,7 @@
 import asyncio
 import threading
 import time
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -18,6 +18,9 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_probe import (
     LwdEdgeProbeManager,
     LwdProbeSubmission,
 )
+from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_scheduler import (
+    LwdEdgeScheduler,
+)
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_gateway_activation import (
     LwdGatewayActivationManager,
 )
@@ -28,13 +31,19 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_probe_runtime import (
     LwdProbeRuntime,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import LwdPrefixManifest, LwdProbeResult
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_connection_pool import (
+    LwdOnDemandConnectionPool,
+)
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_protocol import (
+    LwdCloudMembership,
+    LwdConnectionKey,
+)
 
 
 def _connection(edge_id: int, cloud_id: int, dp_idx: int) -> SimpleNamespace:
     return SimpleNamespace(
         connection_id=LwdConnectionId(edge_id, cloud_id, dp_idx),
         cloud=SimpleNamespace(
-            coord_url=f"http://cloud{cloud_id}:{8100 + dp_idx}",
             coord_port=8100 + dp_idx,
             addr=f"cloud{cloud_id}",
         ),
@@ -54,7 +63,10 @@ def _config(prefix_enabled: bool) -> SimpleNamespace:
                 tenant_key_file=None,
                 source_ip=None,
             ),
-            topology=SimpleNamespace(deployment=SimpleNamespace(scene="lwd_cluster")),
+            topology=SimpleNamespace(
+                deployment=SimpleNamespace(scene="lwd_cluster"),
+                dynamic_membership=False,
+            ),
             instance_id=0,
         ),
         cache_config=SimpleNamespace(
@@ -74,6 +86,7 @@ def _request() -> SimpleNamespace:
         num_prompt_tokens=16,
         sampling_params=SimpleNamespace(max_tokens=32),
         mm_features=[],
+        lwd_api_key="request-key",
     )
 
 
@@ -102,6 +115,7 @@ class _Client:
     async def probe(
         self, _session: object, request_id: str, _prompt: list[int], **kwargs
     ):
+        self.activity["probe_api_key"] = kwargs["api_key"]
         self.calls.append((self.target.cloud_id, self.target.dp_idx))
         self.activity["active"] += 1
         self.activity["max_active"] = max(
@@ -125,6 +139,7 @@ class _Client:
     ):
         assert kwargs["edge_id"] == 0
         assert kwargs["dp_idx"] == self.target.dp_idx
+        self.activity["activate_api_key"] = kwargs["api_key"]
 
 
 def _drain(manager: LwdEdgeProbeManager, activated: bool = False):
@@ -156,6 +171,7 @@ def test_submit_fans_out_only_for_prefix_and_activates_winner(
         assert len(calls) == expected_probes
         assert len(completion.candidates) == expected_probes
         assert activity["max_active"] == expected_concurrency
+        assert activity["probe_api_key"] == "request-key"
 
         winner = max(
             completion.candidates,
@@ -166,6 +182,7 @@ def test_submit_fans_out_only_for_prefix_and_activates_winner(
         assert activated.connection_id == winner.connection_id
         assert activated.result == winner.result
         assert activated.probe_nonce == completion.probe_nonce
+        assert activity["activate_api_key"] == "request-key"
         manager.mark_admitted("req", activated.probe_nonce)
         assert not manager._inflight
     finally:
@@ -181,6 +198,19 @@ def _multi_cloud_config(edge_id: int) -> SimpleNamespace:
     ]
     config.lwd_config.instance_id = edge_id
     return config
+
+
+def test_direct_manager_probes_each_dp_addr_and_coord_port() -> None:
+    """The probe target is the cloud DP's own ``addr:coord_port`` — the
+    same endpoint that serves member HTTP — taken from the config."""
+    manager = LwdEdgeProbeManager(_config(False), lambda: None)
+    try:
+        assert set(manager._targets.values()) == {
+            "http://cloud0:8100",
+            "http://cloud0:8101",
+        }
+    finally:
+        manager.close()
 
 
 def test_placement_staggers_cloud_and_dp_by_edge_id() -> None:
@@ -313,10 +343,10 @@ def test_admit_marks_usage_drain_only_after_request_notify() -> None:
     calls = []
     connection = LwdConnectionId(0, 0, 0)
     request = SimpleNamespace(request_id="r", lwd_prefix_nonce=7)
-    engine = object.__new__(LwdEdgeEngineCore)
-    engine.scheduler = SimpleNamespace(lwd_admit_request=Mock(return_value=connection))
+    engine = _admission_engine(
+        SimpleNamespace(lwd_admit_request=Mock(return_value=connection)), connection
+    )
     engine._lwd_notify_request = lambda _dp, _request: calls.append("notify")
-    engine._lwd_probe_manager = Mock()
     engine._lwd_probe_manager.mark_admitted.side_effect = lambda _rid, _nonce: (
         calls.append("mark")
     )
@@ -327,15 +357,32 @@ def test_admit_marks_usage_drain_only_after_request_notify() -> None:
     engine._lwd_probe_manager.mark_admitted.assert_called_once_with("r", 7)
 
 
+def test_admit_notifies_without_obsolete_coord_clients() -> None:
+    connection = LwdConnectionId(0, 0, 0)
+    request = SimpleNamespace(request_id="r", lwd_prefix_nonce=7)
+    engine = _admission_engine(
+        SimpleNamespace(lwd_admit_request=Mock(return_value=connection)), connection
+    )
+    notified = []
+    engine._lwd_notify_request = lambda dp_idx, req: notified.append((dp_idx, req))
+
+    engine._lwd_admit_and_notify(request, connection)
+
+    assert notified == [(connection, request)]
+    engine._lwd_probe_manager.mark_admitted.assert_called_once_with("r", 7)
+
+
 def test_admit_validation_failure_cancels_unadmitted_usage_drain() -> None:
     request = SimpleNamespace(request_id="r", lwd_prefix_nonce=7)
-    engine = object.__new__(LwdEdgeEngineCore)
-    engine.scheduler = SimpleNamespace(
-        lwd_admit_request=Mock(side_effect=ValueError("invalid request")),
-        lwd_edge_cancel_admission=Mock(),
+    connection = LwdConnectionId(0, 0, 0)
+    engine = _admission_engine(
+        SimpleNamespace(
+            lwd_admit_request=Mock(side_effect=ValueError("invalid request")),
+            lwd_edge_cancel_admission=Mock(),
+        ),
+        connection,
     )
     engine._lwd_notify_request = Mock()
-    engine._lwd_probe_manager = Mock()
 
     with pytest.raises(ValueError, match="invalid request"):
         engine._lwd_admit_and_notify(request)
@@ -349,13 +396,14 @@ def test_admit_validation_failure_cancels_unadmitted_usage_drain() -> None:
 def test_admit_failure_cancels_unadmitted_usage_drain() -> None:
     connection = LwdConnectionId(0, 0, 0)
     request = SimpleNamespace(request_id="r", lwd_prefix_nonce=7)
-    engine = object.__new__(LwdEdgeEngineCore)
-    engine.scheduler = SimpleNamespace(
-        lwd_admit_request=Mock(return_value=connection),
-        lwd_edge_cancel_admission=Mock(),
+    engine = _admission_engine(
+        SimpleNamespace(
+            lwd_admit_request=Mock(return_value=connection),
+            lwd_edge_cancel_admission=Mock(),
+        ),
+        connection,
     )
     engine._lwd_notify_request = Mock(side_effect=RuntimeError("notify failed"))
-    engine._lwd_probe_manager = Mock()
 
     with pytest.raises(RuntimeError, match="notify failed"):
         engine._lwd_admit_and_notify(request, connection)
@@ -369,6 +417,7 @@ class _GatewayClient(_Client):
     async def activate_gateway(
         self, _session: object, request_id: str, _prompt: list[int], **kwargs: object
     ) -> LwdGatewayActivation:
+        self.activity["api_key"] = kwargs["api_key"]
         self.activity["max_tokens"] = kwargs["max_tokens"]
         self.calls.append((99, 99))
         result = LwdProbeResult(
@@ -394,7 +443,113 @@ def _gateway_config() -> SimpleNamespace:
         url="https://gateway.example.com/custom/v1/chat/completions",
         connect_timeout=1.0,
     )
+    config.lwd_config.topology.dynamic_membership = False
     return config
+
+
+class _OnDemandLifecycle:
+    def __init__(self) -> None:
+        self.manager: LwdGatewayActivationManager | None = None
+        self.connected: list[LwdConnectionKey] = []
+
+    def connect(self, key: LwdConnectionKey, descriptor: object) -> object:
+        self.connected.append(key)
+        assert self.manager is not None
+        self.manager.register_connection(
+            LwdConnectionId(key.edge_name, key.cloud_name, key.dp_idx), ""
+        )
+        return descriptor
+
+    def release(self, view: object, *, drain_timeout_s: float) -> None:
+        pass
+
+
+class _OnDemandGatewayClient(_GatewayClient):
+    def __init__(self, *args: object, include_membership: bool = True) -> None:
+        super().__init__(*args)
+        self.include_membership = include_membership
+
+    async def activate_gateway(
+        self, _session: object, request_id: str, _prompt: list[int], **kwargs: object
+    ) -> LwdGatewayActivation:
+        membership = LwdCloudMembership(
+            cloud_dp_size=8,
+            coord_port=30103,
+            dp_addr="10.30.0.4",
+            ctrl_port=30003,
+            data_port=16669,
+            boot_id="cloud-boot",
+            config_revision="shared-config",
+            capability_digest="shared-capability",
+        )
+        result = LwdProbeResult(
+            request_id=request_id,
+            instance_id="cloud-a",
+            block_size=4,
+            hit_blocks=0,
+            hit_tokens=0,
+            cloud_id="cloud-a",
+            engine_index=3,
+            cloud_membership=membership if self.include_membership else None,
+        )
+        return LwdGatewayActivation(
+            result=result,
+            prefix_nonce=9,
+            drain_task=asyncio.create_task(asyncio.sleep(60)),
+        )
+
+
+def _on_demand_manager(
+    lifecycle: _OnDemandLifecycle,
+) -> tuple[LwdGatewayActivationManager, LwdOnDemandConnectionPool]:
+    config = _gateway_config()
+    config.lwd_config.connections = []
+    config.lwd_config.instance = SimpleNamespace(name="edge-a")
+    config.lwd_config.topology.dynamic_membership = True
+    pool = LwdOnDemandConnectionPool(
+        edge_name="edge-a", lifecycle=lifecycle, request_wait_timeout_s=0.1
+    )
+    manager = LwdGatewayActivationManager(config, lambda: None, connection_pool=pool)
+    lifecycle.manager = manager
+    return manager, pool
+
+
+def test_on_demand_gateway_builds_selected_dp_and_holds_pin_until_admission() -> None:
+    lifecycle = _OnDemandLifecycle()
+    manager, pool = _on_demand_manager(lifecycle)
+    client = _OnDemandGatewayClient(LwdConnectionId("edge-a", "cloud-a", 3), [], {})
+    manager._client = lambda _url, _block_size: client
+    try:
+        assert manager.submit(_request()) is LwdProbeSubmission.SUBMITTED
+        completion = _drain(manager, activated=True)
+        assert completion.activation_error is None
+        assert completion.connection_id == LwdConnectionId("edge-a", "cloud-a", 3)
+        assert lifecycle.connected == [LwdConnectionKey("edge-a", "cloud-a", 3)]
+        assert pool._entries[lifecycle.connected[0]].pins == 1
+
+        manager.mark_admitted("req", completion.probe_nonce)
+        assert pool._entries[lifecycle.connected[0]].pins == 0
+    finally:
+        manager.close()
+
+
+def test_on_demand_gateway_rejects_missing_membership_before_build() -> None:
+    lifecycle = _OnDemandLifecycle()
+    manager, _ = _on_demand_manager(lifecycle)
+    client = _OnDemandGatewayClient(
+        LwdConnectionId("edge-a", "cloud-a", 3),
+        [],
+        {},
+        include_membership=False,
+    )
+    manager._client = lambda _url, _block_size: client
+    try:
+        assert manager.submit(_request()) is LwdProbeSubmission.SUBMITTED
+        completion = _drain(manager, activated=True)
+        assert "cloud_membership" in completion.activation_error
+        assert lifecycle.connected == []
+    finally:
+        manager.close()
 
 
 def test_gateway_binds_returned_dp_without_edge_preselection() -> None:
@@ -412,6 +567,7 @@ def test_gateway_binds_returned_dp_without_edge_preselection() -> None:
         assert completion.result.engine_index == 1
         assert completion.probe_nonce == 9
         assert calls == [(99, 99)]
+        assert activity["api_key"] == "request-key"
         assert activity["max_tokens"] == 32
 
         drain_task = manager._inflight["req"].drain_task
@@ -646,3 +802,20 @@ def test_media_items_cover_image_and_video() -> None:
 
     assert [item.modality for item in items] == ["image", "video"]
     assert [item.offset for item in items] == [0, 4]
+
+
+def _admission_engine(
+    scheduler: SimpleNamespace, connection: LwdConnectionId
+) -> LwdEdgeEngineCore:
+    engine = object.__new__(LwdEdgeEngineCore)
+    scheduler._lwd_edge_share = False
+    scheduler._lwd_instance_id = 0
+    scheduler._lwd_edge_id_of = MethodType(LwdEdgeScheduler._lwd_edge_id_of, scheduler)
+    engine.scheduler = scheduler
+    engine._lwd_mixed = None
+    engine._lwd_clouds = {connection: None}
+    engine._lwd_runtime_connections = set()
+    engine._lwd_serviceable_connections = set()
+    engine._lwd_heartbeat = SimpleNamespace(silent_routes=lambda: frozenset())
+    engine._lwd_probe_manager = Mock()
+    return engine

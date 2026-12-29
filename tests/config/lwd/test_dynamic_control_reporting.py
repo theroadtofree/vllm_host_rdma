@@ -16,7 +16,7 @@ from typing import Any
 import httpx
 import pybase64 as base64
 import pytest
-from test_dynamic_membership import descriptor, prepare
+from test_dynamic_membership import descriptor, membership, prepare
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -25,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[3]
 def control_module(monkeypatch: pytest.MonkeyPatch) -> Any:
     for name in (
         "vllm",
+        "vllm.config",
+        "vllm.config.lwd",
         "vllm.v1",
         "vllm.v1.lwd_control",
         "vllm.v1.lwd_control.control_cloud_scheduler",
@@ -34,7 +36,12 @@ def control_module(monkeypatch: pytest.MonkeyPatch) -> Any:
         package = ModuleType(name)
         package.__path__ = []  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, name, package)
-    logger_module = ModuleType("vllm.logger")
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.config.lwd.topology",
+        sys.modules["lwd_config_under_test.topology"],
+    )
+    logger_module: Any = ModuleType("vllm.logger")
 
     def init_logger(name: str) -> Any:
         import logging
@@ -53,9 +60,17 @@ def control_module(monkeypatch: pytest.MonkeyPatch) -> Any:
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         spec.loader.exec_module(module)
-    lwd_logger_module = ModuleType("vllm.lwd_logger")
+    lwd_logger_module: Any = ModuleType("vllm.lwd_logger")
     lwd_logger_module.lwd_logger = init_logger("lwd-test")
+    lwd_logger_module.lwd_file_logger = init_logger("lwd-test-file")
     monkeypatch.setitem(sys.modules, "vllm.lwd_logger", lwd_logger_module)
+    from test_dynamic_membership import membership
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.lwd_control.lwd_dynamic_membership",
+        membership,
+    )
     probe_name = "vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_probe_answer"
     probe_spec = importlib.util.spec_from_file_location(
         probe_name,
@@ -65,7 +80,7 @@ def control_module(monkeypatch: pytest.MonkeyPatch) -> Any:
     probe_module = importlib.util.module_from_spec(probe_spec)
     sys.modules[probe_name] = probe_module
     probe_spec.loader.exec_module(probe_module)
-    identity = ModuleType("vllm.v1.lwd_control.lwd_comm.lwd_mm_identity")
+    identity: Any = ModuleType("vllm.v1.lwd_control.lwd_comm.lwd_mm_identity")
     identity.compute_processor_fingerprint = lambda config: b""
     identity.mm_abi_header_value = lambda fingerprint: None
     identity.negotiate_lwd_protocol = lambda *args, **kwargs: None
@@ -80,6 +95,189 @@ def control_module(monkeypatch: pytest.MonkeyPatch) -> Any:
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def gateway_control_module(monkeypatch: pytest.MonkeyPatch, control_module: Any) -> Any:
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_control",
+        control_module,
+    )
+    name = "lwd_gateway_control_reporting_under_test"
+    path = ROOT / "vllm/v1/lwd_control/control_cloud_scheduler/lwd_gateway_control.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_scan_direct_descriptor_advertises_dp_addr_and_coord_port(
+    control_module: Any,
+) -> None:
+    from types import SimpleNamespace as NS
+
+    from lwd_config_under_test import LwdConfig, LwdTopology
+    from test_dynamic_membership import local_payload
+
+    raw = local_payload("cloud")
+    raw["coordination"]["listen_host"] = "172.20.0.10"
+    raw["dp"][1]["coord_port"] = 18001
+    config = LwdConfig.from_topology(
+        "node.yaml", "cloud", 0, LwdTopology.from_dict(raw)
+    )
+    cloud, _ = control_module._dynamic_cloud(
+        NS(
+            lwd_config=config,
+            parallel_config=NS(data_parallel_rank=0),
+            model_config=NS(),
+        )
+    )
+
+    # Each DP advertises its own coord_port so the edge can register a probe
+    # target per DP; listen_host stays a cloud-local bind address.
+    assert cloud.descriptor.coord_addr == "10.30.0.23"
+    assert cloud.descriptor.coord_port == 18000
+    assert [endpoint.addr for endpoint in cloud.descriptor.dp] == [
+        "10.30.0.23",
+        "10.30.0.24",
+    ]
+    assert [endpoint.coord_port for endpoint in cloud.descriptor.dp] == [18000, 18001]
+    assert "coord_url" not in cloud.descriptor.dp[0].to_dict()
+
+
+def test_scan_gateway_cloud_keeps_full_cloud_membership(
+    control_module: Any,
+) -> None:
+    from types import SimpleNamespace as NS
+
+    from lwd_config_under_test import LwdConfig, LwdTopology
+    from test_dynamic_membership import local_payload
+
+    raw = local_payload("cloud") | {"gateway": {"enabled": True}}
+    config = LwdConfig.from_topology(
+        "node.yaml", "cloud", 0, LwdTopology.from_dict(raw)
+    )
+
+    cloud, startup = control_module._dynamic_cloud(
+        NS(
+            lwd_config=config,
+            parallel_config=NS(data_parallel_rank=0),
+            model_config=NS(),
+        )
+    )
+
+    assert [endpoint.dp_idx for endpoint in cloud.descriptor.dp] == [0, 1]
+    assert cloud.descriptor.cloud_dp_size is None
+    with pytest.raises(membership.LwdMembershipError, match="NOT_READY"):
+        cloud.describe()
+    startup.mark_dp_ready(0)
+    with pytest.raises(membership.LwdMembershipError, match="NOT_READY"):
+        cloud.describe()
+    startup.mark_dp_ready(1)
+    assert cloud.describe() == cloud.descriptor
+
+
+def test_on_demand_cloud_descriptor_and_startup_are_scoped_to_one_dp(
+    control_module: Any,
+) -> None:
+    from types import SimpleNamespace as NS
+
+    from test_dynamic_identity import _load_identity, _on_demand_config
+
+    identity = _load_identity()
+    config = identity.resolve_lwd_launch_identity(
+        _on_demand_config("cloud", name="cloud-a"),
+        identity.LwdLaunchMetadata(
+            cloud_dp_size=2,
+            local_dps=(identity.LwdLocalDPLaunch(1, "10.30.0.24", (8,)),),
+        ),
+    )
+    vllm_config = NS(
+        lwd_config=config,
+        parallel_config=NS(data_parallel_rank=1),
+        model_config=NS(),
+    )
+
+    cloud, startup = control_module._dynamic_cloud(
+        vllm_config, dp=config.instance.dp[0]
+    )
+
+    assert cloud.descriptor.cloud_name == "cloud-a"
+    assert cloud.descriptor.cloud_dp_size == 2
+    assert [endpoint.dp_idx for endpoint in cloud.descriptor.dp] == [1]
+    assert cloud.descriptor.config_revision == config.shared_config_revision
+    with pytest.raises(membership.LwdMembershipError, match="NOT_READY"):
+        cloud.describe()
+    startup.mark_dp_ready(1)
+    assert cloud.describe() == cloud.descriptor
+
+
+def test_on_demand_gateway_waits_for_the_selected_dp_to_become_ready(
+    control_module: Any, gateway_control_module: Any
+) -> None:
+    from types import SimpleNamespace as NS
+
+    from test_dynamic_identity import _load_identity, _on_demand_config
+
+    identity = _load_identity()
+    config = identity.resolve_lwd_launch_identity(
+        _on_demand_config("cloud", name="cloud-a"),
+        identity.LwdLaunchMetadata(
+            cloud_dp_size=2,
+            local_dps=(identity.LwdLocalDPLaunch(1, "10.30.0.24", (8,)),),
+        ),
+    )
+    cloud, startup = control_module._dynamic_cloud(
+        NS(
+            lwd_config=config,
+            parallel_config=NS(data_parallel_rank=1),
+            model_config=NS(),
+        ),
+        dp=config.instance.dp[0],
+    )
+    endpoint = cloud.descriptor.dp[0]
+    selected = membership.LwdCloudMembership(
+        cloud_dp_size=2,
+        coord_port=cloud.descriptor.coord_port,
+        dp_addr=endpoint.addr,
+        ctrl_port=endpoint.ctrl_port,
+        data_port=endpoint.data_port,
+        boot_id=cloud.descriptor.boot_id,
+        config_revision=cloud.descriptor.config_revision,
+        capability_digest=cloud.descriptor.capability_digest,
+    )
+    command_queues: list[queue.Queue[Any]] = [queue.Queue(), queue.Queue()]
+    bridge = control_module.LwdCloudControlBridge(command_queues, queue.Queue())
+    app = gateway_control_module.create_lwd_gateway_control_app(
+        bridge,
+        "cloud-a",
+        1,
+        named_identities=True,
+        cloud_membership=selected,
+        membership_ready=lambda: cloud.self_ready,
+    )
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://cloud.test"
+        ) as client:
+            health = await client.get("/health")
+            assert health.status_code == 503
+            assert health.json()["error"] == "NOT_READY"
+            response = await client.post("/v1/chat/completions", json={})
+            assert response.status_code == 503
+            assert response.json()["error"] == "NOT_READY"
+            assert all(item.empty() for item in command_queues)
+
+            startup.mark_dp_ready(1)
+            health = await client.get("/health")
+            assert health.status_code == 200
+            assert health.json() == {"status": "ok"}
+
+    asyncio.run(exercise())
 
 
 class _Reporter:

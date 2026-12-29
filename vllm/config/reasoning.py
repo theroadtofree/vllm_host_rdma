@@ -81,6 +81,13 @@ class ReasoningConfig:
             # The LWD cloud consumes edge-produced embeddings and deliberately
             # starts without a tokenizer.
             return
+        if model_config.tokenizer_mode == "mixed_bytes":
+            from vllm.config.lwd_reasoning import (
+                initialize_mixed_reasoning_token_ids,
+            )
+
+            initialize_mixed_reasoning_token_ids(self, tokenizer)
+            return
         reasoning_start_str = self.reasoning_start_str
         reasoning_end_str = self.reasoning_end_str
         natural_reasoning_end_str = ""

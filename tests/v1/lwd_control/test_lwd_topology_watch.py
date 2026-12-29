@@ -119,11 +119,14 @@ def _payload(instances: int) -> dict[str, Any]:
             "data_plane_comm": "host",
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
-            {"id": i, "dp": [{"dp_idx": 0, "addr": "135.150.2.2"}]}
+            {
+                "id": i,
+                **({"api": {"rpc_port": "135.150.2.2:8100"}} if i == 0 else {}),
+                "dp": [{"dp_idx": 0, "addr": "135.150.2.2"}],
+            }
             for i in range(instances)
         ],
         "clouds": [
@@ -154,8 +157,8 @@ def _write(path: Path, payload: dict[str, Any]) -> None:
 def _cluster_payload(edges: int, clouds: int) -> dict[str, Any]:
     """An E×C lwd_cluster host-comm topology. The scene requires an
     enabled coordination block on every instance, and every cloud DP
-    carries its coordination endpoint itself (coord_port, with coord_url
-    derived from it at parse time) — so the increment contract keeps
+    carries its coordination endpoint itself (coord_port) — so the
+    increment contract keeps
     existing instances byte-identical and a new cloud's endpoint arrives
     attached to the new cloud's own DP block, never as an edit to an
     edge."""
@@ -167,7 +170,6 @@ def _cluster_payload(edges: int, clouds: int) -> dict[str, Any]:
             "data_plane_comm": "host",
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
@@ -194,7 +196,10 @@ def _cluster_payload(edges: int, clouds: int) -> dict[str, Any]:
                         "coord_port": 8100 + c,
                     }
                 ],
-                "coordination": {"enabled": True, "listen_host": "0.0.0.0"},
+                "coordination": {
+                    "enabled": True,
+                    "listen_host": f"16.32.10.1{c}",
+                },
             }
             for c in range(clouds)
         ],
@@ -258,47 +263,35 @@ def test_an_added_pair_is_detected(tmp_path: Path) -> None:
 
 
 def test_the_runtime_probe_url_comes_from_the_cloud_dp_block() -> None:
-    """The runtime-registered probe URL comes from the adopted cloud's
-    OWN DP block: an explicit coord_url (DNS/NAT/gateway deployments —
-    the complete URL the probe POSTs to) wins, otherwise it is derived
-    from the DP's routable address and coord_port. There is no edge-side
-    URL template to borrow a path from on this schema; a DP with no
+    """The runtime-registered probe URL is derived from the adopted
+    cloud's OWN DP block: its routable address and coord_port, the same
+    host the control-plane DEALER dials. There is no edge-side URL
+    template to borrow a path from on this schema; a DP with no
     coordination endpoint registers nothing (an edge_share scale cloud,
     by design)."""
     engine: Any = object.__new__(LwdEdgeEngineCore)
     engine._lwd_probe_manager = _RecordingProbeManager()
-    # Explicit coord_url wins over the addr:coord_port derivation (a
-    # gateway whose external port differs from anything derivable).
+    engine.lwd_config = SimpleNamespace(
+        topology=SimpleNamespace(on_demand_membership=False)
+    )
     engine._lwd_register_probe_cloud(
         SimpleNamespace(
             connection_id=LwdConnectionId(0, 1, 0),
-            cloud=SimpleNamespace(
-                addr="16.32.10.11",
-                coord_port=8101,
-                coord_url="https://gateway.example.com:443",
-            ),
-        )
-    )
-    # No explicit URL: derived from this DP's own address + coord_port.
-    engine._lwd_register_probe_cloud(
-        SimpleNamespace(
-            connection_id=LwdConnectionId(0, 2, 0),
-            cloud=SimpleNamespace(addr="16.32.10.12", coord_port=8102, coord_url=None),
+            cloud=SimpleNamespace(addr="16.32.10.11", coord_port=8101),
         )
     )
     # No coordination endpoint at all: nothing is registered.
     engine._lwd_register_probe_cloud(
         SimpleNamespace(
             connection_id=LwdConnectionId(0, 3, 0),
-            cloud=SimpleNamespace(addr="16.32.10.13", coord_port=None, coord_url=None),
+            cloud=SimpleNamespace(addr="16.32.10.13", coord_port=None),
         )
     )
     assert engine._lwd_probe_manager.registered == [
-        (LwdConnectionId(0, 1, 0), "https://gateway.example.com:443"),
-        (LwdConnectionId(0, 2, 0), "http://16.32.10.12:8102"),
+        (LwdConnectionId(0, 1, 0), "http://16.32.10.11:8101"),
     ]
-    # The registrations widen the health rotation to the adopted cloud DPs.
-    assert engine._lwd_probe_manager.rotation() == ((1, 0), (2, 0))
+    # The registration widens the health rotation to the adopted cloud DP.
+    assert engine._lwd_probe_manager.rotation() == ((1, 0),)
 
 
 def test_a_lwd_cluster_scale_out_teaches_the_probe_manager_the_new_cloud(
@@ -309,9 +302,8 @@ def test_a_lwd_cluster_scale_out_teaches_the_probe_manager_the_new_cloud(
     2e1c -> 2e2c scale-out every probe (and the routing preference it
     produces) stayed pinned to cloud 0. The apply hook registers the
     adopted connection with the scale API — register_connection takes
-    the LwdConnectionId and the URL straight from the new cloud's own DP
-    block (coord_url, derived at parse time from its addr:coord_port);
-    no edge-side template is involved."""
+    the LwdConnectionId and the URL derived from the new cloud's own DP
+    block (addr and coord_port); no edge-side template is involved."""
     topology_file = tmp_path / "topology.yaml"
     _write(topology_file, _cluster_payload(2, 1))
     engine = _engine(topology_file, _cluster_payload(2, 1))
@@ -329,9 +321,9 @@ def test_a_lwd_cluster_scale_out_teaches_the_probe_manager_the_new_cloud(
     ]
     # The probe manager learned the new cloud through its CONNECTION
     # (cloud_id and dp_idx travel in the LwdConnectionId): the registered
-    # URL is the cloud DP's own coord_url — derived from its routable
-    # address and coordination port, the complete URL the probe POSTs
-    # to (no path suffix, nothing borrowed from the edge).
+    # URL is derived from the cloud DP's own routable address and
+    # coordination port, the complete URL the probe POSTs to (no path
+    # suffix, nothing borrowed from the edge).
     assert engine._lwd_probe_manager.registered == [
         (LwdConnectionId(0, 1, 0), "http://16.32.10.11:8101")
     ]
@@ -348,8 +340,8 @@ def test_a_lwd_cluster_scale_out_needs_no_existing_edge_edit(
     tmp_path: Path,
 ) -> None:
     """R2 on this schema: adding a cloud requires NO edit to any existing
-    instance — the new cloud's coordination URL lives in its own DP block
-    (coord_port/coord_url), not in an edge-side map, so the natural hand
+    instance — the new cloud's coordination port lives in its own DP block
+    (coord_port), not in an edge-side map, so the natural hand
     edit (append the cloud instance, touch nothing else) passes the
     strict byte-identical comparison. The retired old-branch exemption
     (growing an edge's control_url_map) targeted a field this schema
@@ -754,8 +746,8 @@ def test_cloud_apply_adopts_only_its_own_dp_connections(
 def _shared_cloud_write(path: Path, edges: int) -> None:
     """A shared-cloud lwd_cluster topology on the cloud host's copy of the
     file: N edges, one cloud, full mesh. The enabled coordination blocks
-    make the cloud DP's coordination endpoint (coord_port, coord_url
-    derived from it) mandatory."""
+    make the cloud DP's coordination endpoint (coord_port)
+    mandatory."""
     payload = {
         "deployment": {
             "scene": "lwd_cluster",
@@ -764,7 +756,6 @@ def _shared_cloud_write(path: Path, edges: int) -> None:
             "data_plane_comm": "host",
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [

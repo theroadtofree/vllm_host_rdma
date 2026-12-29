@@ -1551,7 +1551,7 @@ class EngineCoreProc(EngineCore):
                 # configs are rebuilt from the reset object afterwards. The
                 # rule is the same for the host and device data planes.
                 lwd_dp_size = parallel_config.data_parallel_size
-                lwd_dp_count = len(lwd.instance.dp)
+                lwd_dp_count = lwd.cloud_dp_size or len(lwd.instance.dp)
                 if lwd.role == "edge" and lwd_dp_size > 1:
                     raise ValueError(
                         "[LWD] one edge process serves every DP "

@@ -22,6 +22,7 @@ from lwd_config_under_test.topology import (
     LwdDPConnection,
     LwdQosDataPlane,
 )
+from test_dynamic_membership import local_payload
 
 
 class LwdChannelType(enum.Enum):
@@ -52,6 +53,8 @@ class _IoConfig:
     sl: int | None = None
     dp_addr: str = ""
     submit_wait_ready_s: float = 5.0
+    recv_pairing_timeout_s: float = 60.0
+    seqno_gap_timeout_s: float = 5.0
 
 
 class _Io:
@@ -61,9 +64,13 @@ class _Io:
         self.closed = False
         self.wait_results: list[bool] = []
         self.restart_callbacks: list[Any] = []
+        self.broken_callbacks: list[Any] = []
 
     def on_peer_restart(self, callback: Any) -> None:
         self.restart_callbacks.append(callback)
+
+    def on_broken(self, callback: Any) -> None:
+        self.broken_callbacks.append(callback)
 
     def wait_ready(self, timeout: float = 0) -> bool:
         return self.wait_results.pop(0) if self.wait_results else True
@@ -97,10 +104,14 @@ def _load_host_channels() -> types.SimpleNamespace:
     ]
     module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
     host = types.ModuleType("lwd_dynamic_host_under_test")
+    host.__package__ = "vllm.distributed.lwd.host"
     sys.modules[host.__name__] = host
     hook_name = "vllm.v1.lwd_control.lwd_comm.lwd_restart_hooks"
     for package_name in (
         "vllm",
+        "vllm.distributed",
+        "vllm.distributed.lwd",
+        "vllm.distributed.lwd.host",
         "vllm.v1",
         "vllm.v1.lwd_control",
         "vllm.v1.lwd_control.lwd_comm",
@@ -111,6 +122,12 @@ def _load_host_channels() -> types.SimpleNamespace:
     hook_module = types.ModuleType(hook_name)
     hook_module.register_cloud_restart_hook = lambda hook: None  # type: ignore[attr-defined]
     sys.modules[hook_name] = hook_module
+    data_plane_name = "vllm.distributed.lwd.lwd_data_plane"
+    data_plane = types.ModuleType(data_plane_name)
+    data_plane.lwd_get_data_plane = lambda: types.SimpleNamespace(  # type: ignore[attr-defined]
+        shutdown=lambda timeout: None
+    )
+    sys.modules[data_plane_name] = data_plane
     namespace = host.__dict__
     namespace.update(
         {
@@ -178,7 +195,7 @@ def _dynamic_lwd_config(role: str) -> LwdConfig:
                     "down_buffer_size": 1,
                 },
             },
-            "feature_ctrl": {"enable_early_recv": False},
+            "feature_ctrl": {},
             "name": f"{role}-a",
             "dp": [
                 {
@@ -204,7 +221,11 @@ def _dynamic_lwd_config(role: str) -> LwdConfig:
                     else []
                 ),
             ],
-            "coordination": {"enabled": True, "placement_only": not cloud},
+            "coordination": {
+                "enabled": True,
+                "listen_host": "127.0.0.1",
+                "placement_only": not cloud,
+            },
             **(
                 {}
                 if cloud
@@ -220,9 +241,9 @@ def _dynamic_lwd_config(role: str) -> LwdConfig:
     return LwdConfig.from_topology("local.yaml", role, 0, topology)
 
 
-def _dynamic_vllm_config(role: str) -> types.SimpleNamespace:
+def _vllm_config(lwd_config: LwdConfig) -> types.SimpleNamespace:
     return types.SimpleNamespace(
-        lwd_config=_dynamic_lwd_config(role),
+        lwd_config=lwd_config,
         device_config=types.SimpleNamespace(device_type="cpu"),
         model_config=types.SimpleNamespace(
             hf_config={
@@ -234,6 +255,76 @@ def _dynamic_vllm_config(role: str) -> types.SimpleNamespace:
         ),
         scheduler_config=types.SimpleNamespace(max_num_batched_tokens=64),
     )
+
+
+def _dynamic_vllm_config(
+    role: str, *, lwd_config: LwdConfig | None = None
+) -> types.SimpleNamespace:
+    return _vllm_config(lwd_config or _dynamic_lwd_config(role))
+
+
+def _static_plan_lwd_config() -> LwdConfig:
+    topology = LwdTopology.from_dict(
+        {
+            "deployment": {
+                "scene": "edge_share",
+                "edges_num": 2,
+                "clouds_num": 2,
+                "data_plane_comm": "host",
+                "data_plane_host": {
+                    "deployment": "in_process",
+                    "up_buffer_size": 1,
+                    "down_buffer_size": 1,
+                },
+            },
+            "feature_ctrl": {},
+            "edges": [
+                {
+                    "id": 0,
+                    "api": {"rpc_port": "10.10.0.31:8100"},
+                    "dp": [{"dp_idx": 0, "addr": "10.10.0.31"}],
+                },
+                {"id": 1, "dp": [{"dp_idx": 0, "addr": "10.10.0.32"}]},
+            ],
+            "clouds": [
+                {
+                    "id": 0,
+                    "coordination": {"enabled": True, "listen_host": "127.0.0.1"},
+                    "dp": [
+                        {
+                            "dp_idx": 0,
+                            "addr": "10.30.0.23",
+                            "ctrl_port": 18100,
+                            "data_port": 18200,
+                            "coord_port": 18000,
+                        }
+                    ],
+                },
+                {
+                    "id": 1,
+                    "coordination": {"enabled": True, "listen_host": "127.0.0.1"},
+                    "dp": [
+                        {
+                            "dp_idx": 0,
+                            "addr": "10.30.0.24",
+                            "ctrl_port": 18100,
+                            "data_port": 18201,
+                            "coord_port": 18001,
+                        }
+                    ],
+                },
+            ],
+            "instance_links": [
+                {"edge": 0, "cloud": 0},
+                {"edge": 1, "cloud": 1},
+            ],
+        }
+    )
+    return LwdConfig.from_topology("plan.yaml", "edge", 0, topology)
+
+
+def _static_plan_vllm_config() -> types.SimpleNamespace:
+    return _vllm_config(_static_plan_lwd_config())
 
 
 def test_dynamic_cloud_without_edges_binds_its_local_shared_listener(
@@ -260,6 +351,54 @@ def test_dynamic_cloud_without_edges_binds_its_local_shared_listener(
     assert listeners[0].started
     assert host._UCX_CHANNELS_INITIALIZED
     assert host._UCX_IOS == {}
+
+
+def test_on_demand_cloud_dp1_binds_its_local_shared_listener(
+    host: types.SimpleNamespace,
+) -> None:
+    raw = local_payload("cloud")
+    raw.pop("dp")
+    raw["gateway"] = {"enabled": True}
+    config = LwdConfig.from_topology(
+        "local.yaml", "cloud", 0, LwdTopology.from_dict(raw)
+    )
+    topology = config.topology.with_resolved_local_instance(
+        "cloud-a",
+        (
+            LwdDP(
+                dp_idx=1,
+                addr="10.30.0.24",
+                ctrl_port=30008,
+                coord_port=30108,
+                data_port=16674,
+            ),
+        ),
+    )
+    resolved = dataclasses.replace(
+        LwdConfig.from_topology("local.yaml", "cloud", 0, topology),
+        cloud_dp_size=2,
+    )
+    vllm_config = _dynamic_vllm_config("cloud", lwd_config=resolved)
+    listeners = []
+
+    class Listener(_Listener):
+        def __init__(self, addr: str, port: int) -> None:
+            super().__init__(addr, port)
+            listeners.append(self)
+
+    host.LwdUcxListener = Listener
+    host._my_dp_rank = lambda: 1
+    host._my_instance_rank = lambda: 0
+    host.lwd_dp_endpoint_rank = lambda: 0
+    host.get_current_vllm_config = lambda: vllm_config
+
+    host.lwd_init_host_channels()
+
+    assert [(listener.addr, listener.port) for listener in listeners] == [
+        ("10.30.0.24", 16674)
+    ]
+    assert listeners[0].started
+    assert host._UCX_CHANNELS_INITIALIZED
 
 
 def test_dynamic_cloud_listener_outlives_connection_replacement(
@@ -315,6 +454,52 @@ def test_dynamic_edge_without_clouds_finishes_empty_host_initialization(
 
     assert host._UCX_CHANNELS_INITIALIZED
     assert host._UCX_IOS == {}
+
+
+def test_static_plan_edge_without_clouds_finishes_empty_host_initialization(
+    host: types.SimpleNamespace,
+) -> None:
+    host._my_dp_rank = lambda: 0
+    host._my_instance_rank = lambda: 0
+    host.lwd_dp_endpoint_rank = lambda: 0
+    host.get_current_vllm_config = lambda: _static_plan_vllm_config()
+    host.lwd_warm_up_host_channels = lambda: pytest.fail(
+        "a static plan edge with no admitted pairs must not warm up"
+    )
+
+    host.lwd_init_host_channels()
+
+    assert host._UCX_CHANNELS_INITIALIZED
+    assert host._UCX_IOS == {}
+    assert host._CACHED_PLAN is not None
+
+
+def test_static_plan_edge_adds_host_links_on_runtime_admission(
+    host: types.SimpleNamespace,
+) -> None:
+    host._my_dp_rank = lambda: 0
+    host._my_instance_rank = lambda: 0
+    host.lwd_dp_endpoint_rank = lambda: 0
+    config = _static_plan_vllm_config()
+    host.get_current_vllm_config = lambda: config
+    host.lwd_warm_up_host_channels = lambda: pytest.fail(
+        "a static plan edge with no admitted pairs must not warm up"
+    )
+    host.lwd_init_host_channels()
+
+    lwd_config = config.lwd_config
+    assert lwd_config.initial_connections == ()
+    connection = lwd_config.connections[0]
+    assert host.lwd_add_runtime_connection(connection) is True
+
+    assert len(host._UCX_IOS) == 2
+    assert {key[:3] for key in host._UCX_IOS} == {
+        (
+            connection.connection_id.edge_id,
+            connection.connection_id.cloud_id,
+            connection.connection_id.dp_idx,
+        )
+    }
 
 
 def test_named_dynamic_token_does_not_collide_with_static_numeric_identity(
@@ -402,6 +587,33 @@ def test_failed_io_shutdown_still_unregisters_but_keeps_memory_counted(
     assert host._ALLOCATED_MB == 8
 
 
+def test_cloud_restart_log_accepts_a_named_cloud(
+    host: types.SimpleNamespace,
+) -> None:
+    reasons = []
+    io = types.SimpleNamespace(force_teardown=reasons.append)
+    host._UCX_IOS = {
+        ("edge-a", "cloud-a", 0, LwdChannelType.UP, "send"): io,
+    }
+    host._CACHED_PLAN = types.SimpleNamespace(sidecar=False)
+    lines = []
+
+    class Logger:
+        @staticmethod
+        def error(message: str, *args: Any) -> None:
+            lines.append(message % args)
+
+    host.lwd_logger = Logger()
+
+    host._teardown_cloud_dp("cloud-a", 0, "boot id changed")
+
+    assert lines == [
+        "[LWD] cloud restart hook: tearing down 1 link(s) of "
+        "cloud=cloud-a dp=0 (boot id changed)"
+    ]
+    assert reasons == ["boot id changed"]
+
+
 def test_runtime_ready_requires_both_ucx_directions(
     host: types.SimpleNamespace,
 ) -> None:
@@ -418,6 +630,95 @@ def test_runtime_ready_requires_both_ucx_directions(
     assert host.lwd_wait_runtime_connection(connection, timeout_s=0.01) is False
     assert up.wait_results == []
     assert down.wait_results == []
+
+
+def test_gpu_edge_worker_delegates_dynamic_host_connection_lifecycle() -> None:
+    source = ROOT / "vllm/v1/worker/lwd_edge/lwd_edge_worker.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    worker_class = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "LwdEdgeWorker"
+    )
+    names = {
+        "lwd_build_runtime_connection",
+        "lwd_wait_runtime_connection",
+        "lwd_remove_runtime_connection",
+    }
+    methods = [
+        node
+        for node in worker_class.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    module = ast.fix_missing_locations(
+        ast.Module(
+            body=[
+                ast.ImportFrom(
+                    module="__future__",
+                    names=[ast.alias(name="annotations")],
+                    level=0,
+                ),
+                ast.ClassDef(
+                    name="LwdEdgeWorkerUnderTest",
+                    bases=[],
+                    keywords=[],
+                    body=methods,
+                    decorator_list=[],
+                ),
+            ],
+            type_ignores=[],
+        )
+    )
+    events = []
+    connection = LwdDPConnection(
+        LwdConnectionId("edge-a", "cloud-a", 0),
+        LwdDP(dp_idx=0, addr="10.10.0.31"),
+        LwdDP(dp_idx=0, addr="10.30.0.23", data_port=18200),
+    )
+    host = types.SimpleNamespace(has_io=True)
+    host.lwd_add_runtime_connection = lambda target: target == connection
+    host.lwd_wait_runtime_connection = lambda target, timeout: (target, timeout)
+    host.lwd_host_has_io = lambda: host.has_io
+    host.lwd_remove_runtime_connection = (
+        lambda target: target == connection.connection_id
+    )
+    tensor_rank = 0
+    scope: dict[str, Any] = {
+        "lwd_host_channels": host,
+        "get_tensor_model_parallel_rank": lambda: tensor_rank,
+    }
+    exec(compile(module, str(source), "exec"), scope)
+    worker = scope["LwdEdgeWorkerUnderTest"]()
+    worker.comm_service = types.SimpleNamespace(
+        reset_connection=lambda target: events.append(("reset", target)),
+        abort_connection=lambda target, error: events.append(
+            ("abort", target, str(error))
+        ),
+    )
+
+    assert worker.lwd_build_runtime_connection(connection) is True
+    assert worker.lwd_wait_runtime_connection(connection.connection_id, 2.5) == (
+        connection.connection_id,
+        2.5,
+    )
+    assert worker.lwd_remove_runtime_connection(connection.connection_id) is True
+    assert events == [
+        ("reset", connection.connection_id),
+        (
+            "abort",
+            connection.connection_id,
+            "[LWD] dynamic connection was replaced",
+        ),
+    ]
+
+    host.has_io = False
+    assert worker.lwd_remove_runtime_connection(connection.connection_id) is None
+    assert len(events) == 2
+
+    tensor_rank = 1
+    assert worker.lwd_build_runtime_connection(connection) is None
+    assert worker.lwd_wait_runtime_connection(connection.connection_id, 2.5) is None
+    assert len(events) == 2
 
 
 @pytest.mark.parametrize(
@@ -603,6 +904,7 @@ def _transport(channel_class: Any, io_thread: _StuckThread) -> Any:
     transport._listener = None
     transport._ready = __import__("threading").Event()
     transport._broken_event = __import__("threading").Event()
+    transport._stop_ev = __import__("threading").Event()
     transport._q = __import__("queue").Queue()
     transport._linkq = __import__("queue").Queue()
     transport._thread = io_thread
@@ -685,6 +987,8 @@ def test_host_shutdown_keeps_transport_while_sender_is_alive() -> None:
     io._sq = queue.Queue()
     io._ch = _CloseRecorder()
     io._skip_lock = threading.Lock()
+    io._budget_lock = threading.Lock()
+    io._recv_cond = threading.Condition()
     io._skip_armed = set()
     io.tag = "up/send"
 

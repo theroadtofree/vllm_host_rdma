@@ -15,6 +15,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.lwd.cloud_input import LwdCloudBatchView
 from vllm.v1.worker.gpu.lwd.down_payload import (
     LwdDownBatch,
+    LwdDownGrammar,
     LwdDownPayload,
     LwdDownPayloadBuilder,
 )
@@ -257,6 +258,22 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
             hidden_states, input_batch, grammar_output
         )
         logits = self.model_state.take_lwd_sample_logits()
+        grammar = None
+        lwd_config = self.vllm_config.lwd_config
+        if (
+            grammar_output is not None
+            and lwd_config is not None
+            and lwd_config.topology.feature_ctrl.mixed_structured_output
+        ):
+            worker = self.structured_outputs_worker
+            assert worker is not None
+            grammar = LwdDownGrammar(
+                bitmask=worker.grammar_bitmask[
+                    : grammar_output.grammar_bitmask.shape[0]
+                ],
+                req_ids=tuple(grammar_output.structured_output_request_ids),
+                mask_stride=worker.mask_stride,
+            )
         self._lwd_pending_down_payload = None
         if logits is not None:
             if logits.shape[0] != sample_hidden_states.shape[0]:
@@ -270,6 +287,7 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
                     valid_rows=valid_rows,
                     num_draft_tokens_per_req=num_draft,
                     num_sampled_tokens=num_sampled,
+                    grammar=grammar,
                 ),
                 input_batch,
             )

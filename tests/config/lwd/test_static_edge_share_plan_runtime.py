@@ -52,7 +52,9 @@ def _cloud_and_descriptor():
         coord_port=endpoint[1],
         capability_digest="capability-0",
         dp=tuple(
-            lwd_protocol.LwdDPEndpoint(dp.dp_idx, dp.addr, dp.ctrl_port, dp.data_port)
+            lwd_protocol.LwdDPEndpoint(
+                dp.dp_idx, dp.addr, dp.ctrl_port, dp.data_port, dp.coord_port
+            )
             for dp in cloud.dp
         ),
     )
@@ -73,14 +75,13 @@ def _prepare(descriptor, *, edge_name: str = "edge-0"):
     )
 
 
-def test_coord_endpoint_prefers_explicit_coord_url() -> None:
+def test_coord_endpoint_is_the_cloud_dp_addr_and_coord_port() -> None:
     raw = edge_share_attach_payload()
-    raw["clouds"][0]["dp"][0]["coord_url"] = "http://cloud-0.example.test:18000"
     topology = LwdTopology.from_dict(raw)
     cloud = topology.instance("cloud", 0)
     assert lwd_static_plan.lwd_static_plan_coord_endpoint(cloud.dp[0]) == (
-        "cloud-0.example.test",
-        18000,
+        "10.1.0.1",
+        8100,
     )
 
 
@@ -336,3 +337,58 @@ def test_edge_adapter_maps_membership_alias_to_numeric_connection(
     assert connection.edge.dp_idx == edge.dp[0].dp_idx
     assert engine.scheduler.connections == [LwdConnectionId(0, 0, 0)]
     assert engine.registered == [connection]
+
+
+class _StaticEdgeControlPlane:
+    def __init__(self) -> None:
+        self.links: list[tuple] = []
+
+    def add_link(self, *args: object) -> None:
+        self.links.append(args)
+
+
+def _alias_static_start_control_imports(monkeypatch) -> None:
+    for name in (
+        "vllm.v1",
+        "vllm.v1.lwd_control",
+        "vllm.v1.lwd_control.lwd_comm",
+    ):
+        package = ModuleType(name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, name, package)
+
+    plane_module = ModuleType("vllm.v1.lwd_control.lwd_comm.lwd_control_plane")
+    plane_module.LwdEdgeControlPlane = _StaticEdgeControlPlane
+    monkeypatch.setitem(sys.modules, plane_module.__name__, plane_module)
+
+    source_module = ModuleType("vllm.v1.lwd_control.lwd_comm.lwd_source_addr")
+    source_module.lwd_ctrl_dp_source = lambda addr: addr
+    monkeypatch.setitem(sys.modules, source_module.__name__, source_module)
+
+    path_module = ModuleType("vllm.v1.lwd_control.lwd_comm.lwd_zmq_path")
+    path_module.make_lwd_zmq_path = lambda *args, **kwargs: "tcp://fake"
+    monkeypatch.setitem(sys.modules, path_module.__name__, path_module)
+
+
+def test_static_runtime_start_control_passes_cloud_dp_size(monkeypatch) -> None:
+    _alias_config_modules(monkeypatch)
+    _alias_static_start_control_imports(monkeypatch)
+    topology = LwdTopology.from_dict(edge_share_attach_payload())
+    config = LwdConfig.from_topology("plan.yaml", "edge", 0, topology)
+    engine = _AdapterEngine(config)
+    runtime = lwd_static_edge_share_runtime._LwdStaticPlanEdgeRuntime(engine)
+    _, descriptor = _cloud_and_descriptor()
+    request = _prepare(descriptor)
+    command = lwd_edge_driver.LwdEdgeCommand(
+        "connect",
+        descriptor,
+        request,
+        key=descriptor.connection_keys("edge-0")[0],
+    )
+    connection = runtime.build_connection(command)
+    plane = _StaticEdgeControlPlane()
+    engine._lwd_control_plane = plane
+
+    runtime.start_control(connection, request, 2)
+
+    assert plane.links == [("tcp://fake", connection.connection_id, 2)]

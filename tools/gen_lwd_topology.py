@@ -61,10 +61,7 @@ def _instance(
         if port_base is not None:
             item["ctrl_port"] = port_base + index
         if coord_port_base is not None:
-            coord_port = coord_port_base + index
-            item["coord_port"] = coord_port
-            host = f"[{address}]" if ":" in address else address
-            item["coord_url"] = f"http://{host}:{coord_port}"
+            item["coord_port"] = coord_port_base + index
         dps.append(item)
     return {"id": identity, "dp": dps}
 
@@ -134,6 +131,7 @@ def build_topology(
     connect_timeout: float = 5.0,
     listen_host: str = "0.0.0.0",
     coord_port_base: int = 8100,
+    api_rpc_port: int = 8100,
     gateway_url: str | None = None,
     gateway_connect_timeout: float = 10.0,
 ) -> dict[str, Any]:
@@ -146,6 +144,8 @@ def build_topology(
         raise ValueError("All generated control ports must be within 1..65535")
     if not 1 <= coord_port_base <= 65535 - dp + 1:
         raise ValueError("All generated coordination ports must be within 1..65535")
+    if not 1 <= api_rpc_port <= 65535:
+        raise ValueError("The generated API RPC port must be within 1..65535")
     if scene == "edge_share" and "@" not in cloud_machines:
         raise ValueError("edge_share requires --cloud-machines ID@IP entries")
     cloud_instances = _cloud_instances(cloud_machines, cloud_cards, dp)
@@ -155,6 +155,10 @@ def build_topology(
         _instance(identity, address, [[0 if shared else identity] for _ in range(dp)])
         for identity, address in instances
     ]
+    if shared:
+        edges[0]["api"] = {
+            "rpc_port": f"{instances[0][1]}:{api_rpc_port}",
+        }
     # Distinct cloud-reuse instances retain distinct ranks on the same host.
     edge_rank_count = 1 if shared else len(edges)
     clouds = _cloud_layout(
@@ -181,7 +185,6 @@ def build_topology(
             "clouds_num": len(clouds),
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": edges,
@@ -257,7 +260,12 @@ def main() -> None:
         default=8100,
         help="First per-DP HTTP coordination port",
     )
-    parser.add_argument("--enable-early-recv", action="store_true")
+    parser.add_argument(
+        "--api-rpc-port",
+        type=int,
+        default=8100,
+        help="edge_share: primary edge API registration port",
+    )
     parser.add_argument("--enable-scramble", action="store_true")
     parser.add_argument(
         "--scramble-custom-factor",
@@ -314,11 +322,11 @@ def main() -> None:
             connect_timeout=args.connect_timeout,
             listen_host=args.listen_host,
             coord_port_base=args.coord_port_base,
+            api_rpc_port=args.api_rpc_port,
             gateway_url=args.gateway_url,
             gateway_connect_timeout=args.gateway_connect_timeout,
         )
         raw["feature_ctrl"] = {
-            "enable_early_recv": args.enable_early_recv,
             "scramble": {
                 "enable": args.enable_scramble,
                 "custom_factor": args.scramble_custom_factor,

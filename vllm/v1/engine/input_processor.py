@@ -392,6 +392,7 @@ class InputProcessor:
         resumable: bool = False,
         session_id: str | None = None,
         kv_hints: KvHintsEnvelope | None = None,
+        lwd_api_key: str | None = None,
     ) -> EngineCoreRequest:
         watermarking = self._validate_params(params, supported_tasks)
         self._validate_lora(lora_request)
@@ -559,6 +560,7 @@ class InputProcessor:
             resumable=resumable,
             session_id=session_id,
             kv_hints=kv_hints,
+            lwd_api_key=lwd_api_key,
         )
 
     def _validate_prompt_len(

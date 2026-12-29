@@ -23,7 +23,6 @@ def _instance(
                     {
                         "ctrl_port": ports[index],
                         "coord_port": 8100 + index,
-                        "coord_url": f"http://{address}:{8100 + index}",
                     }
                     if ports is not None
                     else {}
@@ -49,13 +48,13 @@ def _payload(
             "clouds_num": len(clouds),
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": edges,
         "clouds": clouds,
     }
     if scene == "edge_share":
+        edges[0]["api"] = {"rpc_port": f"{edges[0]['dp'][0]['addr']}:8100"}
         payload["instance_links"] = [
             {"edge": edge, "cloud": cloud} for edge, cloud in links
         ]
@@ -213,7 +212,6 @@ def host_cluster_payload(
                     "ctrl_port": 5558,
                     "data_port": 7000,
                     "coord_port": 8100 + identity,
-                    "coord_url": f"http://10.1.0.{identity + 1}:{8100 + identity}",
                 }
             ],
             "coordination": {"enabled": True, "listen_host": "0.0.0.0"},
@@ -228,7 +226,7 @@ def host_cluster_payload(
             "data_plane_comm": "host",
             "data_plane_host": {"down_buffer_size": 32},
         },
-        "feature_ctrl": {"enable_early_recv": False},
+        "feature_ctrl": {},
         "edges": edges,
         "clouds": clouds,
         "instance_links": [
@@ -244,9 +242,13 @@ def edge_share_attach_payload(
 
     edge_share requires equal edge/cloud counts and one-to-one links, so this
     uses 3 edges and 3 clouds. Every edge is a frontend of the one shared
-    engine (primary = edge 0), whether or not it declares an ``api`` block.
+    engine (primary = edge 0); edge 0 declares the primary endpoint, while the
+    other edges may omit an ``api`` block.
     """
     addr = "10.0.0.1"
+    endpoint = f"{addr}:8100"
+    if api is None:
+        api = {0: {"rpc_port": endpoint}}
     edges: list[dict[str, Any]] = []
     for identity in range(3):
         edge: dict[str, Any] = {
@@ -267,7 +269,6 @@ def edge_share_attach_payload(
                     "ctrl_port": 5558,
                     "data_port": 7000 + identity,
                     "coord_port": 8100 + identity,
-                    "coord_url": f"http://10.1.0.{identity + 1}:{8100 + identity}",
                 }
             ],
             "coordination": {"enabled": True, "listen_host": "0.0.0.0"},
@@ -282,7 +283,7 @@ def edge_share_attach_payload(
             "data_plane_comm": "host",
             "data_plane_host": {"down_buffer_size": 32},
         },
-        "feature_ctrl": {"enable_early_recv": False},
+        "feature_ctrl": {},
         "edges": edges,
         "clouds": clouds,
         "instance_links": [

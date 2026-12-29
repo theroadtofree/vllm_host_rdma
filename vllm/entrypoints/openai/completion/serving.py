@@ -216,6 +216,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     priority=self._get_priority(request, raw_request),
                     data_parallel_rank=data_parallel_rank,
                     session_id=session_id,
+                    lwd_api_key=self._get_lwd_api_key(raw_request),
                 )
 
             generators.append(generator)

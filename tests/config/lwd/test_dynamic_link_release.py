@@ -45,6 +45,7 @@ def comm_modules(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any]:
     monkeypatch.setitem(sys.modules, logger.__name__, logger)
     network = types.ModuleType("vllm.utils.network_utils")
     network.is_valid_ipv6_address = lambda host: ":" in host
+    network.make_zmq_path = lambda scheme, host, port: f"{scheme}://{host}:{port}"
     network.split_zmq_path = lambda endpoint: ("tcp", endpoint, 0)
     monkeypatch.setitem(sys.modules, network.__name__, network)
     topology = importlib.import_module("lwd_config_under_test.topology")
@@ -58,6 +59,7 @@ def comm_modules(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any]:
     for name in (
         "lwd_link_protocol",
         "lwd_handshake",
+        "lwd_zmq_path",
         "lwd_transport",
         "lwd_control_plane",
     ):
@@ -70,7 +72,7 @@ def comm_modules(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any]:
         monkeypatch.setitem(sys.modules, module_name, module)
         spec.loader.exec_module(module)
         loaded.append(module)
-    return loaded[0], loaded[2], loaded[3]
+    return loaded[0], loaded[3], loaded[4]
 
 
 class _Socket:
@@ -110,6 +112,22 @@ def test_transport_removes_one_slot_without_renumbering_siblings(
     assert not transport.send(link.LwdFrameKind.PAYLOAD, b"removed", b"1")
     assert transport.send(link.LwdFrameKind.PAYLOAD, b"kept", b"2")
     assert third.sent[0][0][1] == b"kept"
+
+
+def test_plane_log_label_separates_role_and_instance(comm_modules: Any) -> None:
+    _, _, plane_module = comm_modules
+    spec = plane_module.LwdEdgeControlPlaneSpec(
+        instance_id="edge-135.2.0.2-r0",
+        dp_rank=0,
+        dp_size=1,
+        cloud_endpoints=(),
+        connection_ids=(),
+        cloud_dp_sizes=(),
+    )
+
+    plane = plane_module.LwdEdgeControlPlane(spec)
+
+    assert plane._label == "role=edge instance=edge-135.2.0.2-r0 dp0/1"
 
 
 def test_plane_clears_only_the_removed_connection(comm_modules: Any) -> None:
@@ -152,6 +170,50 @@ def test_plane_clears_only_the_removed_connection(comm_modules: Any) -> None:
     plane.remove_link(target, done=duplicate)
     plane._drain_pending(transport, poller)
     assert duplicate.is_set()
+
+
+def test_revoked_dynamic_hello_stops_only_the_rejected_link(
+    comm_modules: Any,
+) -> None:
+    link, _, plane_module = comm_modules
+    sibling = LwdConnectionId("edge-a", "cloud-b", 0)
+    target = LwdConnectionId("edge-a", "cloud-a", 0)
+    spec = plane_module.LwdEdgeControlPlaneSpec(
+        instance_id="edge-a",
+        dp_rank=0,
+        dp_size=1,
+        cloud_endpoints=("tcp://10.0.0.2:1", "tcp://10.0.0.1:1"),
+        connection_ids=(sibling, target),
+        cloud_dp_sizes=(1, 1),
+    )
+    plane = plane_module.LwdEdgeControlPlane(spec)
+    revoked = []
+    plane._session_revoked_callbacks = {target: lambda: revoked.append(target)}
+    plane._handshakes[sibling].cloud = link.LwdPeer("cloud-b", 0)
+    plane._handshakes[target].cloud = link.LwdPeer("cloud-a", 0)
+    sent = []
+    rejected = types.SimpleNamespace(
+        kind=link.LwdFrameKind.LINK,
+        link=1,
+        identity=None,
+        body=link.lwd_encode_link_message(
+            link.LwdLinkReject(
+                "edge has no DP0-PREPARE session or its session was revoked"
+            )
+        ),
+    )
+    transport = types.SimpleNamespace(
+        recv_all=lambda: [rejected, rejected],
+        send=lambda kind, payload, identity: sent.append(identity) or True,
+    )
+
+    plane._drain_inbound(transport)
+
+    assert revoked == [target]
+    plane._handshakes[sibling].on_hello_sent(0.0)
+    plane._handshakes[target].on_hello_sent(0.0)
+    plane._on_tick(transport, 10.0)
+    assert sent == [b"0"]
 
 
 def _release_method(relative: str, class_name: str) -> Any:

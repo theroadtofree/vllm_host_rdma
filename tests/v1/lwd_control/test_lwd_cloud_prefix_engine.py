@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
 import queue
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -21,6 +23,9 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_ledger import (
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_scheduler import (
     LwdCloudScheduler,
     _LwdRefillPending,
+)
+from vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefix_cache import (
+    LwdPrefixReservations,
 )
 from vllm.v1.lwd_control.control_scheduler.lwd_base_engine import LwdBaseEngineCore
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
@@ -802,3 +807,335 @@ def test_lwd_request_refill_gates_the_generation_and_asks_the_edge() -> None:
     scheduler.lwd_refill_sender = None
     with pytest.raises(RuntimeError, match="refill channel is not wired"):
         scheduler.lwd_request_refill(request, 0, 512, 0)
+
+
+def _refill_deadline_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[LwdCloudEngineCoreMixin, list]:
+    """One gated generation with the real abort path; only the transport is stubbed."""
+    engine = object.__new__(LwdCloudEngineCoreMixin)
+    engine.lwd_config = SimpleNamespace(
+        topology=SimpleNamespace(dynamic_membership=False), instance_id=0
+    )
+    engine.scheduler = SimpleNamespace(
+        requests={"r": object()},
+        lwd_recv_rows={},
+        pending_c2e=[],
+        _lwd_refill_gate={"r"},
+        _lwd_refill_pending={"r": _LwdRefillPending(1024, 7)},
+        _lwd_refill_deadlines={"r": time.monotonic() - 1.0},
+        lwd_prefix_reservations=Mock(),
+    )
+    engine._lwd_ledger = LwdCloudLedger(engine.scheduler)
+    engine._lwd_ledger.request_routes["r"] = LwdPeer(0, 0)
+    engine._lwd_ledger.request_nonces["r"] = 7
+    engine._lwd_ledger.request_epochs["r"] = 0
+    engine._lwd_connection_epochs = {_CONNECTION: 0}
+    engine._lwd_negotiation_waiters = {}
+    engine._lwd_request_deadlines = {}
+    engine._lwd_prompt_offsets = {}
+    engine._lwd_up_progress = {}
+    engine.aborts_queue = queue.Queue()
+    engine.input_queue = queue.Queue()
+    sent: list = []
+    monkeypatch.setattr(
+        engine,
+        "_lwd_send_until_queued",
+        lambda peer, message, **_kwargs: sent.append((peer, message)),
+    )
+    return engine, sent
+
+
+def test_refill_deadline_aborts_the_gated_generation_and_frees_its_pin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, sent = _refill_deadline_engine(monkeypatch)
+
+    engine._lwd_check_refill_deadlines(time.monotonic())
+
+    assert engine.scheduler._lwd_refill_pending == {}
+    assert engine.scheduler._lwd_refill_gate == set()
+    assert engine.scheduler._lwd_refill_deadlines == {}
+    engine.scheduler.lwd_prefix_reservations.release.assert_called_once_with("r")
+    assert [message.req_ids for _peer, message in sent] == [["r"]]
+
+
+def test_refill_deadline_waits_for_the_configured_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, sent = _refill_deadline_engine(monkeypatch)
+    engine.scheduler._lwd_refill_deadlines["r"] = time.monotonic() + 60.0
+
+    engine._lwd_check_refill_deadlines(time.monotonic())
+
+    assert engine.scheduler._lwd_refill_pending == {"r": _LwdRefillPending(1024, 7)}
+    engine.scheduler.lwd_prefix_reservations.release.assert_not_called()
+    assert sent == []
+
+
+def test_refill_deadline_drops_the_state_of_a_newer_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A gate left by a retired generation must not lock the next request
+    that reuses the id."""
+    engine, sent = _refill_deadline_engine(monkeypatch)
+    engine._lwd_ledger.request_nonces["r"] = 8
+
+    engine._lwd_check_refill_deadlines(time.monotonic())
+
+    assert engine.scheduler._lwd_refill_pending == {}
+    assert engine.scheduler._lwd_refill_gate == set()
+    assert engine.scheduler._lwd_refill_deadlines == {}
+    engine.scheduler.lwd_prefix_reservations.release.assert_not_called()
+    assert sent == []
+
+
+def test_refill_deadline_is_recorded_and_cleared_when_the_rows_land() -> None:
+    scheduler = object.__new__(LwdCloudScheduler)
+    scheduler._lwd_refill_gate = set()
+    scheduler._lwd_refill_pending = {}
+    scheduler._lwd_refill_deadlines = {}
+    scheduler.requests = {}
+    scheduler.lwd_prefix_hits = {}
+    scheduler.lwd_refill_sender = Mock()
+    scheduler.lwd_refill_timeout_s = 30.0
+    request = SimpleNamespace(request_id="r", lwd_prefix_nonce=7)
+
+    scheduler.lwd_request_refill(request, 1024, 3584, 1024)
+
+    assert 0.0 < scheduler._lwd_refill_deadlines["r"] - time.monotonic() <= 30.0
+
+    scheduler.lwd_refill_done("r", 7)
+
+    assert scheduler._lwd_refill_deadlines == {}
+
+
+def _orphan_reservations() -> LwdPrefixReservations:
+    block = SimpleNamespace(is_null=False)
+    manager = SimpleNamespace(
+        coordinator=Mock(), block_pool=Mock(), lwd_prefix_caching=False
+    )
+    manager.coordinator.find_longest_cache_hit.return_value = (([block],), 16, 0)
+    manager.coordinator.single_type_managers = (SimpleNamespace(block_size=16),)
+    reservations = LwdPrefixReservations(manager)
+    reservations.reserve(
+        SimpleNamespace(
+            request_id="r",
+            num_prompt_tokens=64,
+            block_hashes=["a", "b"],
+            skip_reading_prefix_cache=False,
+        )
+    )
+    return reservations
+
+
+def _orphan_engine(reservations: LwdPrefixReservations) -> LwdCloudEngineCoreMixin:
+    engine = object.__new__(LwdCloudEngineCoreMixin)
+    engine.scheduler = SimpleNamespace(
+        requests={}, lwd_prefix_reservations=reservations
+    )
+    engine._lwd_ledger = LwdCloudLedger(engine.scheduler)
+    engine._lwd_negotiation_waiters = {}
+    engine._lwd_request_deadlines = {}
+    return engine
+
+
+def test_orphan_reservation_is_released_after_the_grace_period() -> None:
+    reservations = _orphan_reservations()
+    engine = _orphan_engine(reservations)
+
+    engine._lwd_check_orphan_reservations(time.monotonic() + 31.0)
+
+    assert not reservations.has("r")
+
+
+def test_reservation_waits_for_the_grace_period() -> None:
+    reservations = _orphan_reservations()
+    engine = _orphan_engine(reservations)
+
+    engine._lwd_check_orphan_reservations(time.monotonic())
+
+    assert reservations.has("r")
+
+
+def test_reservation_with_a_live_request_is_kept() -> None:
+    reservations = _orphan_reservations()
+    engine = _orphan_engine(reservations)
+    engine.scheduler.requests = {"r": object()}
+
+    engine._lwd_check_orphan_reservations(time.monotonic() + 31.0)
+
+    assert reservations.has("r")
+
+
+def test_reservation_behind_a_negotiation_waiter_is_kept() -> None:
+    reservations = _orphan_reservations()
+    engine = _orphan_engine(reservations)
+    engine._lwd_negotiation_waiters = {"r": object()}
+
+    engine._lwd_check_orphan_reservations(time.monotonic() + 31.0)
+
+    assert reservations.has("r")
+
+
+def test_reservation_behind_an_execution_deadline_is_kept() -> None:
+    reservations = _orphan_reservations()
+    engine = _orphan_engine(reservations)
+    engine._lwd_request_deadlines = {"r": (time.monotonic() + 600.0, 7, 0)}
+
+    engine._lwd_check_orphan_reservations(time.monotonic() + 31.0)
+
+    assert reservations.has("r")
+
+
+def _pressure_engine(
+    reservations: LwdPrefixReservations | None, gate: set[str]
+) -> LwdCloudEngineCoreMixin:
+    engine = object.__new__(LwdCloudEngineCoreMixin)
+    engine.scheduler = SimpleNamespace(
+        requests={},
+        lwd_prefix_reservations=reservations,
+        _lwd_refill_gate=gate,
+        _lwd_refill_pending={},
+        _lwd_refill_deadlines={},
+    )
+    engine._lwd_negotiation_waiters = {}
+    engine._lwd_request_deadlines = {}
+    engine._lwd_last_reclaim_alert_s = 0.0
+    return engine
+
+
+def _pressure_reservations(count: int) -> LwdPrefixReservations:
+    block = SimpleNamespace(is_null=False)
+    manager = SimpleNamespace(
+        coordinator=Mock(), block_pool=Mock(), lwd_prefix_caching=False
+    )
+    manager.coordinator.find_longest_cache_hit.return_value = (([block],), 16, 0)
+    manager.coordinator.single_type_managers = (SimpleNamespace(block_size=16),)
+    reservations = LwdPrefixReservations(manager)
+    for index in range(count):
+        reservations.reserve(
+            SimpleNamespace(
+                request_id=f"r{index}",
+                num_prompt_tokens=64,
+                block_hashes=["a", "b"],
+                skip_reading_prefix_cache=False,
+            )
+        )
+    return reservations
+
+
+def test_reclaim_pressure_alerts_when_gated_refills_pile_up(
+    lwd_records: list[logging.LogRecord],
+) -> None:
+    engine = _pressure_engine(None, {f"r{i}" for i in range(8)})
+
+    engine._lwd_alert_reclaim_pressure(time.monotonic())
+
+    assert any("reclaim pressure: stuck_gates=8" in r.getMessage() for r in lwd_records)
+
+
+def test_reclaim_pressure_counts_unreferenced_reservations(
+    lwd_records: list[logging.LogRecord],
+) -> None:
+    engine = _pressure_engine(_pressure_reservations(8), set())
+
+    engine._lwd_alert_reclaim_pressure(time.monotonic())
+
+    assert any("unreferenced_reservations=8" in r.getMessage() for r in lwd_records)
+
+
+def test_reclaim_pressure_is_quiet_below_the_threshold(
+    lwd_records: list[logging.LogRecord],
+) -> None:
+    engine = _pressure_engine(_pressure_reservations(1), {f"r{i}" for i in range(7)})
+
+    engine._lwd_alert_reclaim_pressure(time.monotonic())
+
+    assert not any("reclaim pressure" in r.getMessage() for r in lwd_records)
+
+
+def test_reclaim_pressure_alert_is_rate_limited(
+    lwd_records: list[logging.LogRecord],
+) -> None:
+    engine = _pressure_engine(None, {f"r{i}" for i in range(8)})
+    now = time.monotonic()
+
+    engine._lwd_alert_reclaim_pressure(now)
+    engine._lwd_alert_reclaim_pressure(now + 1.0)
+
+    assert sum("reclaim pressure" in r.getMessage() for r in lwd_records) == 1
+
+
+def _gated_generation_engine(
+    nonce: int = 5,
+) -> tuple[LwdCloudEngineCoreMixin, SimpleNamespace]:
+    """One request waiting on the refill gate of its own generation."""
+    engine = object.__new__(LwdCloudEngineCoreMixin)
+    scheduler = SimpleNamespace(
+        _lwd_refill_gate={"r"},
+        _lwd_refill_pending={"r": _LwdRefillPending(8, nonce)},
+        _lwd_refill_deadlines={"r": time.monotonic() + 90.0},
+    )
+    engine.scheduler = scheduler
+    engine._lwd_ledger = LwdCloudLedger(scheduler)
+    engine._lwd_ledger.request_nonces["r"] = nonce
+    return engine, scheduler
+
+
+def test_a_duplicate_notify_keeps_the_refill_gate_of_its_generation() -> None:
+    engine, scheduler = _gated_generation_engine(nonce=5)
+
+    engine._lwd_reset_refill_state_for_generation("r", 5)
+
+    assert scheduler._lwd_refill_gate == {"r"}
+    assert "r" in scheduler._lwd_refill_pending
+
+
+def test_a_new_generation_drops_the_previous_refill_gate() -> None:
+    engine, scheduler = _gated_generation_engine(nonce=5)
+
+    engine._lwd_reset_refill_state_for_generation("r", 6)
+
+    assert scheduler._lwd_refill_gate == set()
+    assert scheduler._lwd_refill_pending == {}
+    assert scheduler._lwd_refill_deadlines == {}
+
+
+def test_sweep_drops_a_gate_without_a_pending_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, _sent = _refill_deadline_engine(monkeypatch)
+    engine.scheduler._lwd_refill_pending = {}
+
+    engine._lwd_check_refill_deadlines(time.monotonic())
+
+    assert engine.scheduler._lwd_refill_gate == set()
+    assert engine.scheduler._lwd_refill_deadlines == {}
+
+
+def test_sweep_retries_when_the_abort_leaves_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, _sent = _refill_deadline_engine(monkeypatch)
+    monkeypatch.setattr(engine, "_lwd_abort_request_safely", lambda *args: None)
+    now = time.monotonic()
+
+    engine._lwd_check_refill_deadlines(now)
+
+    # The request was not aborted, so it stays gated and retries slowly.
+    assert engine.scheduler._lwd_refill_gate == {"r"}
+    assert engine.scheduler._lwd_refill_pending != {}
+    assert engine.scheduler._lwd_refill_deadlines["r"] > now
+
+
+def test_sweep_drops_a_record_when_the_gate_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, _sent = _refill_deadline_engine(monkeypatch)
+    engine.scheduler._lwd_refill_gate = None
+
+    engine._lwd_check_refill_deadlines(time.monotonic())
+
+    assert engine.scheduler._lwd_refill_pending == {}
+    assert engine.scheduler._lwd_refill_deadlines == {}

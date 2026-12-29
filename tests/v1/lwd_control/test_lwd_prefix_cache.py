@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -662,3 +663,19 @@ def test_video_processor_config_is_none_for_a_directory_without_configs(
     )
 
     assert config is None
+
+
+def test_entries_expose_the_creation_time_for_orphan_reconciliation() -> None:
+    block = SimpleNamespace(is_null=False)
+    reservations = LwdPrefixReservations(_manager(([block],), hit=16))
+    before = time.monotonic()
+
+    assert reservations.reserve(_request()) == 16
+
+    entry = reservations.entries()["r"]
+    assert before <= entry.created_at <= time.monotonic()
+    assert entry.hit_tokens == 16
+
+    reservations.release("r")
+
+    assert reservations.entries() == {}

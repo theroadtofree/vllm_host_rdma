@@ -5,7 +5,7 @@
 
 import json
 from collections.abc import Hashable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from ipaddress import ip_address, ip_network
 from pathlib import Path
@@ -30,6 +30,10 @@ LwdCount = Annotated[int, Field(strict=True, ge=1)]
 LwdPort = Annotated[int, Field(strict=True, ge=1, le=65535)]
 LwdString = Annotated[StrictStr, Field(pattern=r"\S")]
 LwdPositiveSeconds = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+# One progress bound for peer liveness and a posted data-plane receive: a peer
+# that neither produces control/business activity nor satisfies the pending
+# receive for this long is no longer considered to be making progress.
+LWD_PEER_PROGRESS_TIMEOUT_S = 10.0
 
 
 def _canonical_json(payload: dict[str, Any]) -> bytes:
@@ -58,8 +62,7 @@ def _reject_legacy_coordination_fields(raw: Any) -> Any:
         if retired:
             names = ", ".join(sorted(retired))
             raise ValueError(
-                f"[LWD] {names} are retired; configure cloud DP "
-                "coord_port/coord_url instead"
+                f"[LWD] {names} are retired; configure cloud DP coord_port instead"
             )
     return raw
 
@@ -76,30 +79,6 @@ def _validate_source_ip(value: str | None) -> str | None:
     if address.is_unspecified or address.is_multicast:
         raise ValueError("[LWD] coordination.source_ip must be a unicast endpoint IP")
     return value
-
-
-def _validate_coord_url(value: str, coord_port: int | None) -> None:
-    if any(char.isspace() for char in value):
-        raise ValueError("[LWD] coord_url must not contain whitespace")
-    try:
-        url = urlsplit(value)
-        port = url.port
-    except ValueError as exc:
-        raise ValueError(f"[LWD] invalid coord_url: {exc}") from exc
-    if url.scheme not in ("http", "https") or not url.hostname:
-        raise ValueError("[LWD] coord_url must be an HTTP(S) endpoint with a host")
-    try:
-        address = ip_address(url.hostname)
-    except ValueError:
-        # DNS names are supported for NAT, proxies and external gateways.
-        pass
-    else:
-        if address.is_unspecified or address.is_multicast:
-            raise ValueError("[LWD] coord_url host must be a routable endpoint")
-    if coord_port is None:
-        raise ValueError("[LWD] coord_url requires coord_port on the same DP")
-    if port is None or port < 1:
-        raise ValueError("[LWD] coord_url must include a valid explicit port")
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -158,6 +137,18 @@ class LwdHostDataPlane:
     classic UCP worker/ep (UHC1 wire; where the network allows UCP
     wireup, e.g. same-rack test beds). Both peers of a link must
     match."""
+
+    seqno_gap_timeout_s: LwdPositiveSeconds = 5.0
+    """Bounded wait before querying the whole missing control interval."""
+
+    control_query_timeout_s: LwdPositiveSeconds = 10.0
+    """Bounded wait for the single seqno metadata query before forced discard."""
+
+    recv_pairing_timeout_s: LwdPositiveSeconds = 60.0
+    """Bounded wait for one posted host receive before directed cancellation."""
+
+    request_progress_idle_timeout_s: LwdPositiveSeconds = 60.0
+    """Shared UP/DOWN request-progress timeout for otherwise invisible loss."""
 
 
 LWD_API_BIND_BASE_PORT_DEFAULT = 61000
@@ -333,7 +324,13 @@ class LwdScramble:
 
 @dataclass(frozen=True, config=ConfigDict(extra="forbid"))
 class LwdFeatures:
-    enable_early_recv: StrictBool = False
+    mixed_structured_output: StrictBool = False
+    mixed_max_artifact_bytes: Annotated[
+        int, Field(strict=True, gt=0, le=64 * 1024 * 1024)
+    ] = 32 * 1024 * 1024
+    mixed_grammar_wait_timeout_s: Annotated[
+        float, Field(strict=True, gt=0, le=300, allow_inf_nan=False)
+    ] = 60.0
     scramble: LwdScramble = Field(default_factory=LwdScramble)
 
 
@@ -407,6 +404,9 @@ class LwdCoordination:
     address is not assigned to any local interface."""
     # Cloud-side fields
     listen_host: LwdString = "0.0.0.0"
+    prefix_negotiation_timeout_s: LwdPositiveSeconds = 60.0
+    """Maximum wait from prefix reservation to the first valid Range, and from
+    a refill request to the edge's refill rows."""
     probe_poll_budget: Annotated[int, Field(strict=True, gt=0)] = 32
     # Shared
     connect_timeout: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)] = (
@@ -435,10 +435,9 @@ class LwdDP:
     ctrl_port: LwdPort | None = None
     data_port: LwdPort | None = None
     coord_port: LwdPort | None = None
-    coord_url: LwdString | None = None
-    """Advertised HTTP coordination endpoint; derived from addr/coord_port
-    when omitted. Explicit URLs support DNS, NAT and gateways whose external
-    port differs from coord_port; multiple DPs may share a gateway URL."""
+    """Coordination HTTP listener of this DP: the cloud serves member HTTP and
+    direct probe/activate on ``addr:coord_port``; every DP of an instance
+    listens on its own port."""
     peer_state_port: LwdPort | None = None
     """Base watchdog state port; required on edges for peer collection."""
     gloo_fixport_base: LwdPort | None = None
@@ -450,18 +449,6 @@ class LwdDP:
     gloo_fixport_span: Annotated[int, Field(strict=True, ge=1, le=65535)] | None = None
     """Size of this DP's gloo fixport band; defaults to this DP's rank
     count (one WORLD listener per worker process)."""
-
-    @model_validator(mode="after")
-    def normalize_coord_url(self) -> "LwdDP":
-        if self.coord_url is None:
-            if self.coord_port is not None:
-                host = f"[{self.addr}]" if ":" in self.addr else self.addr
-                object.__setattr__(
-                    self, "coord_url", f"http://{host}:{self.coord_port}"
-                )
-        else:
-            _validate_coord_url(self.coord_url, self.coord_port)
-        return self
 
 
 def parse_endpoint(value: str, flag: str) -> tuple[str, int]:
@@ -527,8 +514,8 @@ class LwdInstance:
     @classmethod
     def order_dps(cls, dps: tuple[LwdDP, ...]) -> tuple[LwdDP, ...]:
         dps = tuple(sorted(dps, key=lambda dp: dp.dp_idx))
-        if [dp.dp_idx for dp in dps] != list(range(len(dps))):
-            raise ValueError("[LWD] dp_idx must be unique and contiguous from 0")
+        if len({dp.dp_idx for dp in dps}) != len(dps):
+            raise ValueError("[LWD] dp_idx must be unique")
         return dps
 
 
@@ -623,6 +610,9 @@ class LwdTopology:
     )
     digest: str = Field(default="", init=False)
     frontend_digest: str = Field(default="", init=False)
+    membership_mode: Literal["scan", "on_demand"] | None = Field(
+        default=None, init=False
+    )
 
     @classmethod
     def from_file(cls, path: str) -> "LwdTopology":
@@ -659,9 +649,14 @@ class LwdTopology:
                 ),
             )
         topology.validate_layout()
-        canonical = asdict(topology)
+        topology._refresh_digests()
+        return topology
+
+    def _refresh_digests(self) -> None:
+        canonical = asdict(self)
         canonical.pop("digest", None)
         canonical.pop("frontend_digest", None)
+        canonical.pop("membership_mode", None)
         # A default PCP size keeps the digest of a topology written before the
         # field existed, so an unchanged plan keeps its identity.
         for instance in (*canonical["edges"], *canonical["clouds"]):
@@ -672,7 +667,7 @@ class LwdTopology:
             key=lambda link: (link["edge"], link["cloud"]),
         )
         object.__setattr__(
-            topology, "digest", sha256(_canonical_json(canonical)).hexdigest()[:16]
+            self, "digest", sha256(_canonical_json(canonical)).hexdigest()[:16]
         )
         frontend = {
             key: value
@@ -685,11 +680,32 @@ class LwdTopology:
             if key not in ("edges_num", "clouds_num")
         }
         object.__setattr__(
-            topology,
+            self,
             "frontend_digest",
             sha256(_canonical_json(frontend)).hexdigest()[:16],
         )
-        return topology
+
+    def shared_config_digest(self, role: str) -> str:
+        if (
+            role != "cloud"
+            or not self.on_demand_membership
+            or self.coordination is None
+        ):
+            return self.digest
+        canonical = asdict(self)
+        for key in ("digest", "frontend_digest", "membership_mode"):
+            canonical.pop(key)
+        canonical["coordination"].pop("listen_host")
+        return sha256(_canonical_json(canonical)).hexdigest()[:16]
+
+    def with_resolved_local_instance(
+        self, name: str, dps: tuple[LwdDP, ...]
+    ) -> "LwdTopology":
+        resolved = replace(self, name=name, dp=dps)
+        object.__setattr__(resolved, "membership_mode", self.membership_mode)
+        resolved.validate_layout()
+        resolved._refresh_digests()
+        return resolved
 
     @property
     def is_host_comm(self) -> bool:
@@ -713,12 +729,16 @@ class LwdTopology:
     def dynamic_membership(self) -> bool:
         return self.deployment.dynamic_membership
 
+    @property
+    def on_demand_membership(self) -> bool:
+        return self.membership_mode == "on_demand"
+
     def local_instance(self, role: str) -> LwdInstance:
         if role not in ("edge", "cloud"):
             raise ValueError("[LWD] role must be 'edge' or 'cloud'")
         if not self.dynamic_membership:
             return self.instance(role, 0)
-        assert self.name is not None and self.dp is not None
+        assert self.dp is not None
         return LwdInstance(
             id=0, dp=self.dp, coordination=self.coordination, name=self.name
         )
@@ -802,6 +822,9 @@ class LwdTopology:
             raise ValueError("[LWD] local-only fields require dynamic_membership")
         assert self.instance_links is not None
         self._validate_instance_ids()
+        for instance in (*self.edges, *self.clouds):
+            if [dp.dp_idx for dp in instance.dp] != list(range(len(instance.dp))):
+                raise ValueError("[LWD] static dp_idx must be contiguous from 0")
         if (self.deployment.edges_num, self.deployment.clouds_num) != (
             len(self.edges),
             len(self.clouds),
@@ -868,55 +891,28 @@ class LwdTopology:
     def _validate_dynamic_layout(self) -> None:
         if self.deployment.edges_num or self.deployment.clouds_num:
             raise ValueError("[LWD] dynamic deployment instance counts must be omitted")
-        if self.name is None or self.dp is None:
-            raise ValueError("[LWD] dynamic deployment requires name and dp")
+        if self.dp is None:
+            if self.discovery is not None:
+                raise ValueError("[LWD] scan dynamic deployment requires dp")
+            return
         if len(self.dp) < 1:
             raise ValueError("[LWD] dp must contain at least 1 item")
-        if [dp.dp_idx for dp in self.dp] != list(range(len(self.dp))):
-            raise ValueError("[LWD] dp_idx must be contiguous from zero")
+        indices = [dp.dp_idx for dp in self.dp]
+        if len(set(indices)) != len(indices):
+            raise ValueError("[LWD] dp_idx must be unique")
+        if self.discovery is not None and indices != list(range(len(self.dp))):
+            raise ValueError("[LWD] scan dp_idx must be contiguous from zero")
         if (
             any(dp.ranks for dp in self.dp)
             or self.deployment.hccl_world_size is not None
         ):
             raise ValueError("[LWD] dynamic host deployment has no ranks")
-        cloud = any(
-            dp.ctrl_port is not None
-            or dp.data_port is not None
-            or dp.coord_port is not None
-            for dp in self.dp
-        )
-        if cloud and self.discovery is not None:
-            raise ValueError("[LWD] cloud must not configure discovery")
-        if cloud and (self.coordination is None or not self.coordination.enabled):
-            raise ValueError(
-                "[LWD] dynamic cloud requires enabled coordination for discovery"
-            )
-        if not cloud and self.discovery is None:
-            raise ValueError("[LWD] dynamic edge requires discovery")
-        if not cloud and (len(self.dp) != 1 or self.dp[0].dp_idx != 0):
-            raise ValueError("[LWD] dynamic edge must configure only local DP0")
-        if cloud and self.gateway.url is not None:
-            raise ValueError("[LWD] gateway.url is configured only on the edge")
-        if not cloud and self.gateway.enabled and self.gateway.url is None:
-            raise ValueError("[LWD] enabled gateway requires a URL")
-        if (
-            not cloud
-            and self.gateway.enabled
-            and (self.coordination is None or not self.coordination.enabled)
-        ):
-            raise ValueError("[LWD] dynamic gateway requires local coordination")
-        for dp in self.dp:
-            if cloud and None in (dp.ctrl_port, dp.data_port, dp.coord_port):
-                raise ValueError("[LWD] dynamic cloud DP needs ctrl/data/coord ports")
-            if not cloud and any(
-                port is not None for port in (dp.ctrl_port, dp.data_port, dp.coord_port)
-            ):
-                raise ValueError("[LWD] dynamic edge DP must not listen")
-        if cloud:
+        if self.discovery is not None:
             listeners = [
                 (dp.addr, port)
                 for dp in self.dp
                 for port in (dp.ctrl_port, dp.data_port, dp.coord_port)
+                if port is not None
             ]
             if len(set(listeners)) != len(listeners):
                 raise ValueError("[LWD] dynamic cloud listener ports must be unique")
@@ -973,7 +969,7 @@ class LwdTopology:
         for cloud in self.clouds:
             if cloud.coordination is not None and cloud.coordination.enabled:
                 for dp in cloud.dp:
-                    if dp.coord_port is None or dp.coord_url is None:
+                    if dp.coord_port is None:
                         raise ValueError(
                             "[LWD] enabled cloud coordination requires "
                             "coord_port on every DP"
@@ -986,11 +982,7 @@ class LwdTopology:
                 for link in self.instance_links
                 if link.edge == edge.id
             )
-            if any(
-                dp.coord_port is None or dp.coord_url is None
-                for cloud in linked_clouds
-                for dp in cloud.dp
-            ):
+            if any(dp.coord_port is None for cloud in linked_clouds for dp in cloud.dp):
                 raise ValueError(
                     "[LWD] enabled edge coordination requires coord_port "
                     "on every linked cloud DP"
@@ -1166,14 +1158,19 @@ class LwdTopology:
 
         A shared edge engine exists only in static ``edge_share``, so ``rpc_port``
         and ``attach`` are rejected outright in every other scene on both
-        data planes. Within ``edge_share`` the block is edge-only, has exactly
-        one field, one owner per endpoint, and every ``attach`` must resolve
-        to a declared ``rpc_port``.
+        data planes. In static ``edge_share`` edge 0 must declare the primary
+        ``api.rpc_port``. The block is edge-only, has exactly one field, one
+        owner per endpoint, and every ``attach`` must resolve to a declared
+        ``rpc_port``.
         """
         if any(cloud.api is not None for cloud in self.clouds):
             raise ValueError("[LWD] api applies to edge instances only")
         declaring = [edge for edge in self.edges if edge.api is not None]
-        if not declaring:
+        shared_engine = (
+            self.deployment.scene == "edge_share"
+            and not self.deployment.dynamic_membership
+        )
+        if not declaring and not shared_engine:
             return
         if self.deployment.scene != "edge_share":
             raise ValueError(
@@ -1221,6 +1218,12 @@ class LwdTopology:
                         f"[LWD] edge {edge.id} attaches to {api.attach}, "
                         "which no edge declares as api.rpc_port"
                     )
+        if shared_engine:
+            primary = next((edge for edge in self.edges if edge.id == 0), None)
+            if primary is None or primary.api is None or primary.api.rpc_port is None:
+                raise ValueError(
+                    "[LWD] edge_share requires edge 0 to declare api.rpc_port"
+                )
 
     def _validate_scene(self) -> None:
         """Validate logical instance shape, independently of physical host count."""
@@ -1452,8 +1455,8 @@ def _relaxed_edge_snapshot(
     snapshot: dict[str, Any], added_clouds: set[int]
 ) -> dict[str, Any]:
     """R2 no-op on this schema: an existing EDGE never needs an edit when
-    clouds are added, because a new cloud's coordination URL lives in the
-    cloud's own instance block (``LwdDP.coord_url``), not in the edge's
+    clouds are added, because a new cloud's coordination port lives in the
+    cloud's own instance block (``LwdDP.coord_port``), not in the edge's
     coordination. The old-branch exemption (growing an edge's
     ``coordination.control_url_map``) targeted a field this schema retired
     — ``LwdCoordination.reject_legacy_fields`` rejects it outright — so R2
@@ -1483,8 +1486,8 @@ def diff_topology(
       coordination block included — which also pins every realized
       connection and rules out shrink (scale-in keeps its existing
       kill + liveness semantics). No exemption is needed on this
-      schema: a new cloud's coordination URL lives in the cloud's own
-      ``LwdDP.coord_url`` block, so adding a cloud requires no edit to
+      schema: a new cloud's coordination port lives in the cloud's own
+      ``LwdDP.coord_port`` field, so adding a cloud requires no edit to
       any existing instance (the old-branch ``control_url_map``
       exemption targeted a field this schema retired);
     * R3 links are addition-only: a swap of realized links is a change;

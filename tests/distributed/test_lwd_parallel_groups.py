@@ -44,6 +44,13 @@ def _topology(
     clouds: list[dict[str, Any]],
     links: list[tuple[int, int]],
 ) -> LwdTopology:
+    if scene == "edge_share":
+        for edge in edges:
+            if edge["id"] == 0:
+                edge["api"] = {
+                    "rpc_port": f"{edge['dp'][0]['addr']}:8100",
+                }
+                break
     world_size = len(
         {rank for dps in (*edges, *clouds) for dp in dps["dp"] for rank in dp["ranks"]}
     )
@@ -56,7 +63,6 @@ def _topology(
                 "clouds_num": len(clouds),
             },
             "feature_ctrl": {
-                "enable_early_recv": False,
                 "scramble": {
                     "enable": False,
                     "custom_factor": None,
@@ -572,7 +578,7 @@ def _host_config(
                 "clouds_num": 1,
                 "data_plane_comm": "host",
             },
-            "feature_ctrl": {"enable_early_recv": False},
+            "feature_ctrl": {},
             "edges": [
                 {
                     "id": 0,

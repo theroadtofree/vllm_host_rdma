@@ -32,6 +32,7 @@ class LwdEdgeCommand:
     descriptor: LwdCloudDescriptor
     request: LwdPrepareRequest
     key: LwdConnectionKey | None = None
+    drain_timeout_s: float | None = None
     future: Future[None] = field(default_factory=Future)
 
 
@@ -43,12 +44,19 @@ class LwdEdgeRuntime(Protocol):
     def wait_host(self, connection: LwdDPConnection, timeout_s: float) -> bool: ...
 
     def start_control(
-        self, connection: LwdDPConnection, request: LwdPrepareRequest
+        self,
+        connection: LwdDPConnection,
+        request: LwdPrepareRequest,
+        cloud_dp_size: int,
     ) -> None: ...
 
     def open_route(self, connection_id: LwdConnectionKey) -> None: ...
 
-    def begin_release(self, connection_id: LwdConnectionKey) -> None: ...
+    def begin_release(
+        self, connection_id: LwdConnectionKey, *, abort_requests: bool = True
+    ) -> None: ...
+
+    def abort_release(self, connection_id: LwdConnectionKey) -> None: ...
 
     def connection_idle(self, connection_id: LwdConnectionKey) -> bool: ...
 
@@ -84,6 +92,8 @@ class LwdEdgeRuntimeConnector:
         self._release_waiters: dict[LwdConnectionKey, list[LwdEdgeCommand]] = {}
         self._retired: dict[LwdConnectionKey, str] = {}
         self._released: set[tuple[LwdConnectionKey, str]] = set()
+        self._drain_deadlines: dict[LwdConnectionKey, float] = {}
+        self._drain_aborted: set[LwdConnectionKey] = set()
 
     @property
     def pending(self) -> tuple[LwdConnectionKey, ...]:
@@ -142,6 +152,8 @@ class LwdEdgeRuntimeConnector:
         key = command.key
         if key is None:
             raise ValueError("[LWD] a release command requires its cloud DP")
+        if command.drain_timeout_s is not None and command.drain_timeout_s < 0:
+            raise ValueError("[LWD] drain_timeout_s must be non-negative")
         for commands in (self._connecting, self._pending):
             pending = commands.get(key)
             if pending is None:
@@ -172,8 +184,12 @@ class LwdEdgeRuntimeConnector:
         ):
             if (connection_id, command.request.session) in self._released:
                 continue
-            self._runtime.begin_release(connection_id)
+            self._runtime.begin_release(
+                connection_id, abort_requests=command.drain_timeout_s is None
+            )
         self._retired[key] = command.request.session
+        if command.drain_timeout_s is not None:
+            self._drain_deadlines[key] = self._monotonic() + command.drain_timeout_s
         self._releasing[key] = command
         self.poll()
 
@@ -189,7 +205,11 @@ class LwdEdgeRuntimeConnector:
                 if not self._runtime.wait_host(connecting.connection, 0.0):
                     continue
                 self._connecting.pop(key, None)
-                self._runtime.start_control(connecting.connection, command.request)
+                self._runtime.start_control(
+                    connecting.connection,
+                    command.request,
+                    command.descriptor.cloud_dp_size or len(command.descriptor.dp),
+                )
                 self._pending[key] = command
             except Exception as exc:
                 self._connecting.pop(key, None)
@@ -197,6 +217,14 @@ class LwdEdgeRuntimeConnector:
                     command.future.set_exception(exc)
                 raise
         for key, command in tuple(self._releasing.items()):
+            deadline = self._drain_deadlines.get(key)
+            if (
+                deadline is not None
+                and self._monotonic() >= deadline
+                and key not in self._drain_aborted
+            ):
+                self._runtime.abort_release(key)
+                self._drain_aborted.add(key)
             if not self._runtime.connection_idle(key):
                 continue
             waiters = [command, *self._release_waiters.get(key, ())]
@@ -205,12 +233,16 @@ class LwdEdgeRuntimeConnector:
             except Exception as exc:
                 self._releasing.pop(key, None)
                 self._release_waiters.pop(key, None)
+                self._drain_deadlines.pop(key, None)
+                self._drain_aborted.discard(key)
                 for waiter in waiters:
                     if not waiter.future.done():
                         waiter.future.set_exception(exc)
                 raise
             self._releasing.pop(key, None)
             self._release_waiters.pop(key, None)
+            self._drain_deadlines.pop(key, None)
+            self._drain_aborted.discard(key)
             self._released.add((key, command.request.session))
             for waiter in waiters:
                 if not waiter.future.done():
@@ -260,6 +292,8 @@ class LwdEdgeRuntimeConnector:
         self._params_ready.clear()
         self._releasing.clear()
         self._release_waiters.clear()
+        self._drain_deadlines.clear()
+        self._drain_aborted.clear()
         for command in pending:
             if not command.future.done():
                 command.future.set_exception(
@@ -290,20 +324,42 @@ class LwdEdgeConnectionDriver:
         )
         if self._release_timeout_s <= 0:
             raise ValueError("[LWD] release_timeout_s must be positive")
-        self._descriptors: dict[str, LwdCloudDescriptor] = {}
-        self._requests: dict[str, LwdPrepareRequest] = {}
+        self._descriptors: dict[str | LwdConnectionKey, LwdCloudDescriptor] = {}
+        self._requests: dict[str | LwdConnectionKey, LwdPrepareRequest] = {}
         self._commands: dict[LwdConnectionKey, LwdEdgeCommand] = {}
         self._released: dict[LwdConnectionKey, str] = {}
-        self._activated: set[str] = set()
+        self._activated: set[str | LwdConnectionKey] = set()
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _state_key(
+        descriptor: LwdCloudDescriptor,
+        request: LwdPrepareRequest,
+        dp_idx: int | None = None,
+    ) -> str | LwdConnectionKey:
+        if descriptor.cloud_dp_size is None:
+            return descriptor.cloud_name
+        if dp_idx is None:
+            dp_idx = descriptor.dp[0].dp_idx
+        return LwdConnectionKey(request.edge_name, descriptor.cloud_name, dp_idx)
+
+    def _request_for_view(self, view: LwdEdgeView) -> LwdPrepareRequest:
+        with self._lock:
+            for descriptor, request in zip(
+                self._descriptors.values(), self._requests.values(), strict=True
+            ):
+                if descriptor == view.descriptor and request.session == view.session:
+                    return request
+        raise ValueError("[LWD] release requires the owning session")
 
     def prepare(
         self, descriptor: LwdCloudDescriptor, request: LwdPrepareRequest
     ) -> None:
+        state_key = self._state_key(descriptor, request)
         with self._lock:
             if (
-                self._descriptors.get(descriptor.cloud_name) == descriptor
-                and self._requests.get(descriptor.cloud_name) == request
+                self._descriptors.get(state_key) == descriptor
+                and self._requests.get(state_key) == request
             ):
                 return
         response = self._post_json(
@@ -322,8 +378,8 @@ class LwdEdgeConnectionDriver:
         ):
             raise ValueError("[LWD] cloud PREPARE returned an invalid session")
         with self._lock:
-            self._descriptors[descriptor.cloud_name] = descriptor
-            self._requests[descriptor.cloud_name] = request
+            self._descriptors[state_key] = descriptor
+            self._requests[state_key] = request
 
     def connect(self, key: LwdConnectionKey, request: LwdPrepareRequest) -> None:
         with self._lock:
@@ -337,7 +393,10 @@ class LwdEdgeConnectionDriver:
                     self._commands.pop(key, None)
                     command = None
             if command is None:
-                descriptor = self._descriptors[key.cloud_name]
+                state_key: str | LwdConnectionKey = key
+                if state_key not in self._descriptors:
+                    state_key = key.cloud_name
+                descriptor = self._descriptors[state_key]
                 command = LwdEdgeCommand("connect", descriptor, request, key)
                 self._commands[key] = command
                 submit = True
@@ -350,28 +409,26 @@ class LwdEdgeConnectionDriver:
         command.future.result(timeout=self._command_timeout_s)
 
     def on_ready(self, view: LwdEdgeView) -> None:
+        request = self._request_for_view(view)
+        state_key = self._state_key(view.descriptor, request)
         with self._lock:
-            if view.descriptor.cloud_name in self._activated:
+            if state_key in self._activated:
                 return
-            command = LwdEdgeCommand(
-                "activate", view.descriptor, self._requests[view.descriptor.cloud_name]
-            )
+            command = LwdEdgeCommand("activate", view.descriptor, request)
         self._submit(command)
         command.future.result(timeout=self._command_timeout_s)
         with self._lock:
-            self._activated.add(view.descriptor.cloud_name)
+            self._activated.add(state_key)
 
     def check_session(self, view: LwdEdgeView) -> LwdSessionVerdict:
-        cloud_name = view.descriptor.cloud_name
+        try:
+            request = self._request_for_view(view)
+        except ValueError:
+            return LwdSessionVerdict.UNKNOWN
+        state_key = self._state_key(view.descriptor, request)
         with self._lock:
-            descriptor = self._descriptors.get(cloud_name)
-            request = self._requests.get(cloud_name)
-        if (
-            descriptor is None
-            or request is None
-            or descriptor != view.descriptor
-            or request.session != view.session
-        ):
+            descriptor = self._descriptors.get(state_key)
+        if descriptor != view.descriptor:
             return LwdSessionVerdict.UNKNOWN
         try:
             response = self._post_json(
@@ -396,17 +453,20 @@ class LwdEdgeConnectionDriver:
             return LwdSessionVerdict.LIVE
         return LwdSessionVerdict.UNKNOWN
 
-    def release(self, view: LwdEdgeView) -> None:
+    def release(
+        self, view: LwdEdgeView, *, drain_timeout_s: float | None = None
+    ) -> None:
         descriptor = view.descriptor
-        request = self._requests[descriptor.cloud_name]
-        if request.session != view.session:
-            raise ValueError("[LWD] release requires the owning session")
+        request = self._request_for_view(view)
+        state_key = self._state_key(descriptor, request)
         for key in descriptor.connection_keys(request.edge_name):
             with self._lock:
                 first_release = self._released.get(key) != request.session
             if not first_release:
                 continue
-            release = LwdEdgeCommand("release", descriptor, request, key)
+            release = LwdEdgeCommand(
+                "release", descriptor, request, key, drain_timeout_s=drain_timeout_s
+            )
             self._submit(release)
             release.future.result(timeout=self._release_timeout_s)
             with self._lock:
@@ -444,9 +504,9 @@ class LwdEdgeConnectionDriver:
             raise LwdRemoteReleaseError(descriptor.cloud_name) from exc
         finally:
             with self._lock:
-                self._activated.discard(descriptor.cloud_name)
-                self._descriptors.pop(descriptor.cloud_name, None)
-                self._requests.pop(descriptor.cloud_name, None)
+                self._activated.discard(state_key)
+                self._descriptors.pop(state_key, None)
+                self._requests.pop(state_key, None)
                 for key in descriptor.connection_keys(request.edge_name):
                     self._commands.pop(key, None)
 

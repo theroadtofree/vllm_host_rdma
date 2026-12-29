@@ -332,6 +332,7 @@ def _shard_grammar_output(
         structured_output_request_ids=local_ids,
         grammar_bitmask=local_bitmask,
         num_acceptable_drafts=num_acceptable,
+        use_xgrammar_apply=grammar_output.use_xgrammar_apply,
     )
 
 

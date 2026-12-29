@@ -47,7 +47,11 @@ def lwd_grammar_ready(request: Any, blocked_status: object) -> bool:
     if request.status is not blocked_status:
         return True
     structured_request = request.structured_output_request
-    return bool(structured_request and structured_request.grammar)
+    if structured_request is None:
+        return False
+    if getattr(structured_request, "uses_remote_grammar", False):
+        return structured_request.is_grammar_ready
+    return bool(structured_request.grammar)
 
 
 def lwd_pick_prefill_batch(

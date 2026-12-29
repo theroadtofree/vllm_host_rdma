@@ -7,9 +7,9 @@
 ``data_plane_comm: host`` has no global comm domain: the edge and the cloud run
 as separate torch worlds, so link endpoints derive from identity alone --
 ``lwd_config.role``, ``instance_id`` and the per-connection ``LwdDPConnection``
-from ``lwd_config.connections`` (whose ``connection_id`` carries edge/cloud/dp
-and whose DPs carry addr/data_port; topology ranks are absent in host mode, and
-in edge_share the view spans every logical edge of the shared engine). No
+entries from ``lwd_config.initial_connections`` (whose ``connection_id``
+carries edge/cloud/dp and whose DPs carry addr/data_port; topology ranks are
+absent in host mode). Membership-admitted links are added after startup. No
 global ranks, no LwdParallelGroupsSpec, no world collectives.
 
 Link model:
@@ -24,10 +24,10 @@ Link model:
     full-duplex, so which side binds the handshake socket is independent of
     the data direction);
   * endpoint process within an instance: dp_rank == dp_idx and (PCP rank 0, TP rank 0);
-  * warmup: only the edge waits for its links (``wait_ready``, budget
+  * warmup: only the edge waits for its initial links (``wait_ready``, budget
     HS_TIMEOUT_S + 5). The cloud starts before the edges, so it just reports
     the listener bound and adopts edges asynchronously; no cross-world barrier
-    exists to join.
+    exists to join. Membership-admitted links are added after startup.
 
 Block sizing comes from the topology (``deployment.data_plane_host``):
 ``up_buffer_size`` (None = derived per model by ``ucx_block_policy``) and
@@ -136,6 +136,8 @@ class LwdHostLinkPlan:
     down_buffer_count: int
     qos: LwdQosDataPlane
     sidecar: bool
+    recv_pairing_timeout_s: float = 60.0
+    seqno_gap_timeout_s: float = 5.0
     backend: Literal["uct", "ucp"] = "uct"
 
 
@@ -395,9 +397,10 @@ def _register_peer_restart(
         handler(connection, channel, op, drop_early_recv)
 
     io.on_peer_restart(on_restart)
+    io.on_broken(lambda _error: on_restart())
 
 
-def _teardown_cloud_dp(cloud_id: int, dp_idx: int, reason: str) -> None:
+def _teardown_cloud_dp(cloud_id: int | str, dp_idx: int, reason: str) -> None:
     """Restart verdict from the edge's liveness sweep (phase 2): fail every
     local IO of that (cloud, dp) so a dead peer holds no zombie endpoint.
     In-flight ops end with ERROR (the containment settles them per
@@ -415,7 +418,7 @@ def _teardown_cloud_dp(cloud_id: int, dp_idx: int, reason: str) -> None:
     if not ios:
         return
     lwd_logger.error(
-        "[LWD] cloud restart hook: tearing down %d link(s) of cloud=%d dp=%d (%s)",
+        "[LWD] cloud restart hook: tearing down %d link(s) of cloud=%s dp=%d (%s)",
         len(ios),
         cloud_id,
         dp_idx,
@@ -494,12 +497,13 @@ def lwd_init_host_channels() -> None:
     instance_id = lwd_config.instance_id
     # The LwdConfig view, not the per-instance topology view: in edge_share
     # the ONE shared edge engine must own every logical edge's connections,
-    # as the scheduler, control plane and queue consumers do. A per-instance
-    # view here would leave the other frontends' connections without IO and
-    # fail their submits with "no host send IO".
-    connections = lwd_config.connections
+    # as the scheduler, control plane and queue consumers do. Use the initial
+    # set so a plan-mode edge starts with no active pairs; its member runtime
+    # adds each link once the cloud is ready.
+    connections = lwd_config.initial_connections
     dynamic = lwd_config.topology.dynamic_membership
-    if not connections and not dynamic:
+    plan_edge = role == "edge" and lwd_config.topology.is_static_edge_share_plan
+    if not connections and not (dynamic or plan_edge):
         raise RuntimeError(
             f"[LWD] no DP connections for role={role} instance={instance_id}"
         )
@@ -527,6 +531,7 @@ def lwd_init_host_channels() -> None:
     )
 
     qos = _qos_data_plane()
+    host_plane = _host_plane()
     plan = LwdHostLinkPlan(
         role=role,
         device=get_current_vllm_config().device_config.device_type,
@@ -536,7 +541,9 @@ def lwd_init_host_channels() -> None:
         down_buffer_count=down_count,
         qos=qos,
         sidecar=_sidecar,
-        backend=getattr(_host_plane(), "backend", "uct"),
+        recv_pairing_timeout_s=host_plane.recv_pairing_timeout_s,
+        seqno_gap_timeout_s=host_plane.seqno_gap_timeout_s,
+        backend=getattr(host_plane, "backend", "uct"),
     )
     listener_conns = endpoint_conns
     if (
@@ -545,7 +552,7 @@ def lwd_init_host_channels() -> None:
         and not listener_conns
         and _my_instance_rank() == lwd_dp_endpoint_rank()
     ):
-        local_dp = lwd_config.instance.dp[dp_rank]
+        local_dp = lwd_config.local_dp(dp_rank)
         cloud_name = lwd_config.instance.name
         assert cloud_name is not None
         listener_conns = [
@@ -602,17 +609,22 @@ def lwd_init_host_channels() -> None:
         lwd_dp_endpoint_rank(),
         sorted(f"e{e}c{c}/{d}/{ch.value}/{op}" for e, c, d, ch, op in _UCX_IOS),
     )
-    if role == "edge" and (connections or not dynamic):
+    if role == "edge" and (connections or not (dynamic or plan_edge)):
         # Only the EDGE waits for its links (old-branch semantics: the
         # cloud starts before edges -- its listener is bound and each edge
         # is adopted asynchronously as it connects; blocking here would
         # deadlock a cloud-first deployment within the warmup timeout).
         lwd_warm_up_host_channels()
-    else:
+    elif role == "cloud":
         lwd_logger.info(
             "[LWD] host cloud listener ready; waiting for %d edge link(s) "
             "asynchronously",
             len(_UCX_IOS),
+        )
+    else:
+        lwd_logger.info(
+            "[LWD] host edge data plane initialized with no active links; "
+            "runtime membership will add them"
         )
     # Linked teardown (peer-restart line, phase 2): the edge engine's
     # liveness verdicts fire this hook. The cloud engine registers it too,
@@ -696,6 +708,8 @@ def _build_connection_ios(
                     # device-derived-source mismatch warning.
                     dp_addr=conn.edge.addr,
                     submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
+                    recv_pairing_timeout_s=plan.recv_pairing_timeout_s,
+                    seqno_gap_timeout_s=plan.seqno_gap_timeout_s,
                 ),
             )
             # Dynamic cloud sessions are reset by PREPARE before ZMQ admission.
@@ -805,8 +819,7 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
     # Rare success event (once per runtime connection): kept at error so
     # error-only deployments still see the data-plane build.
     lwd_logger.error(
-        "[LWD] runtime link built: connection %s -> %s:%s "
-        "(role=%s, host total %d MiB)",
+        "[LWD] runtime link built: connection %s -> %s:%s (role=%s, host total %d MiB)",
         conn.connection_id,
         conn.cloud.addr,
         conn.cloud.data_port,
@@ -993,6 +1006,11 @@ def lwd_get_host_io(
 
 
 def lwd_destroy_host_channels(timeout: float = 2.0) -> None:
+    # Queue-held snapshots belong to the data-plane service, not the IO registry.
+    # Drain them before stopping the senders that own the remaining snapshots.
+    from ..lwd_data_plane import lwd_get_data_plane
+
+    lwd_get_data_plane().shutdown(timeout=timeout)
     global _UCX_CHANNELS_INITIALIZED
     for key, io in list(_UCX_IOS.items()):
         try:

@@ -1,37 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""LWD control-plane diagnostics hub: on-the-spot switch reads, spec
-acceptance-rate observation, diagnostic-bypass predicates and payload
-extraction, debug instrumentation forwarding.
+"""LWD control-plane diagnostics hub: spec acceptance-rate observation
+and debug instrumentation forwarding.
 
 Functional classes (schedulers/engines) touch diagnostics only through
 this module — no scattered env reads, no direct import of
 vllm.v1.lwd_debug; diagnostic logic stays unmixed with functional
-interfaces, so adding/removing switches/bypasses/observations only
-changes this file. Boundary: this module only produces "predicates and
-data" (switch booleans, bypass row sets, cumulative counters); it holds
-no execution adapters (executor-boundary contracts such as futures and
-fake outputs belong to the engine).
-
-Diagnostic behavior definitions (troubleshooting semantics):
-  - SKIP_SAMPLE (edge skips sampling): the cloud piggybacks this
-    step's per-request accepted token ids on c2e, and the edge skips
-    the lm_head sampling reconstruction;
-  - DISABLE_DOWN (full passthrough): the cloud does not collect and
-    sends no DOWN tensors; c2e carries the token ids directly with
-    hidden=0, and the edge harvests and delivers them as-is.
-Both are strictly == "1" and read on the spot at each call site
-(changing the env in-process takes effect immediately; same name and
-semantics as the read in vllm-ascend envs.py).
+interfaces, so adding/removing observations only changes this file.
+Boundary: this module only produces "predicates and data" (cumulative
+counters, row predicates); it holds no execution adapters
+(executor-boundary contracts such as futures and fake outputs belong to
+the engine).
 """
 
 from __future__ import annotations
 
-import os
 import time
-
-_LWD_ENV_PREFIX = "VLLM_ASCEND_LWD_"
 
 # Periodic log interval for the spec acceptance rate (counters are
 # resident, logged periodically)
@@ -80,25 +65,6 @@ class _LwdDebugNoOp:
 class LwdControlDiag:
     """The single home of control-plane diagnostic logic (functional
     classes reach diagnostics via this class / module)."""
-
-    # ------------------------------------------------------------------ #
-    # Switches (read on the spot at each call site, strictly == "1")     #
-    # ------------------------------------------------------------------ #
-    @staticmethod
-    def token_passthrough_enabled() -> bool:
-        """Cloud-side master switch of the diagnostic bypass: True when
-        either SKIP_SAMPLE (edge skips sampling) / DISABLE_DOWN (full
-        passthrough) is on."""
-        return (
-            os.getenv(_LWD_ENV_PREFIX + "EDGE_SKIP_SAMPLE") == "1"
-            or os.getenv(_LWD_ENV_PREFIX + "DISABLE_DOWN") == "1"
-        )
-
-    @staticmethod
-    def disable_down_enabled() -> bool:
-        """DISABLE_DOWN diagnostic switch: the cloud does not collect /
-        sends no DOWN; the edge delivers via passthrough."""
-        return os.getenv(_LWD_ENV_PREFIX + "DISABLE_DOWN") == "1"
 
     # ------------------------------------------------------------------ #
     # Debug instrumentation forwarding (sole lwd_debug import point)     #
@@ -189,65 +155,6 @@ class LwdControlDiag:
             self._spec_accepted,
             self._spec_draft_tokens,
         )
-
-    # ------------------------------------------------------------------ #
-    # Diagnostic bypass payloads                                         #
-    # ------------------------------------------------------------------ #
-    @staticmethod
-    def step_token_ids(engine_core_outputs) -> dict[str, list[int]]:
-        """Per-request new_token_ids for this step (indexed by
-        request_id), shared by the bypass payloads."""
-        ids_by_req: dict[str, list[int]] = {}
-        for outputs in engine_core_outputs.values():
-            for out in outputs.outputs:
-                ids_by_req[out.request_id] = list(out.new_token_ids)
-        return ids_by_req
-
-    @staticmethod
-    def bypass_token_payload(
-        req_ids: list[str], engine_core_outputs
-    ) -> list[list[int]]:
-        """SKIP_SAMPLE bypass: per-request accepted token ids aligned to
-        the c2e row set; absent rows are padded empty (positionally
-        aligned with req_ids)."""
-        ids_by_req = LwdControlDiag.step_token_ids(engine_core_outputs)
-        return [ids_by_req.get(rid, []) for rid in req_ids]
-
-    @staticmethod
-    def disable_down_rows(engine_core_outputs) -> dict[str, list[int]]:
-        """DISABLE_DOWN passthrough row set: this step's per-request
-        tokens + empty rows padded for requests that only appear in
-        finished_requests (carrying the ABORT finish code); an empty
-        step yields an empty dict (nothing to deliver, no empty notify
-        is sent)."""
-        ids_by_req = LwdControlDiag.step_token_ids(engine_core_outputs)
-        for outputs in engine_core_outputs.values():
-            for rid in outputs.finished_requests or ():
-                ids_by_req.setdefault(rid, [])
-        return ids_by_req
-
-    @staticmethod
-    def bypass_unembed_rows(batch) -> tuple[list[str], list[list[int]]] | None:
-        """DISABLE_DOWN passthrough predicate and row set: returns
-        (req_ids, bypass token rows) when the batch is UNEMBED and the
-        notify carries bypass tokens (hidden=0), else None. Produces
-        data only, no execution adapters — the passthrough future /
-        fake output is wrapped by the edge engine."""
-        if batch is None:
-            return None
-        from vllm.v1.core.sched.output import LwdBatchType
-
-        if (
-            batch.batch_type == LwdBatchType.LWD_UNEMBED
-            and LwdControlDiag.disable_down_enabled()
-            and batch.batch_meta.token_ids
-        ):
-            meta = batch.batch_meta
-            return (
-                list(meta.req_ids),
-                [list(t) for t in meta.token_ids],
-            )
-        return None
 
     # ------------------------------------------------------------------ #
     # EOS tail-kill root-cause localization ([Lwd][eos-trace], silent)   #

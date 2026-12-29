@@ -56,13 +56,12 @@
 | `LwdAbortNotify` · 边 → 云 | `request_id` | `str`，必填 | 固定 | 云端要取消的请求 ID。云端取消对应请求，并释放它的缓存预留。 |
 | `LwdAbortNotify` · 边 → 云 | `prefix_nonce` | `int`，`0` | 固定 | 带上取消时的请求轮次。云端过滤已处理过或未知轮次的取消，并记住取消先于登记到达的轮次。`0` 是旧消息的默认值。 |
 | `LwdAbortNotify` · 边 → 云 | `extra` | 字典，内存默认 `None` | 容器 | 取消消息本轮没有可变字段，`extra` 发 `{}`。 |
-| `LwdC2eNotify` · 云 → 边 | `hidden_num_elements` | `int`，必填 | 固定 | 这一批 DOWN 隐状态有多少个元素。边端据此准备接收。`0` 表示这批不带 DOWN 隐状态，例如只通知结束或开启诊断直通。 |
+| `LwdC2eNotify` · 云 → 边 | `hidden_num_elements` | `int`，必填 | 固定 | 这一批 DOWN 隐状态有多少个元素。边端据此准备接收。`0` 表示这批不带 DOWN 隐状态，例如只通知结束或错误结算。 |
 | `LwdC2eNotify` · 云 → 边 | `top_id_ths` | `list[list[int]]`，必填 | 固定 | 云端选中的 token 在候选里的排名，按请求分组。边端结合 DOWN 隐状态和这些排名找回真正的 token ID。 |
 | `LwdC2eNotify` · 云 → 边 | `num_accepted_tokens` | `list[int]`，必填 | 固定 | 列出这一步每条请求实际接收了几个新 token。普通回包里，边端据此切分结果并判断要交付多少 token。 |
 | `LwdC2eNotify` · 云 → 边 | `req_ids` | `list[str]`，必填 | 固定 | 这一批回给哪些请求，按结果的顺序排列。边端据此把 token、结束原因和轮次对到各请求。 |
 | `LwdC2eNotify` · 云 → 边 | `finish_reasons` | `list[int]`，`[]` | 固定 | 按请求排列的结束原因。`-1` 表示还在生成，其他值是结束原因编号，例如达到长度上限或报错。 |
-| `LwdC2eNotify` · 云 → 边 | `down_seqno` | `int`，`-1` | 固定 | 这一批 DOWN 隐状态的编号。边端用它把结果通知和隐状态配对。诊断直通省掉 DOWN 隐状态时会填 `-1`。 |
-| `LwdC2eNotify` · 云 → 边 | `token_ids` | `list[list[int]]`，`[]` | 固定 | 诊断直通时直接带云端已选好的 token ID，边端可直接交付。普通回包通过排名找回 token，字段为空。 |
+| `LwdC2eNotify` · 云 → 边 | `down_seqno` | `int`，`-1` | 固定 | 这一批 DOWN 隐状态的编号。边端用它把结果通知和隐状态配对。不带 DOWN 隐状态的结束或错误结算通知会填 `-1`。 |
 | `LwdC2eNotify` · 云 → 边 | `prefix_nonces` | `list[int]`，`[]` | 固定 | 与 `req_ids` 一一对应的请求轮次号。有这份列表时，边端跳过属于旧轮次的结果。 |
 | `LwdC2eNotify` · 云 → 边 | `extra` | 字典，内存默认 `None` | 容器 | 结果通知本轮没有可变字段，`extra` 发 `{}`。 |
 | `LwdCloudParamsNotify` · 云 → 边 | `max_num_batched_tokens` | `int`，必填 | 固定 | 云端每步允许调度的 token 总数。边端收到配置时核对双方的值。 |

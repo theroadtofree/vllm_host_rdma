@@ -26,6 +26,7 @@ from .lwd_edge_driver import (
     LwdEdgeConnectionDriver,
     LwdEdgeRuntimeConnector,
 )
+from .lwd_on_demand import lwd_create_on_demand_pool
 from .lwd_protocol import LwdConnectionKey
 from .lwd_sessions import LwdEdgeMembership
 
@@ -35,19 +36,28 @@ if TYPE_CHECKING:
         LwdEdgeEngineCore,
     )
 
+    from .lwd_connection_pool import LwdOnDemandConnectionPool
+
 
 def _lwd_make_connection(command: LwdEdgeCommand) -> LwdDPConnection:
     from vllm.config.lwd import LwdConnectionId, LwdDP, LwdDPConnection
 
     key = command.key
     assert key is not None
-    endpoint = command.descriptor.dp[key.dp_idx]
+    endpoint = next(
+        endpoint for endpoint in command.descriptor.dp if endpoint.dp_idx == key.dp_idx
+    )
+    coord_port = endpoint.coord_port
+    if coord_port is None and (
+        key.dp_idx == 0 or command.descriptor.cloud_dp_size is not None
+    ):
+        coord_port = command.descriptor.coord_port
     cloud = LwdDP(
         dp_idx=endpoint.dp_idx,
         addr=endpoint.addr,
         ctrl_port=endpoint.ctrl_port,
         data_port=endpoint.data_port,
-        coord_port=command.descriptor.coord_port if key.dp_idx == 0 else None,
+        coord_port=coord_port,
     )
     return LwdDPConnection(
         LwdConnectionId(key.edge_name, key.cloud_name, key.dp_idx), command.edge, cloud
@@ -94,6 +104,11 @@ class LwdEdgeRuntimeAdapter:
         self._engine = engine
         self._connection_factory = connection_factory
         self._zmq_path = zmq_path
+        self._release_request_ids: dict[tuple[str, int], tuple[str, ...]] = {}
+        self._connection_pool: LwdOnDemandConnectionPool | None = None
+
+    def bind_connection_pool(self, pool: LwdOnDemandConnectionPool) -> None:
+        self._connection_pool = pool
 
     @property
     def edge_name(self) -> str:
@@ -154,7 +169,9 @@ class LwdEdgeRuntimeAdapter:
                 f"exactly one Worker endpoint; results={results!r}"
             )
 
-    def start_control(self, connection: LwdDPConnection, request: Any) -> None:
+    def start_control(
+        self, connection: LwdDPConnection, request: Any, cloud_dp_size: int
+    ) -> None:
         from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import LwdEdgeControlPlane
         from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdLinkRegistration
         from vllm.v1.lwd_control.lwd_comm.lwd_source_addr import lwd_ctrl_dp_source
@@ -163,6 +180,20 @@ class LwdEdgeRuntimeAdapter:
         assert isinstance(plane, LwdEdgeControlPlane)
         cloud = connection.cloud
         assert cloud.ctrl_port is not None
+        pool = self._connection_pool
+        on_session_revoked = (
+            partial(
+                pool.invalidate,
+                LwdConnectionKey(
+                    self.edge_name,
+                    request.cloud_name,
+                    connection.connection_id.dp_idx,
+                ),
+                request.session,
+            )
+            if pool is not None
+            else None
+        )
         plane.add_link(
             # The edge dials the cloud: THIS connection's edge DP addr as the
             # source (libzmq 'tcp://src:0;dst:port' connect syntax), the
@@ -173,7 +204,7 @@ class LwdEdgeRuntimeAdapter:
                 lwd_ctrl_dp_source(connection.edge.addr),
             ),
             connection.connection_id,
-            len(request.dp_indices),
+            cloud_dp_size,
             registration=LwdLinkRegistration(
                 edge_name=request.edge_name,
                 edge_boot_id=request.edge_boot_id,
@@ -183,6 +214,7 @@ class LwdEdgeRuntimeAdapter:
                 descriptor_revision=request.descriptor_revision,
                 capability_digest=request.capability_digest,
             ),
+            on_session_revoked=on_session_revoked,
         )
 
     def open_route(self, connection_id: LwdConnectionKey) -> None:
@@ -230,12 +262,22 @@ class LwdEdgeRuntimeAdapter:
         if self._engine._lwd_cloud_params:
             self._engine._lwd_configure_prefix_cache()
 
-    def begin_release(self, connection_id: LwdConnectionKey) -> None:
+    def begin_release(
+        self, connection_id: LwdConnectionKey, *, abort_requests: bool = True
+    ) -> None:
         real_id = self._connection_id(connection_id)
         runtime_key = self._runtime_key(connection_id)
         self._engine._lwd_draining_connections.add(runtime_key)
         self._engine._lwd_serviceable_connections.discard(runtime_key)
         request_ids = self._engine.scheduler.lwd_begin_connection_release(real_id)
+        self._release_request_ids[runtime_key] = request_ids
+        if abort_requests:
+            self._engine._lwd_abort_dynamic_requests(real_id, request_ids)
+
+    def abort_release(self, connection_id: LwdConnectionKey) -> None:
+        real_id = self._connection_id(connection_id)
+        runtime_key = (connection_id.cloud_name, connection_id.dp_idx)
+        request_ids = self._release_request_ids.get(runtime_key, ())
         self._engine._lwd_abort_dynamic_requests(real_id, request_ids)
 
     def connection_idle(self, connection_id: LwdConnectionKey) -> bool:
@@ -274,9 +316,18 @@ class LwdEdgeRuntimeAdapter:
         self._engine._lwd_serviceable_connections.discard(runtime_key)
         self._engine._lwd_cloud_params.pop(real_id, None)
         self._engine._lwd_clouds.pop(real_id, None)
+        if self._engine._lwd_mixed is not None:
+            self._engine._lwd_mixed.clear_connection(real_id)
         self._engine._lwd_probe_manager.unregister_connection(real_id)
         self._engine._lwd_heartbeat.forget(real_id)
+        # A later connection with the same name is a fresh session: do not
+        # carry the old incarnation's epoch, Range metadata answering state or
+        # DOWN recovery stream into it.
+        self._engine._lwd_connection_epochs.pop(real_id, None)
+        self._engine._lwd_range_metadata.pop(real_id, None)
+        self._engine._lwd_down_recovery.forget(real_id)
         self._engine._lwd_draining_connections.discard(runtime_key)
+        self._release_request_ids.pop(runtime_key, None)
         self.configure_prefix()
 
     def _connection_id(self, connection_id: LwdConnectionKey) -> LwdConnectionId:
@@ -290,6 +341,38 @@ class LwdEdgeRuntimeAdapter:
         return LwdConnectionId(
             connection_id.edge_name, connection_id.cloud_name, connection_id.dp_idx
         )
+
+
+def lwd_create_edge_on_demand_pool(
+    engine: LwdEdgeEngineCore,
+) -> tuple[LwdEdgeRuntimeConnector, LwdOnDemandConnectionPool]:
+    topology = engine.lwd_config.topology
+    name = engine.lwd_config.instance.name
+    assert name is not None
+
+    def submit(command: LwdEdgeCommand) -> None:
+        from vllm.v1.engine import EngineCoreRequestType
+
+        engine.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, command))
+
+    from vllm.v1.lwd_control.lwd_comm.lwd_source_addr import lwd_ctrl_http_source
+
+    source_addr = lwd_ctrl_http_source(engine.lwd_config)
+    runtime = LwdEdgeRuntimeAdapter(engine)
+    connector, pool = lwd_create_on_demand_pool(
+        runtime=runtime,
+        submit=submit,
+        edge_name=name,
+        http_timeout_s=topology.gateway.connect_timeout,
+        handshake_timeout_s=topology.control_plane.handshake_timeout_s,
+        post_json=(
+            partial(lwd_post_json, source_addr=source_addr)
+            if source_addr
+            else lwd_post_json
+        ),
+    )
+    runtime.bind_connection_pool(pool)
+    return connector, pool
 
 
 def lwd_start_edge_discovery(

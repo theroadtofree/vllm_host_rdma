@@ -13,11 +13,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_picker import (
     LwdPrefillCandidate,
     lwd_grammar_ready,
     lwd_pick_prefill_batch,
 )
+from vllm.v1.structured_output.request import StructuredOutputRequest
 
 
 def candidate(rid: str, prompt: int, computed: int = 0) -> LwdPrefillCandidate:
@@ -241,3 +243,17 @@ def test_grammar_ready_passes_compiled_or_failed_grammars():
         _grammar_request(_Status.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR, ValueError()),
         _BLOCKED,
     )
+
+
+def test_remote_grammar_ready_uses_explicit_cloud_status():
+    structured = StructuredOutputRequest(params=StructuredOutputsParams(regex="a+"))
+    structured.wait_for_remote_grammar(30.0, now=0.0)
+    request = SimpleNamespace(
+        status=_Status.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR,
+        structured_output_request=structured,
+    )
+
+    assert not lwd_grammar_ready(request, _BLOCKED)
+    structured.mark_remote_grammar_ready()
+    assert lwd_grammar_ready(request, _BLOCKED)
+    assert structured.grammar is None

@@ -309,8 +309,8 @@ class LwdTransferFuture:
         self, error: BaseException | None = None, *, aborted: bool = False
     ) -> None:
         """Exactly-once terminal bookkeeping: release the send keepalive.
-        With ``error`` the future completes in ERROR state immediately
-        (abort/skip path) so waiters fail promptly instead of timing out."""
+        The caller has observed completion; ``error`` selects ERROR instead
+        of OK so waiters fail promptly instead of timing out."""
         with self._done_cond:
             if self._finalized:
                 return
@@ -319,16 +319,14 @@ class LwdTransferFuture:
             self._handles = []
             if self._wire_event is not None:
                 self._wire_event.set()
-            if error is not None:
-                self._status = LwdTransferStatus.ERROR
+            if self._status is LwdTransferStatus.PENDING:
+                self._status = (
+                    LwdTransferStatus.ERROR
+                    if error is not None
+                    else LwdTransferStatus.OK
+                )
                 self._error = error
                 self._done_cond.notify_all()
-            elif self._status is LwdTransferStatus.PENDING:
-                self._status = (
-                    LwdTransferStatus.OK
-                    if (self._done_event is not None and self._done_event.query())
-                    else self._status
-                )
         if error is not None and not aborted:
             self._observe_failure()
         elif self._status is LwdTransferStatus.OK:

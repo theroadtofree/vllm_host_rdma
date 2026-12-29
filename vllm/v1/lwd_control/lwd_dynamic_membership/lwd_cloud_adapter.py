@@ -235,6 +235,12 @@ class LwdCloudEngineAdapter:
         }
         ledger.latest_seqnos.pop(connection_id, None)
         ledger.failed_connections.discard(connection_id)
+        forget = getattr(self._engine, "_lwd_forget_dynamic_connection", None)
+        if forget is not None:
+            forget(
+                connection_id,
+                lambda request_id: self._owns_request(key, request_id),
+            )
         self._engine._lwd_seen_connections.discard(connection_id)
         self._engine._lwd_edges = {
             peer

@@ -269,10 +269,11 @@ def lwd_check_parallel_config(vllm_config: VllmConfig) -> None:
             f"[LWD] not supported in edge-cloud mode: {', '.join(unsupported)}"
         )
     # The DP layout is deliberately NOT checked here. Its rule is a property of
-    # the role (edge=1, cloud=len(dp)), and the launch value is only available
-    # while the engine is created: an independent non-MoE DP engine resets
-    # `data_parallel_size` to 1, and vLLM rebuilds derived configs afterwards
-    # (`replace`, e.g. the draft model config), so a check on this object would
+    # the role (edge=1, cloud=resolved global DP size), and the launch value is
+    # only available while the engine is created: an independent non-MoE DP
+    # engine resets `data_parallel_size` to 1, and vLLM rebuilds derived
+    # configs afterwards (`replace`, e.g. the draft model config), so a check on
+    # this object would
     # reject a valid launch. The engine dispatch and the control plane enforce
     # the rule with the captured launch size instead; both are transport
     # agnostic.

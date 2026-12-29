@@ -268,6 +268,7 @@ def test_lwd_sample_collects_down_payload_on_the_pcp0_tp0_rank_only(
     native_sample = mock.Mock(return_value=(None, None, None))
     monkeypatch.setattr(GPUModelRunner, "sample", native_sample)
     runner = LwdCloudModelRunnerV2.__new__(LwdCloudModelRunnerV2)
+    runner.vllm_config = SimpleNamespace(lwd_config=None)
     runner.model_state = mock.Mock()
     runner.model_state.take_lwd_sample_logits.return_value = None
     runner._lwd_pending_down_payload = "collected earlier"
@@ -284,6 +285,74 @@ def test_lwd_sample_collects_down_payload_on_the_pcp0_tp0_rank_only(
     runner.sample(torch.zeros(2, 1), batch, None)
     runner.model_state.clear_lwd_sample_logits.assert_called_once()
     assert runner._lwd_pending_down_payload is None
+
+
+@pytest.mark.parametrize("with_draft", [False, True], ids=["plain", "spec"])
+def test_lwd_v2_structured_sampling_preserves_raw_logits(
+    with_draft: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw_logits = torch.arange(12, dtype=torch.float32).reshape(2, 6)
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.batch_sharder = None
+    runner.model_state = SimpleNamespace(compute_sample_logits=lambda _: raw_logits)
+    runner.structured_outputs_worker = mock.Mock()
+    runner.structured_outputs_worker.apply_grammar_bitmask.side_effect = (
+        lambda logits, *args: logits.fill_(float("-inf"))
+    )
+    runner.sampler = mock.Mock(
+        return_value=SimpleNamespace(num_sampled=None, num_rejected=None)
+    )
+    runner.rejection_sampler = None
+    runner.speculator = None
+    input_batch = SimpleNamespace(
+        logits_indices=torch.tensor([0, 1]),
+        num_reqs=1 if with_draft else 2,
+        num_draft_tokens=0,
+    )
+    grammar_output = SimpleNamespace(
+        structured_output_request_ids=["structured"],
+        grammar_bitmask=np.full((1, 1), -1, dtype=np.int32),
+        num_acceptable_drafts=[0],
+    )
+    if with_draft:
+        input_batch.num_draft_tokens = 1
+        input_batch.req_ids = ["structured"]
+        input_batch.num_draft_tokens_per_req = np.array([1], dtype=np.int32)
+        input_batch.expanded_local_pos = torch.tensor([0, 1])
+        input_batch.cu_num_logits = torch.tensor([0, 2])
+        runner.rejection_sampler = runner.sampler
+        runner.speculator = SimpleNamespace(draft_logits=torch.zeros(1, 6))
+        monkeypatch.setattr(
+            "vllm.utils.torch_utils.is_pin_memory_available", lambda: False
+        )
+
+    runner.sample(torch.zeros(2, 6), input_batch, grammar_output)
+
+    torch.testing.assert_close(
+        raw_logits, torch.arange(12, dtype=torch.float32).reshape(2, 6)
+    )
+    sampled_logits = runner.sampler.call_args.args[0]
+    assert sampled_logits is not raw_logits
+    assert torch.isneginf(sampled_logits).all()
+
+
+def test_lwd_v2_plain_sampling_reuses_raw_logits() -> None:
+    raw_logits = torch.arange(6, dtype=torch.float32).reshape(1, 6)
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.batch_sharder = None
+    runner.model_state = SimpleNamespace(compute_sample_logits=lambda _: raw_logits)
+    runner.sampler = mock.Mock(
+        return_value=SimpleNamespace(num_sampled=None, num_rejected=None)
+    )
+    runner.rejection_sampler = None
+    runner.speculator = None
+    input_batch = SimpleNamespace(
+        logits_indices=torch.tensor([0]), num_reqs=1, num_draft_tokens=0
+    )
+
+    runner.sample(torch.zeros(1, 6), input_batch, None)
+
+    assert runner.sampler.call_args.args[0] is raw_logits
 
 
 def test_lwd_v2_rejects_batch_sharded_sampling() -> None:

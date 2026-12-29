@@ -11,9 +11,11 @@ verdict on its own.
 
 from __future__ import annotations
 
+import logging
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Iterator
 from types import MethodType, SimpleNamespace
 from typing import Any
@@ -836,3 +838,39 @@ def test_gate_iteration_survives_concurrent_adoption(
         assert not thread.is_alive()
     finally:
         sys.setswitchinterval(saved_interval)
+
+
+def test_skipped_abort_notify_is_counted_per_silent_connection(
+    monkeypatch: pytest.MonkeyPatch,
+    lwd_records: list[logging.LogRecord],
+) -> None:
+    """A silent cloud never receives the notify: count the skip per connection
+    so the cloud-side watchdog reclaim stays visible."""
+    from vllm.v1.engine.core import EngineCoreProc
+
+    monkeypatch.setattr(EngineCoreProc, "abort_requests", lambda self, ids: None)
+    engine: Any = object.__new__(LwdEdgeEngineCore)
+    engine._lwd_probe_manager = SimpleNamespace(abort=lambda request_id: None)
+    engine._lwd_probe_chains = {}
+    engine._lwd_rejection_reasons = {}
+    engine._lwd_skipped_abort_notifies = {}
+    engine._lwd_heartbeat = LwdHeartbeatMonitor(10.0, 1.0)
+    engine._lwd_heartbeat._silent = {CONNECTION}
+    sent: list = []
+    engine.scheduler = SimpleNamespace(
+        lwd_edge_abort=lambda ids: [(CONNECTION, "e0-r1"), (CONNECTION_E1, "e0-r2")],
+        requests={"e0-r1": SimpleNamespace(lwd_prefix_nonce=5)},
+        unembed_notify_queue=deque(),
+    )
+    monkeypatch.setattr(
+        engine, "_lwd_send_to_cloud", lambda dp_idx, message: sent.append(dp_idx)
+    )
+
+    engine.abort_requests(["e0-r1", "e0-r2"])
+    engine.abort_requests(["e0-r1", "e0-r2"])
+
+    assert sent == [CONNECTION_E1, CONNECTION_E1]
+    assert engine._lwd_skipped_abort_notifies == {CONNECTION: 2}
+    messages = [record.getMessage() for record in lwd_records]
+    assert any("abort notify skipped req=e0-r1 nonce=5" in m for m in messages)
+    assert any("(skipped=2)" in m for m in messages)

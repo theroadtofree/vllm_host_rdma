@@ -194,6 +194,30 @@ async def test_beam_search_preserves_request_priority(header):
     assert priorities == [-9 if header is None else int(header)] * 3
 
 
+@pytest.mark.asyncio
+async def test_completion_passes_api_key_header_to_engine():
+    engine = MagicMock(spec=AsyncLLM)
+    engine.errored = False
+    engine.model_config = MockModelConfig()
+    engine.input_processor = MagicMock()
+    engine.renderer = _build_renderer(engine.model_config)
+    api_keys = []
+
+    async def generate(*args, **kwargs):
+        api_keys.append(kwargs["lwd_api_key"])
+        yield _make_metrics_request_output()
+
+    engine.generate = generate
+    serving = _build_serving_completion(engine)
+    request = CompletionRequest(model=MODEL_NAME, prompt="Test", max_tokens=1)
+    raw_request = Request({"type": "http", "headers": [(b"api-key", b"request-key")]})
+
+    response = await serving.create_completion(request, raw_request)
+
+    assert isinstance(response, CompletionResponse)
+    assert api_keys == ["request-key"]
+
+
 def _build_renderer(model_config: MockModelConfig):
     return HfRenderer(
         MockVllmConfig(model_config, parallel_config=MockParallelConfig()),

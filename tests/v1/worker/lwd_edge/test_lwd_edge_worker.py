@@ -130,13 +130,18 @@ def _edge_config() -> LwdConfig:
                 "data_plane_comm": "host",
             },
             "feature_ctrl": {
-                "enable_early_recv": False,
                 "scramble": {
                     "enable": False,
                     "custom_factor": None,
                 },
             },
-            "edges": [{"id": 0, "dp": [{"dp_idx": 0, "addr": "10.0.0.1"}]}],
+            "edges": [
+                {
+                    "id": 0,
+                    "api": {"rpc_port": "10.0.0.1:8100"},
+                    "dp": [{"dp_idx": 0, "addr": "10.0.0.1"}],
+                }
+            ],
             "clouds": [
                 {
                     "id": 0,

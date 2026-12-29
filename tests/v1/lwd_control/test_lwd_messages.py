@@ -9,6 +9,7 @@ import pathlib
 import msgspec
 import pytest
 
+from vllm.v1.lwd_control.lwd_comm import lwd_messages as messages
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdAbortNotify,
     LwdC2eNotify,
@@ -53,6 +54,7 @@ class _WireStructuredOutputsParams:
     disable_additional_properties: object = None
     whitespace_pattern: object = None
     structural_tag: object = None
+    serialized_grammar_handle: object = None
     _backend: object = dataclasses.field(default=None, init=False)
     _backend_was_auto: object = dataclasses.field(default=None, init=False)
 
@@ -298,6 +300,67 @@ def test_structured_outputs_rejects_unknown_fields() -> None:
     wire = json.dumps({"fields": {"json": {}, "bogus": 1}, "backend": None})
     with pytest.raises(ValueError, match="do not fit"):
         lwd_decode_structured_outputs(wire, _WireStructuredOutputsParams)
+
+
+def test_mixed_structured_outputs_round_trip_raw_handle() -> None:
+    handle = "mgram_" + "ab" * 32
+
+    wire = lwd_encode_structured_outputs(handle, mixed=True)
+    decoded = lwd_decode_structured_outputs(
+        wire, _WireStructuredOutputsParams, mixed=True
+    )
+
+    assert wire == handle
+    assert decoded.serialized_grammar_handle == handle
+    assert decoded._backend == "xgrammar"
+
+
+@pytest.mark.parametrize(
+    "handle",
+    [
+        "mgram_short",
+        "lgram_" + "AB" * 32,
+        "mgram_" + "ab" * 32 + "/../escape",
+        json.dumps({"fields": {"json": {}}, "backend": "xgrammar"}),
+    ],
+)
+def test_mixed_structured_outputs_reject_non_handle_payloads(handle: str) -> None:
+    with pytest.raises(ValueError, match="mixed grammar handle"):
+        lwd_decode_structured_outputs(handle, _WireStructuredOutputsParams, mixed=True)
+
+
+def test_grammar_chunk_and_status_round_trip() -> None:
+    handle = "lgram_" + "cd" * 32
+    chunk = messages.LwdGrammarChunkNotify(
+        handle=handle, index=0, total_bytes=4, data=b"test"
+    )
+    decoded_chunk, extra = lwd_decode_edge_to_cloud(lwd_encode_message(chunk))
+    assert decoded_chunk == chunk
+    assert extra == LwdExtra()
+
+    status = messages.LwdGrammarStatusNotify(
+        request_id="r1",
+        prefix_nonce=7,
+        error_code="backend_locked",
+        locked_backend="xgrammar",
+        error="request backend conflicts with the DP lock",
+    )
+    decoded_status, extra = lwd_decode_cloud_to_edge(lwd_encode_message(status))
+    assert decoded_status == status
+    assert extra == LwdExtra()
+
+
+def test_cloud_params_mixed_fields_default_to_native_protocol() -> None:
+    params = LwdCloudParamsNotify(
+        max_num_batched_tokens=128,
+        max_num_seqs=4,
+        num_speculative_tokens=0,
+    )
+
+    assert params.structured_output_protocol == ""
+    assert params.structured_output_locked_backend == ""
+    assert params.mixed_profile_id == ""
+    assert params.grammar_profile_sha256 == ""
 
 
 def test_structured_outputs_mirror_matches_real_class() -> None:

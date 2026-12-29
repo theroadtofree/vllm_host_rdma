@@ -335,7 +335,6 @@ def _one_pair_edge_share_yaml(
             {
                 "deployment": deployment,
                 "feature_ctrl": {
-                    "enable_early_recv": False,
                     "scramble": {
                         "enable": False,
                         "custom_factor": None,
@@ -492,7 +491,7 @@ def _static_sparse_edge_share_yaml(path: Any, edge_ids: tuple[int, ...]) -> None
                     "data_plane_comm": "host",
                     "data_plane_host": {"deployment": "in_process"},
                 },
-                "feature_ctrl": {"enable_early_recv": False},
+                "feature_ctrl": {},
                 "edges": edges,
                 "clouds": clouds,
                 "instance_links": [

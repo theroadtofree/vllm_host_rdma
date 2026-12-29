@@ -40,7 +40,7 @@ def local_payload(role: str) -> dict[str, Any]:
             "data_plane_comm": "host",
             "data_plane_host": {"deployment": "in_process"},
         },
-        "feature_ctrl": {"enable_early_recv": False},
+        "feature_ctrl": {},
         "name": f"{role}-a",
         "dp": [
             {
@@ -72,7 +72,7 @@ def local_payload(role: str) -> dict[str, Any]:
         ],
         "coordination": {
             "enabled": True,
-            **({} if cloud else {"placement_only": True}),
+            **({"listen_host": "172.20.0.10"} if cloud else {"placement_only": True}),
         },
         **(
             {}
@@ -108,10 +108,14 @@ def test_dynamic_cloud_loads_without_instance_inventory() -> None:
 def test_dynamic_cloud_enables_gateway_without_an_edge_gateway_url() -> None:
     raw = local_payload("cloud") | {"gateway": {"enabled": True}}
 
-    topology = LwdTopology.from_dict(raw)
+    config = LwdConfig.from_topology(
+        "node.yaml", "cloud", 0, LwdTopology.from_dict(raw)
+    )
 
-    assert topology.gateway.enabled
-    assert topology.gateway.url is None
+    assert config.topology.gateway.enabled
+    assert config.topology.gateway.url is None
+    assert config.topology.membership_mode == "scan"
+    assert not config.topology.on_demand_membership
 
 
 def test_dynamic_edge_gateway_still_requires_the_global_url() -> None:
@@ -119,7 +123,7 @@ def test_dynamic_edge_gateway_still_requires_the_global_url() -> None:
     raw["gateway"] = {"enabled": True}
 
     with pytest.raises(ValueError, match="requires a URL"):
-        LwdTopology.from_dict(raw)
+        LwdConfig.from_topology("node.yaml", "edge", 0, LwdTopology.from_dict(raw))
 
 
 def test_dynamic_edge_discovers_cloud_instead_of_copying_dp_inventory() -> None:
@@ -168,7 +172,7 @@ def test_dynamic_edge_has_only_its_local_dp0() -> None:
     raw = local_payload("edge")
     raw["dp"].append({"dp_idx": 1, "addr": "10.10.0.31"})
     with pytest.raises(ValueError, match="edge.*DP0"):
-        LwdTopology.from_dict(raw)
+        LwdConfig.from_topology("node.yaml", "edge", 0, LwdTopology.from_dict(raw))
 
 
 @pytest.mark.parametrize(
@@ -198,7 +202,11 @@ def test_dynamic_config_rejects_inventory_even_when_empty(
             "host",
         ),
         ("cloud", lambda raw: raw["dp"].clear(), "at least 1"),
-        ("edge", lambda raw: raw.pop("discovery"), "discovery"),
+        (
+            "edge",
+            lambda raw: (raw.pop("discovery"), raw.update(gateway={"enabled": False})),
+            "non-scan.*gateway",
+        ),
         ("edge", lambda raw: raw.update(name="bad name"), "name"),
         ("cloud", lambda raw: raw["deployment"].update(mode=0), "Unexpected"),
     ],
@@ -209,7 +217,7 @@ def test_dynamic_config_rejects_invalid_role_and_transport(
     raw = local_payload(role)
     change(raw)
     with pytest.raises(ValueError, match=match):
-        LwdTopology.from_dict(raw)
+        LwdConfig.from_topology("node.yaml", role, 0, LwdTopology.from_dict(raw))
 
 
 def descriptor(cloud_name: str = "cloud-a") -> Any:
@@ -222,8 +230,8 @@ def descriptor(cloud_name: str = "cloud-a") -> Any:
         coord_port=18000,
         capability_digest="capability-a",
         dp=(
-            membership.LwdDPEndpoint(0, "10.30.0.23", 18100, 18200),
-            membership.LwdDPEndpoint(1, "10.30.0.24", 18100, 18200),
+            membership.LwdDPEndpoint(0, "10.30.0.23", 18100, 18200, 18000),
+            membership.LwdDPEndpoint(1, "10.30.0.24", 18100, 18200, 18001),
         ),
     )
 
@@ -239,11 +247,77 @@ def test_descriptor_revision_and_named_connections_cover_all_dps() -> None:
         membership.LwdConnectionKey("edge-a", "cloud-a", 0),
         membership.LwdConnectionKey("edge-a", "cloud-a", 1),
     )
-    assert "coord_port" not in first.dp[0].to_dict()
+    assert [endpoint.to_dict()["coord_port"] for endpoint in first.dp] == [18000, 18001]
     with pytest.raises(ValueError, match="contiguous"):
         membership.LwdCloudDescriptor.from_dict(
             first.to_dict() | {"dp": [first.dp[1].to_dict()]}
         )
+
+
+def test_descriptor_accepts_legacy_dp_endpoints_without_coord_port() -> None:
+    raw = descriptor().to_dict()
+    for endpoint in raw["dp"]:
+        endpoint.pop("coord_port")
+
+    legacy = membership.LwdCloudDescriptor.from_dict(raw)
+
+    assert [endpoint.coord_port for endpoint in legacy.dp] == [None, None]
+    assert all("coord_port" not in endpoint.to_dict() for endpoint in legacy.dp)
+
+
+def test_dp_endpoint_rejects_invalid_coord_port() -> None:
+    with pytest.raises(ValueError, match="port must be an integer"):
+        membership.LwdDPEndpoint(0, "10.30.0.23", 18100, 18200, 70000)
+
+
+def scoped_descriptor(dp_idx: int = 1, cloud_name: str = "cloud-a") -> Any:
+    selected = lwd_protocol.LwdCloudMembership(
+        cloud_dp_size=4,
+        coord_port=30100 + dp_idx,
+        dp_addr=f"10.30.0.{23 + dp_idx}",
+        ctrl_port=30000 + dp_idx,
+        data_port=16666 + dp_idx,
+        boot_id=f"selected-dp-boot-{dp_idx}",
+        config_revision="shared-revision",
+        capability_digest="capability-a",
+    )
+    return selected.to_descriptor(cloud_name, dp_idx)
+
+
+def test_scoped_membership_constructs_selected_dp_descriptor() -> None:
+    selected = lwd_protocol.LwdCloudMembership.from_dict(
+        {
+            "cloud_dp_size": 4,
+            "coord_port": 30108,
+            "dp_addr": "10.30.0.23",
+            "ctrl_port": 30008,
+            "data_port": 16674,
+            "boot_id": "selected-dp-boot",
+            "config_revision": "shared-revision",
+            "capability_digest": "capability-a",
+        }
+    )
+
+    scoped = selected.to_descriptor("cloud-a", 1)
+
+    assert scoped.cloud_dp_size == 4
+    assert scoped.coord_addr == scoped.dp[0].addr == "10.30.0.23"
+    assert scoped.dp[0].dp_idx == 1
+    assert lwd_protocol.LwdCloudDescriptor.from_dict(scoped.to_dict()) == scoped
+    with pytest.raises(ValueError, match="dp_idx"):
+        selected.to_descriptor("cloud-a", 4)
+    with pytest.raises(ValueError, match="missing or unknown"):
+        lwd_protocol.LwdCloudMembership.from_dict(
+            selected.to_dict() | {"cloud_name": "cloud-a"}
+        )
+
+
+def test_legacy_descriptor_omits_optional_cloud_dp_size() -> None:
+    desc = descriptor()
+
+    assert desc.cloud_dp_size is None
+    assert "cloud_dp_size" not in desc.to_dict()
+    assert lwd_protocol.LwdCloudDescriptor.from_dict(desc.to_dict()) == desc
 
 
 def prepare(desc: Any, **changes: Any) -> Any:
@@ -285,6 +359,73 @@ def test_cloud_prepare_is_idempotent_and_fences_stale_incarnations() -> None:
         cloud.prepare(prepare(cloud.descriptor, descriptor_revision="old"))
     with pytest.raises(membership.LwdMembershipError, match="DP"):
         cloud.prepare(prepare(cloud.descriptor, dp_indices=[0]))
+
+
+def test_cloud_rejects_new_sessions_above_the_fixed_capacity() -> None:
+    assert membership.LWD_CLOUD_MAX_CONNECTIONS == 64
+    cloud = membership.LwdLocalCloud(descriptor())
+    cloud.set_self_ready()
+    requests = [
+        prepare(
+            cloud.descriptor,
+            edge_name=f"edge-{index}",
+            edge_boot_id=f"edge-boot-{index}",
+            session=f"session-{index}",
+        )
+        for index in range(64)
+    ]
+    for request in requests:
+        cloud.prepare(request)
+
+    pending = prepare(
+        cloud.descriptor,
+        edge_name="edge-overflow",
+        edge_boot_id="edge-boot-overflow",
+        session="session-overflow",
+    )
+    with pytest.raises(membership.LwdMembershipError, match="CAPACITY_EXCEEDED.*64"):
+        cloud.prepare(pending)
+
+    assert cloud.prepare(requests[0]).session == requests[0].session
+    cloud.release(requests[0])
+    with pytest.raises(membership.LwdMembershipError, match="CAPACITY_EXCEEDED"):
+        cloud.prepare(pending)
+    cloud.report_dp_released(requests[0], 0)
+    cloud.report_dp_released(requests[0], 1)
+    assert cloud.prepare(pending).status is membership.LwdSessionState.PRECONNECTING
+
+
+def test_scoped_cloud_accepts_only_its_global_dp() -> None:
+    desc = scoped_descriptor(1)
+    cloud = membership.LwdLocalCloud(desc)
+    cloud.set_self_ready()
+    request = prepare(desc, dp_indices=[1])
+
+    assert cloud.prepare(request).status is membership.LwdSessionState.PRECONNECTING
+    assert cloud.report_dp_ready(request, 1).status is membership.LwdSessionState.READY
+    with pytest.raises(membership.LwdMembershipError, match="DP"):
+        cloud.prepare(prepare(desc, dp_indices=[0]))
+
+
+def test_scoped_edge_membership_tracks_same_cloud_dps_independently() -> None:
+    edge = membership.LwdEdgeMembership("edge-a", "edge-boot-a")
+    first = scoped_descriptor(0)
+    second = scoped_descriptor(1)
+    first_view = edge.prepare(first, "session-dp0")
+    second_view = edge.prepare(second, "session-dp1")
+
+    edge.mark_dp_ready(first_view, 0)
+    edge.mark_dp_ready(second_view, 1)
+    assert edge.view("cloud-a", 0) == first_view
+    assert edge.view("cloud-a", 1) == second_view
+    assert edge.ready("cloud-a", 0)
+    assert edge.ready("cloud-a", 1)
+
+    edge.begin_release(first_view)
+    edge.complete_release(first_view)
+    assert edge.view("cloud-a", 0) is None
+    assert edge.view("cloud-a", 1) == second_view
+    assert edge.ready("cloud-a", 1)
 
 
 def test_new_edge_boot_waits_for_old_session_to_drain() -> None:

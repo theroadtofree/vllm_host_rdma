@@ -407,3 +407,56 @@ def test_stale_c2e_is_ignored_and_current_generation_delivers() -> None:
     assert list(outputs) == [0]
     assert outputs[0][0].new_token_ids == [42]
     assert finished == {}
+
+
+def test_c2e_error_row_carries_the_cloud_request_error() -> None:
+    """A cloud request failure arrives with its finish code AND its
+    RequestError detail; the delivered output must attach the error so the
+    client sees the cause instead of a bare internal-error finish."""
+    scheduler = _refill_scheduler(Mock())
+    scheduler.finish_requests = Mock()
+    scheduler.vllm_config = None
+    scheduler.lwd_on_tokens = None
+    scheduler.lwd_on_finish = None
+    notify = LwdC2eNotify(
+        hidden_num_elements=0,
+        top_id_ths=[[]],
+        num_accepted_tokens=[0],
+        req_ids=["r"],
+        finish_reasons=[int(FinishReason.ERROR)],
+        error_codes=["validation_error"],
+        error_messages=["Invalid structured outputs: bad grammar"],
+        prefix_nonces=[7],
+    )
+
+    outputs, finished = scheduler._lwd_deliver_unembed(notify, {"r": []})
+
+    output = outputs[9][0]
+    assert output.finish_reason == FinishReason.ERROR
+    assert output.error is not None
+    assert output.error.code == "validation_error"
+    assert output.error.message == "Invalid structured outputs: bad grammar"
+    assert finished == {9: {"r"}}
+    scheduler.finish_requests.assert_called_once()
+
+
+def test_c2e_abort_row_stays_a_plain_cancellation() -> None:
+    scheduler = _refill_scheduler(Mock())
+    scheduler.finish_requests = Mock()
+    scheduler.vllm_config = None
+    scheduler.lwd_on_tokens = None
+    scheduler.lwd_on_finish = None
+    notify = LwdC2eNotify(
+        hidden_num_elements=0,
+        top_id_ths=[[]],
+        num_accepted_tokens=[0],
+        req_ids=["r"],
+        finish_reasons=[int(FinishReason.ABORT)],
+        error_codes=["validation_error"],
+        error_messages=["must not be attached to a cancellation"],
+        prefix_nonces=[7],
+    )
+
+    outputs, _ = scheduler._lwd_deliver_unembed(notify, {"r": []})
+
+    assert outputs[9][0].error is None

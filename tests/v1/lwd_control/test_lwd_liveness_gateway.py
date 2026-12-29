@@ -45,7 +45,7 @@ def _gateway_manager() -> LwdGatewayActivationManager:
 
 def _config() -> SimpleNamespace:
     """Minimal real input for the probe manager: one adopted cloud DP with
-    a coordination URL. Configuration data is an external input, not a
+    a coordination port. Configuration data is an external input, not a
     mocked service."""
     return SimpleNamespace(
         lwd_config=SimpleNamespace(
@@ -54,11 +54,7 @@ def _config() -> SimpleNamespace:
             connections=[
                 SimpleNamespace(
                     connection_id=CONNECTION,
-                    cloud=SimpleNamespace(
-                        coord_url="http://cloud-0:9000",
-                        coord_port=None,
-                        addr="cloud-0",
-                    ),
+                    cloud=SimpleNamespace(coord_port=9000, addr="cloud-0"),
                 )
             ],
         )

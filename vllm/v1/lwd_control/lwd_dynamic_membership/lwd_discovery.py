@@ -74,6 +74,8 @@ class LwdCloudScanner:
 
     def scan_once(self) -> tuple[LwdCloudDescriptor, ...]:
         targets = self._targets()
+        if not targets:
+            return ()
         with ThreadPoolExecutor(
             max_workers=min(self._discovery.connect_concurrency, len(targets)),
             thread_name_prefix="lwd-cloud-discovery",
@@ -297,6 +299,7 @@ class LwdEdgeDiscovery:
         )
 
     def _reconcile_ready_views(self, ready_views: dict[str, LwdEdgeView]) -> None:
+        logger = lwd_logger
         items = [
             (cloud_name, view)
             for cloud_name, view in ready_views.items()
@@ -312,7 +315,7 @@ class LwdEdgeDiscovery:
                 try:
                     verdict = self._driver.check_session(view)
                 except Exception:  # noqa: BLE001
-                    lwd_logger.exception(
+                    logger.exception(
                         "[LWD] cloud session check failed cloud=%s", cloud_name
                     )
                     continue
@@ -333,7 +336,7 @@ class LwdEdgeDiscovery:
                 try:
                     verdict = future.result()
                 except Exception:  # noqa: BLE001
-                    lwd_logger.exception(
+                    logger.exception(
                         "[LWD] cloud session check failed cloud=%s", cloud_name
                     )
                     continue
@@ -420,6 +423,16 @@ class LwdEdgeDiscovery:
                 )
             else:
                 self._complete_release(task.view)
+                lwd_logger.info(
+                    "[LWD] dynamic link down edge=%s cloud=%s session=%s dp=%s "
+                    "reason=%s elapsed_ms=%.0f",
+                    self._membership.edge_name,
+                    task.view.descriptor.cloud_name,
+                    task.view.session,
+                    [endpoint.dp_idx for endpoint in task.view.descriptor.dp],
+                    task.reason,
+                    (now - task.started_at) * 1000.0,
+                )
 
     def _complete_release(self, view: LwdEdgeView) -> None:
         cloud_name = view.descriptor.cloud_name
@@ -460,6 +473,7 @@ class LwdEdgeDiscovery:
             self._preconnect_failures.pop(descriptor.cloud_name, None)
             self._next_preconnect_at.pop(descriptor.cloud_name, None)
             return
+        started_at = self._monotonic()
         session = self._sessions.setdefault(descriptor.cloud_name, uuid.uuid4().hex)
         view = self._membership.prepare(descriptor, session)
         request = LwdPrepareRequest(
@@ -494,6 +508,18 @@ class LwdEdgeDiscovery:
                 self._membership.mark_dp_ready(view, key.dp_idx)
         self._driver.on_ready(view)
         previous_session = self._retired_sessions.pop(descriptor.cloud_name, None)
+        lwd_logger.info(
+            "[LWD] dynamic link up edge=%s cloud=%s session=%s dp=%s "
+            "endpoint=%s:%d reconnect=%s elapsed_ms=%.0f",
+            self._membership.edge_name,
+            descriptor.cloud_name,
+            session,
+            [endpoint.dp_idx for endpoint in descriptor.dp],
+            descriptor.coord_addr,
+            descriptor.coord_port,
+            previous_session is not None,
+            (self._monotonic() - started_at) * 1000.0,
+        )
         if previous_session is not None:
             lwd_logger.info(
                 "[LWD] reconnect cloud=%s -old_session=%s +new_session=%s",
@@ -534,6 +560,13 @@ class LwdEdgeDiscoveryService:
         with self._lifecycle_lock:
             if not self._thread.is_alive():
                 self._thread.start()
+                lwd_logger.info(
+                    "[LWD] dynamic cloud discovery started edge=%s "
+                    "scan_interval_s=%.1f retry_max_s=%.1f",
+                    self._discovery._membership.edge_name,
+                    self._scan_interval_s,
+                    self._missing_retry_max_seconds,
+                )
 
     def _run(self) -> None:
         interval = self._scan_interval_s
@@ -553,6 +586,10 @@ class LwdEdgeDiscoveryService:
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout=5.0)
+            lwd_logger.info(
+                "[LWD] dynamic cloud discovery stopped edge=%s",
+                self._discovery._membership.edge_name,
+            )
         self._discovery.close()
 
     def pause(self) -> None:

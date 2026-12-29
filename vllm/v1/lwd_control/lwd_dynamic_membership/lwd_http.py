@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DP0 HTTP adapter for dynamic membership, separate from inference routes."""
+"""Dynamic membership HTTP adapter, separate from inference routes."""
 
 from __future__ import annotations
 
@@ -28,11 +28,19 @@ LwdReleasedCallback = Callable[[LwdDPReport], LwdSessionState]
 
 def _error(exc: Exception) -> JSONResponse:
     if isinstance(exc, LwdMembershipError):
-        not_ready = str(exc).startswith("NOT_READY")
-        code = "NOT_READY" if not_ready else "SESSION_CONFLICT"
+        detail = str(exc)
+        not_ready = detail.startswith("NOT_READY")
+        capacity_exceeded = detail.startswith("CAPACITY_EXCEEDED")
+        code = (
+            "NOT_READY"
+            if not_ready
+            else "CAPACITY_EXCEEDED"
+            if capacity_exceeded
+            else "SESSION_CONFLICT"
+        )
         return JSONResponse(
-            {"error": code, "detail": str(exc)},
-            status_code=503 if not_ready else 409,
+            {"error": code, "detail": detail},
+            status_code=503 if not_ready or capacity_exceeded else 409,
         )
     return JSONResponse({"error": "BAD_REQUEST", "detail": str(exc)}, status_code=400)
 
@@ -53,26 +61,30 @@ def create_lwd_dynamic_membership_app(
     *,
     on_prepare: LwdMembershipCallback | None = None,
     on_release: LwdMembershipCallback | None = None,
+    include_discovery: bool = True,
 ) -> FastAPI:
-    """Serve only DP0 discovery/session routes; UCX work stays off this loop."""
+    """Serve dynamic membership routes; UCX work stays off this loop."""
     app = FastAPI()
 
-    @app.get("/v1/lwd/discovery")
-    async def discovery() -> Any:
-        try:
-            return cloud.describe().discovery_dict()
-        except (ValueError, LwdMembershipError) as exc:
-            return _error(exc)
+    if include_discovery:
 
-    @app.get("/v1/lwd/descriptor")
-    async def descriptor() -> Any:
-        try:
-            described = cloud.describe()
-        except (ValueError, LwdMembershipError) as exc:
-            return _error(exc)
-        return JSONResponse(
-            described.to_dict(), headers={"ETag": f'"{described.descriptor_revision}"'}
-        )
+        @app.get("/v1/lwd/discovery")
+        async def discovery() -> Any:
+            try:
+                return cloud.describe().discovery_dict()
+            except (ValueError, LwdMembershipError) as exc:
+                return _error(exc)
+
+        @app.get("/v1/lwd/descriptor")
+        async def descriptor() -> Any:
+            try:
+                described = cloud.describe()
+            except (ValueError, LwdMembershipError) as exc:
+                return _error(exc)
+            return JSONResponse(
+                described.to_dict(),
+                headers={"ETag": f'"{described.descriptor_revision}"'},
+            )
 
     async def parse(request: Request) -> LwdPrepareRequest:
         return LwdPrepareRequest.from_dict(await request.json())
@@ -207,8 +219,20 @@ def mount_lwd_dynamic_membership(
     on_ready: LwdReadyCallback | None = None,
     on_released: LwdReleasedCallback | None = None,
     on_timeout: Callable[[LwdDPReport], Any] | None = None,
+    on_demand: bool = False,
 ) -> None:
-    if dp_idx == 0:
+    if on_demand:
+        membership_app = create_lwd_dynamic_membership_app(
+            cloud,
+            on_prepare=on_prepare,
+            on_release=on_release,
+            include_discovery=False,
+        )
+        app.include_router(membership_app.router)
+        membership_app = _create_lwd_internal_membership_app(
+            None, None, on_ready, on_released, on_timeout
+        )
+    elif dp_idx == 0:
         membership_app = create_lwd_dynamic_membership_app(
             cloud, on_prepare=on_prepare, on_release=on_release
         )

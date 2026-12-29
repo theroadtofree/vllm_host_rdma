@@ -80,6 +80,7 @@ class Request:
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
+        lwd_api_key: str | None = None,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -200,6 +201,7 @@ class Request:
         # LWD control-plane state. Assigned by the LWD edge/cloud engines
         # (probe negotiation and request notify); the defaults keep non-LWD
         # deployments untouched.
+        self.lwd_api_key = lwd_api_key
         self.lwd_prefix_nonce: int = 0
         self.lwd_wire_hashes_adopted: bool = False
         self.lwd_mrope_positions: bytes = b""
@@ -275,6 +277,7 @@ class Request:
             reasoning_ended=request.reasoning_ended,
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
+            lwd_api_key=request.lwd_api_key,
         )
 
     def append_output_token_ids(

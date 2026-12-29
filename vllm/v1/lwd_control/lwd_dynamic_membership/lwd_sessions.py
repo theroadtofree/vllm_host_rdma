@@ -9,7 +9,9 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 
-from .lwd_protocol import LwdCloudDescriptor, LwdPrepareRequest
+from .lwd_protocol import LwdCloudDescriptor, LwdConnectionKey, LwdPrepareRequest
+
+LWD_CLOUD_MAX_CONNECTIONS = 64
 
 
 class LwdMembershipError(RuntimeError):
@@ -66,6 +68,11 @@ class LwdLocalCloud:
         with self._lock:
             self._self_ready = True
 
+    @property
+    def self_ready(self) -> bool:
+        with self._lock:
+            return self._self_ready
+
     def describe(self) -> LwdCloudDescriptor:
         with self._lock:
             if not self._self_ready:
@@ -103,6 +110,11 @@ class LwdLocalCloud:
                 existing.draining = True
                 return LwdPrepareResponse(
                     LwdSessionState.DRAINING, existing.request.session
+                )
+            if len(self._sessions) >= LWD_CLOUD_MAX_CONNECTIONS:
+                raise LwdMembershipError(
+                    "CAPACITY_EXCEEDED: cloud connection limit "
+                    f"{LWD_CLOUD_MAX_CONNECTIONS} reached"
                 )
             session = _LwdCloudSession(request)
             self._sessions[request.edge_name] = session
@@ -186,8 +198,9 @@ class LwdLocalCloud:
             raise LwdMembershipError("stale descriptor revision")
         if request.capability_digest != self.descriptor.capability_digest:
             raise LwdMembershipError("capability mismatch")
-        if request.dp_indices != tuple(range(len(self.descriptor.dp))):
-            raise LwdMembershipError("PREPARE must cover every cloud DP")
+        expected = tuple(endpoint.dp_idx for endpoint in self.descriptor.dp)
+        if request.dp_indices != expected:
+            raise LwdMembershipError("PREPARE must cover every descriptor DP")
 
     def _check_incarnation(
         self, existing: _LwdCloudSession, request: LwdPrepareRequest
@@ -217,25 +230,34 @@ class LwdEdgeMembership:
     def __init__(self, edge_name: str, edge_boot_id: str) -> None:
         self.edge_name = edge_name
         self.edge_boot_id = edge_boot_id
-        self._views: dict[str, LwdEdgeView] = {}
-        self._ready: dict[str, set[int]] = {}
+        self._views: dict[str | LwdConnectionKey, LwdEdgeView] = {}
+        self._ready: dict[str | LwdConnectionKey, set[int]] = {}
         self._lock = threading.RLock()
+
+    def _key(self, descriptor: LwdCloudDescriptor) -> str | LwdConnectionKey:
+        if descriptor.cloud_dp_size is None:
+            return descriptor.cloud_name
+        return descriptor.connection_keys(self.edge_name)[0]
 
     @property
     def discovered_clouds(self) -> tuple[str, ...]:
         with self._lock:
-            return tuple(sorted(self._views))
+            names = {
+                key if isinstance(key, str) else key.cloud_name for key in self._views
+            }
+            return tuple(sorted(names))
 
     def discover(self, descriptor: LwdCloudDescriptor) -> LwdEdgeView:
         with self._lock:
-            existing = self._views.get(descriptor.cloud_name)
+            key = self._key(descriptor)
+            existing = self._views.get(key)
             if existing is not None:
                 if existing.descriptor != descriptor:
                     raise LwdMembershipError("cloud name/boot conflict")
                 return existing
             view = LwdEdgeView(descriptor, "")
-            self._views[descriptor.cloud_name] = view
-            self._ready[descriptor.cloud_name] = set()
+            self._views[key] = view
+            self._ready[key] = set()
             return view
 
     def prepare(self, descriptor: LwdCloudDescriptor, session: str) -> LwdEdgeView:
@@ -244,40 +266,47 @@ class LwdEdgeMembership:
             if current.session and current.session != session:
                 raise LwdMembershipError("session conflicts with this descriptor")
             view = LwdEdgeView(descriptor, session)
-            self._views[descriptor.cloud_name] = view
+            self._views[self._key(descriptor)] = view
             return view
 
     def begin_release(self, view: LwdEdgeView) -> None:
         with self._lock:
-            current = self._views.get(view.descriptor.cloud_name)
-            if current != view:
+            key = self._key(view.descriptor)
+            if self._views.get(key) != view:
                 raise LwdMembershipError("release requires the current session")
-            self._ready[view.descriptor.cloud_name] = set()
+            self._ready[key] = set()
 
     def complete_release(self, view: LwdEdgeView) -> None:
         with self._lock:
-            current = self._views.get(view.descriptor.cloud_name)
-            if current != view:
+            key = self._key(view.descriptor)
+            if self._views.get(key) != view:
                 raise LwdMembershipError("release requires the current session")
-            self._views.pop(view.descriptor.cloud_name, None)
-            self._ready.pop(view.descriptor.cloud_name, None)
+            self._views.pop(key, None)
+            self._ready.pop(key, None)
 
     def mark_dp_ready(self, view: LwdEdgeView, dp_idx: int) -> None:
         with self._lock:
-            current = self._views.get(view.descriptor.cloud_name)
-            if current != view or not view.session:
+            key = self._key(view.descriptor)
+            if self._views.get(key) != view or not view.session:
                 raise LwdMembershipError("fenced or unknown session")
-            if dp_idx not in range(len(view.descriptor.dp)):
+            if dp_idx not in {endpoint.dp_idx for endpoint in view.descriptor.dp}:
                 raise LwdMembershipError("unknown DP")
-            self._ready[view.descriptor.cloud_name].add(dp_idx)
+            self._ready[key].add(dp_idx)
 
     def ready(self, cloud_name: str, dp_idx: int) -> bool:
         with self._lock:
-            return dp_idx in self._ready.get(cloud_name, set())
+            scoped_key = LwdConnectionKey(self.edge_name, cloud_name, dp_idx)
+            ready = self._ready.get(scoped_key)
+            if ready is None:
+                ready = self._ready.get(cloud_name, set())
+            return dp_idx in ready
 
-    def view(self, cloud_name: str) -> LwdEdgeView | None:
+    def view(self, cloud_name: str, dp_idx: int | None = None) -> LwdEdgeView | None:
         with self._lock:
-            return self._views.get(cloud_name)
+            key: str | LwdConnectionKey = cloud_name
+            if dp_idx is not None:
+                key = LwdConnectionKey(self.edge_name, cloud_name, dp_idx)
+            return self._views.get(key)
 
     def require_ready(self, cloud_name: str, dp_idx: int) -> None:
         if not self.ready(cloud_name, dp_idx):

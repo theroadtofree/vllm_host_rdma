@@ -10,6 +10,8 @@ sessions for its declared edges.
 import time
 from dataclasses import dataclass, field
 
+from vllm.lwd_logger import lwd_logger
+
 from .lwd_link_protocol import (
     LWD_DYNAMIC_LINK_PROTOCOL_VERSION,
     LWD_LINK_PROTOCOL_VERSION,
@@ -27,6 +29,11 @@ from .lwd_link_protocol import (
 
 class LwdHandshakeError(RuntimeError):
     """The edge-cloud handshake failed; the edge must not serve."""
+
+
+LWD_SESSION_REVOKED_REASON = (
+    "edge has no DP0-PREPARE session or its session was revoked"
+)
 
 
 class LwdEdgeHandshake:
@@ -95,6 +102,20 @@ class LwdEdgeHandshake:
             raise LwdHandshakeError(
                 f"accept runner_kind {msg.runner_kind} != edge {self._runner_kind}"
             )
+        if self.hello.mixed_structured_output and not msg.mixed_structured_output:
+            raise LwdHandshakeError(
+                "accept mixed_structured_output=False does not satisfy edge=True"
+            )
+        if msg.config_hash and msg.config_hash != self.hello.config_hash:
+            raise LwdHandshakeError(
+                f"cloud model config.json {msg.config_hash} != edge "
+                f"{self.hello.config_hash}"
+            )
+        if not msg.config_hash:
+            lwd_logger.warning(
+                "[LWD][link] cloud did not advertise a config.json hash; "
+                "cannot verify it runs the same model"
+            )
         if self.hello.link_version == LWD_DYNAMIC_LINK_PROTOCOL_VERSION:
             expected_fence = (
                 self.hello.cloud_name,
@@ -147,6 +168,8 @@ class LwdCloudHandshake:
         boot_id: str = "",
         expected_edge_ids: tuple[LwdInstanceId, ...] = (),
         runner_kind: LwdRunnerKind = "v1",
+        mixed_structured_output: bool = False,
+        config_hash: str = "",
     ) -> None:
         self._instance_id = instance_id
         self._dp_rank = dp_rank
@@ -154,6 +177,8 @@ class LwdCloudHandshake:
         self._boot_id = boot_id
         self._expected_edge_ids = frozenset(expected_edge_ids)
         self._runner_kind = runner_kind
+        self._mixed_structured_output = mixed_structured_output
+        self._config_hash = config_hash
         self._dynamic = isinstance(instance_id, str)
         self._registrations: dict[tuple[str, str, str], LwdLinkRegistration] = {}
         self._sessions_by_identity: dict[bytes, _LwdEdgeSession] = {}
@@ -237,6 +262,8 @@ class LwdCloudHandshake:
         return LwdCloudHandshakeDecision(self._accept(hello), registered=peer)
 
     def _mismatch_reason(self, identity: bytes, hello: LwdLinkHello) -> str | None:
+        if hello.mixed_structured_output and not self._mixed_structured_output:
+            return "edge mixed_structured_output=True requires cloud capability"
         if self._dynamic:
             return self._dynamic_mismatch_reason(identity, hello)
         if not isinstance(hello.instance_id, int):
@@ -260,6 +287,11 @@ class LwdCloudHandshake:
             return f"edge dp_size {hello.dp_size} != cloud dp_size {self._dp_size}"
         if hello.runner_kind != self._runner_kind:
             return f"edge runner_kind {hello.runner_kind} != cloud {self._runner_kind}"
+        if hello.config_hash and hello.config_hash != self._config_hash:
+            return (
+                f"edge model config.json {hello.config_hash} != cloud "
+                f"{self._config_hash}"
+            )
         expected = lwd_edge_identity(hello.instance_id, hello.dp_rank, hello.session_id)
         if identity != expected:
             return f"identity {identity!r} != expected {expected!r}"
@@ -277,7 +309,7 @@ class LwdCloudHandshake:
         key = (hello.instance_id, hello.edge_boot_id, hello.session_id)
         registration = self._registrations.get(key)
         if registration is None:
-            return "edge has no DP0-PREPARE session or its session was revoked"
+            return LWD_SESSION_REVOKED_REASON
         if registration != LwdLinkRegistration.from_hello(hello):
             return "dynamic boot/descriptor/capability fence mismatch"
         if hello.dp_rank != self._dp_rank or hello.dp_size != self._dp_size:
@@ -286,6 +318,11 @@ class LwdCloudHandshake:
             return "dynamic edge must connect from its local DP0"
         if hello.runner_kind != self._runner_kind:
             return f"edge runner_kind {hello.runner_kind} != cloud {self._runner_kind}"
+        if hello.config_hash and hello.config_hash != self._config_hash:
+            return (
+                f"edge model config.json {hello.config_hash} != cloud "
+                f"{self._config_hash}"
+            )
         expected = lwd_edge_identity(
             hello.instance_id, hello.edge_dp_rank, hello.session_id
         )
@@ -335,10 +372,12 @@ class LwdCloudHandshake:
             session_id=hello.session_id,
             boot_id=self._boot_id,
             runner_kind=self._runner_kind,
+            config_hash=self._config_hash,
             edge_dp_rank=hello.edge_dp_rank,
             cloud_name=self._instance_id if self._dynamic else "",
             edge_boot_id=hello.edge_boot_id,
             cloud_boot_id=hello.cloud_boot_id,
             descriptor_revision=hello.descriptor_revision,
             capability_digest=hello.capability_digest,
+            mixed_structured_output=self._mixed_structured_output,
         )

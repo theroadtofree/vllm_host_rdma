@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 """[Lwd][eos-trace] 三点定位日志的判定函数测试。
 
 判定矩阵(按 down_seqno 配对 A/B/C 三点):
@@ -24,9 +27,7 @@ def test_zero_accept_rows_extraction():
 
 
 def test_zero_accept_rows_empty_when_none():
-    assert LwdControlDiag.zero_accept_rows(
-        ["a"], [1], [_NOT_FINISHED]
-    ) == []
+    assert LwdControlDiag.zero_accept_rows(["a"], [1], [_NOT_FINISHED]) == []
 
 
 def test_unembed_missing_rows():
@@ -42,32 +43,29 @@ def test_unembed_missing_rows():
     assert missing == ["c"]  # c 声明 1 却不在回填行集
 
     # 全交齐 → 无缺
-    assert LwdControlDiag.unembed_missing_rows(
-        ["a"], [2], ["a"], [[1, 2]]
-    ) == []
+    assert LwdControlDiag.unembed_missing_rows(["a"], [2], ["a"], [[1, 2]]) == []
 
 
-def test_trace_callables_no_crash(monkeypatch):
+def test_trace_callables_no_crash():
     """三点日志函数:正常流量(零接受行/无缺行)零输出不炸;有病灶时
     走 lwd_logger 打点(此处仅验证调用安全,不验日志文本)。"""
     try:
         import vllm.lwd_logger  # noqa: F401
     except Exception:  # pragma: no cover - 轻量环境(见 conftest)
         pytest.skip("vllm.lwd_logger 完整链不可用(需 Python>=3.10)")
-    monkeypatch.delenv("VLLM_ASCEND_LWD_DISABLE_DOWN", raising=False)
     # A:无零接受行 → 不打
     LwdControlDiag.trace_cloud_c2e_rows(7, ["a"], [1], [_NOT_FINISHED])
     # A:有 → 打
     LwdControlDiag.trace_cloud_c2e_rows(7, ["a"], [0], [_NOT_FINISHED])
     # B:直接调
     LwdControlDiag.trace_edge_kill_row(
-        seqno=7, rid="a", accepted=0, finish_code=_NOT_FINISHED,
-        batch_rows=3, sampled_rows=2,
+        seqno=7,
+        rid="a",
+        accepted=0,
+        finish_code=_NOT_FINISHED,
+        batch_rows=3,
+        sampled_rows=2,
     )
     # C:无缺/有缺
-    LwdControlDiag.trace_worker_missing_rows(
-        7, ["a"], [1], ["a"], [[5]]
-    )
-    LwdControlDiag.trace_worker_missing_rows(
-        7, ["a"], [1], [], []
-    )
+    LwdControlDiag.trace_worker_missing_rows(7, ["a"], [1], ["a"], [[5]])
+    LwdControlDiag.trace_worker_missing_rows(7, ["a"], [1], [], [])

@@ -37,6 +37,7 @@ from vllm.distributed.lwd.lwd_transfer_queue import (
     LwdBaseTransferQueue,
     lwd_scramble_seed_for,
 )
+from vllm.lwd_logger import lwd_logger
 
 from ..lwd_data_plane import lwd_set_data_plane_queue_factory
 from ..lwd_types import ConnectionId, LwdChannelType, LwdTransferRequest
@@ -62,6 +63,37 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
         self.device = device
         self._ucx_io: LwdBaseUcxChannelIo | None = None
         self._wait_up_wire = False
+        self._lifecycle_lock = threading.Lock()
+        self._shutdown = False
+
+    def submit(self, request: LwdTransferRequest) -> LwdTransferFuture:
+        with self._lifecycle_lock:
+            if self._shutdown:
+                raise RuntimeError(
+                    f"host channel {self.channel_type.value} {self.op} is shut down"
+                )
+            if request.op != "send":
+                return super().submit(request)
+            io = self._io()
+            if io is None:
+                return super().submit(request)
+            assert request.tensor is not None, "send requires tensor"
+            epoch, size = io.reserve_snapshot(request.tensor, request.aux_tensor)
+            request = replace(
+                request,
+                snapshot_epoch=epoch,
+                snapshot_bytes=size,
+                snapshot_reserved=True,
+            )
+            return super().submit(request)
+
+    def _release_snapshot(self, request: LwdTransferRequest) -> None:
+        if not request.snapshot_reserved:
+            return
+        request.snapshot_reserved = False
+        io = self._ucx_io
+        if io is not None:
+            io.release_snapshot(request.snapshot_bytes)
 
     def skip_seqno(self, seqno: int, *, count_abort: bool = True) -> None:
         # Inherited bookkeeping first (held-future failing, hole advance),
@@ -69,18 +101,42 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
         # peer may already have sent) is dropped instead of occupying a
         # receive block forever.
         super().skip_seqno(seqno, count_abort=count_abort)
-        if self.op == "recv":
-            io = self._io()
-            if io is not None:
+        io = self._io()
+        if io is not None:
+            if self.op == "recv":
                 io.add_skipped(seqno)
+            else:
+                io.discard_send(seqno)
+        lwd_logger.info(
+            "[LWD] UCX skip submitted: %s %s connection=%s seqno=%d io_ready=%s",
+            self.channel_type.value,
+            self.op,
+            self.connection,
+            seqno,
+            io is not None,
+        )
+
+    def reset_peer_baseline(self) -> None:
+        super().reset_peer_baseline()
+        if self._ucx_io is not None:
+            self._ucx_io.advance_snapshot_epoch()
+
+    def abort(self, error: BaseException) -> None:
+        super().abort(error)
+        if self._ucx_io is not None:
+            self._ucx_io.reset_epoch("connection abort")
 
     def shutdown(self, timeout: float | None = None) -> list[LwdTransferFuture]:
-        finalized = super().shutdown(timeout=timeout)
-        io = self._ucx_io
-        if io is not None:
-            io.shutdown(timeout=2.0 if timeout is None else float(timeout))
-            self._ucx_io = None
-        return finalized
+        with self._lifecycle_lock:
+            if self._shutdown:
+                return []
+            finalized = super().shutdown(timeout=timeout)
+            io = self._ucx_io
+            if io is not None:
+                io.shutdown(timeout=2.0 if timeout is None else float(timeout))
+                self._ucx_io = None
+            self._shutdown = True
+            return finalized
 
     # ------------------------------------------------------------------ #
     # Execution                                                          #
@@ -153,6 +209,7 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
         # the transport until the send completes).
         future = into or LwdTransferFuture(replace(req, tensor=None), [], None)
         io.submit_send(req.seqno, req.tensor, req.aux_tensor, req, future)
+        req.snapshot_reserved = False
         return future
 
     def _execute_recv(

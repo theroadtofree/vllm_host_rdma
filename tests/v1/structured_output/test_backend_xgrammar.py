@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -9,17 +10,69 @@ from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from xgrammar import Grammar
 from xgrammar.testing import _is_grammar_accept_string
 
-from vllm.config import StructuredOutputsConfig, VllmConfig
+from vllm.config import DeviceConfig, StructuredOutputsConfig, VllmConfig
+from vllm.config.model import ModelConfig
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 from vllm.v1.structured_output.backend_xgrammar import (
     XgrammarBackend,
+    XgrammarGrammar,
     has_xgrammar_unsupported_json_features,
     validate_xgrammar_grammar,
 )
 from vllm.v1.structured_output.utils import choice_as_grammar
 
 pytestmark = pytest.mark.cpu_test
+
+
+def test_mixed_backend_compiles_handle_without_native_tokenizer(monkeypatch):
+    tokenizer = AutoTokenizer.from_pretrained("gpt2")
+    tokenizer.mixed = SimpleNamespace(
+        control_ids={
+            "tokenizer_eos": [tokenizer.eos_token_id],
+            "generation_eos": [tokenizer.eos_token_id],
+        }
+    )
+    compiled = object()
+    matcher = object()
+
+    class Compiler:
+        def __init__(self, actual_tokenizer, vocab_size):
+            assert actual_tokenizer is tokenizer
+            assert vocab_size == len(tokenizer)
+
+        def compile_handle(self, handle):
+            assert handle == "mgram_" + "0" * 64
+            return compiled
+
+    monkeypatch.setattr(
+        "mixed_tokenizer.process_runtime.process_isolation_enabled", lambda: False
+    )
+    monkeypatch.setattr(
+        "mixed_tokenizer.grammar_runtime.MixedGrammarCompiler", Compiler
+    )
+    monkeypatch.setattr(
+        "vllm.v1.structured_output.backend_xgrammar.xgr.GrammarMatcher",
+        lambda *args, **kwargs: matcher,
+    )
+    backend = XgrammarBackend(
+        VllmConfig(
+            model_config=ModelConfig(model="gpt2", tokenizer="gpt2"),
+            device_config=DeviceConfig(device="cpu"),
+            structured_outputs_config=StructuredOutputsConfig(backend="xgrammar"),
+        ),
+        tokenizer=tokenizer,
+        vocab_size=len(tokenizer),
+    )
+
+    grammar = backend.compile_grammar(
+        StructuredOutputOptions.SERIALIZED_GRAMMAR,
+        "mgram_" + "0" * 64,
+        {tokenizer.eos_token_id},
+    )
+    assert isinstance(grammar, XgrammarGrammar)
+    assert grammar.matcher is matcher
+    assert grammar.ctx is compiled
 
 
 def grammar_accepts(schema: dict, text: str) -> bool:

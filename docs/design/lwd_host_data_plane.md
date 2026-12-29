@@ -38,12 +38,13 @@ qos:
   ctrl_plane: {dscp: 26}                    # optional; defaults to 48
 ```
 
-Frontend sharing is also declared in the topology, with an optional
-`edges[].api` block (`rpc_port` on the engine primary, `attach` on the edges
-whose frontends join it). It is accepted **only in `scene: edge_share`** on
-either data plane; other scenes reject it and run one independent engine per
-instance. See [`lwd_frontend_attach.md`](lwd_frontend_attach.md) for the
-schema and a multi-edge example.
+Frontend sharing is also declared in the topology. Static `edge_share`
+requires `edges[0].api.rpc_port` for the shared engine primary; other edges
+may use an optional `edges[].api` block (`attach` on the edges whose frontends
+join it). It is accepted **only in `scene: edge_share`** on either data plane;
+other scenes reject it and run one independent engine per instance. See
+[`lwd_frontend_attach.md`](lwd_frontend_attach.md) for the schema and a
+multi-edge example.
 
 | Field | Meaning |
 | --- | --- |

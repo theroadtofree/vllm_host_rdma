@@ -673,6 +673,19 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        grammar_wait_now = time.monotonic()
+        for request in itertools.chain(self.waiting, self.kv_holding_waiting):
+            structured_req = request.structured_output_request
+            if (
+                request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+                and structured_req is not None
+                and structured_req.expire_grammar_wait_if_due(now=grammar_wait_now)
+            ):
+                self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                    code="validation_error",
+                    message=f"Invalid structured outputs: {structured_req.grammar}",
+                )
+
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -2209,7 +2222,10 @@ class Scheduler(SchedulerInterface):
             for req_id in structured_output_request_ids
         ]
         return GrammarOutput(
-            structured_output_request_ids, bitmask, num_acceptable_drafts
+            structured_output_request_ids,
+            bitmask,
+            num_acceptable_drafts,
+            self.structured_output_manager.use_xgrammar_apply,
         )
 
     def update_from_output(
@@ -2914,6 +2930,8 @@ class Scheduler(SchedulerInterface):
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
 
+        if request.structured_output_request is not None:
+            request.structured_output_request.cancel()
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.discard(request)
@@ -3389,7 +3407,21 @@ class Scheduler(SchedulerInterface):
         elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
             # Check whether grammar compilation has finished.
             struct_output_req = request.structured_output_request
-            if not struct_output_req or struct_output_req.grammar is None:
+            if (
+                struct_output_req is not None
+                and struct_output_req.expire_grammar_wait_if_due()
+            ):
+                self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                    code="validation_error",
+                    message=f"Invalid structured outputs: {struct_output_req.grammar}",
+                )
+                return False
+            if not struct_output_req:
+                return False
+            if struct_output_req.uses_remote_grammar:
+                if not struct_output_req.is_grammar_ready:
+                    return False
+            elif struct_output_req.grammar is None:
                 return False
             if isinstance(struct_output_req.grammar, Exception):
                 self.grammar_compile_error_reqs[request.request_id] = RequestError(

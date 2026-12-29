@@ -12,6 +12,12 @@ from vllm.v1.worker.gpu.lwd.pinned_staging import LwdPinnedStaging
 from vllm.v1.worker.gpu.lwd.token_rank import LwdTokenRankEncoder
 
 
+class LwdDownGrammar(NamedTuple):
+    bitmask: torch.Tensor
+    req_ids: tuple[str, ...]
+    mask_stride: int
+
+
 class LwdDownBatch(NamedTuple):
     sample_hidden_states: torch.Tensor
     logits: torch.Tensor
@@ -20,6 +26,7 @@ class LwdDownBatch(NamedTuple):
     valid_rows: np.ndarray
     num_draft_tokens_per_req: np.ndarray | None = None
     num_sampled_tokens: torch.Tensor | None = None
+    grammar: LwdDownGrammar | None = None
     connection: LwdConnectionId = LwdConnectionId(0, 0, 0)
 
 
@@ -155,9 +162,50 @@ class LwdDownPayloadBuilder:
         logits = batch.logits if full_cover else batch.logits[idx]
         sampled = batch.sampled_token_ids
         sampled = sampled[:, 0] if full_cover else sampled[idx][:, 0]
-        ranks = [self._rank_encoder.encode(logits, sampled)]
+        allowed = self._allowed_bitmask(
+            batch,
+            np.asarray(idx, dtype=np.int64),
+            np.zeros(len(idx), dtype=np.int64),
+        )
+        ranks = [self._rank_encoder.encode(logits, sampled, allowed)]
         hidden_packet = torch.cat([batch.sample_hidden_states[i : i + 1] for i in idx])
         return LwdDownSelection(hidden_packet, ranks, None, None)
+
+    def _allowed_bitmask(
+        self,
+        batch: LwdDownBatch,
+        req_indices: np.ndarray | torch.Tensor,
+        positions: np.ndarray | torch.Tensor,
+    ) -> torch.Tensor | None:
+        grammar = batch.grammar
+        if grammar is None:
+            return None
+        grammar_indices = {
+            req_id: index for index, req_id in enumerate(grammar.req_ids)
+        }
+        rows = np.full(req_indices.shape, -1, dtype=np.int64)
+        for index, (req_index, position) in enumerate(
+            zip(req_indices.tolist(), positions.tolist())
+        ):
+            grammar_index = grammar_indices.get(batch.req_ids[req_index])
+            if grammar_index is None:
+                continue
+            if position >= grammar.mask_stride:
+                raise ValueError("grammar position exceeds mask stride")
+            rows[index] = grammar_index * grammar.mask_stride + position
+        selected = np.nonzero(rows >= 0)[0]
+        if selected.size == 0:
+            return None
+        allowed = torch.full(
+            (len(rows), grammar.bitmask.shape[1]),
+            -1,
+            dtype=grammar.bitmask.dtype,
+            device=grammar.bitmask.device,
+        )
+        destination = self._index_staging.stage_to_device(selected, selected.size)
+        source = self._index_staging.stage_to_device(rows[selected], selected.size)
+        allowed.index_copy_(0, destination, grammar.bitmask.index_select(0, source))
+        return allowed
 
     def _prepare_spec_indices(
         self, batch: LwdDownBatch, valid: np.ndarray
@@ -203,7 +251,8 @@ class LwdDownPayloadBuilder:
         else:
             logits = batch.logits[sel_d]
             hidden_packet = batch.sample_hidden_states[sel_d]
-        ranks = [self._rank_encoder.encode(logits, sampled_rows)]
+        allowed = self._allowed_bitmask(batch, req_d, pos_d)
+        ranks = [self._rank_encoder.encode(logits, sampled_rows, allowed)]
         counts_all = (sampled != -1).sum(dim=1)
         counts_dev = torch.minimum(counts_all[vidx_d], vlen_d).to(torch.int32)
         return LwdDownSelection(

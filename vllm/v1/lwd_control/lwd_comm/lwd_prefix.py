@@ -19,17 +19,35 @@ import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import pybase64 as base64
+
+if TYPE_CHECKING:
+    from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_protocol import (
+        LwdCloudMembership,
+    )
 
 PROTOCOL_VERSION = "edge-cloud-prefix-v1"
 PROTOCOL_VERSION_MM = "edge-cloud-prefix-v2"
 PROBE_HEADROOM_S = 5.0
-GATEWAY_USAGE_EXECUTION_TIMEOUT_S = 600.0
+LWD_REQUEST_EXECUTION_TIMEOUT_S = 600.0
+LWD_REQUEST_EXECUTION_PER_TOKEN_S = 1.0
 BLOCK_HASH_PREFIX = "ecb1:"
 TAIL_HASH_PREFIX = "ec" + "t1:"
 DIGEST_SIZE = hashlib.sha256().digest_size
+
+FALLBACK_TENANT_KEY = bytes.fromhex(
+    "5b62590e8f2efd51941b1cb38ed71e688cabc9bfc2653174700397a18c915164"
+)
+"""Escape-hatch tenant key when prefix caching is on but the edge has no
+usable tenant_key_file.
+
+A 32-byte random value with no meaning; it is NOT a secret. Every edge that
+falls back to it shares one HMAC domain, so prefix reuse is only sound within
+a single non-production / emergency deployment. Provision a real
+tenant_key_file before production use.
+"""
 
 HEADER_PROTOCOL = "X-Edge-Cloud-Protocol"
 HEADER_REQUEST_ID = "X-Edge-Cloud-Request-ID"
@@ -444,6 +462,7 @@ class LwdProbeResult:
     # Cloud-local DP placement. None means unknown until the direct listener
     # or gateway startup message identifies the serving DP.
     engine_index: int | None = None
+    cloud_membership: LwdCloudMembership | None = None
 
     def __post_init__(self) -> None:
         if not self.request_id or not self.instance_id:
@@ -493,6 +512,8 @@ class LwdProbeResult:
         }
         if mm_abi is not None:
             message["mm_abi"] = mm_abi
+        if self.cloud_membership is not None:
+            message["cloud_membership"] = self.cloud_membership.to_dict()
         return message
 
     @classmethod
@@ -536,6 +557,14 @@ class LwdProbeResult:
         alignment_tokens = message.get("alignment_tokens", 0)
         if type(alignment_tokens) is not int or alignment_tokens < 0:
             raise ValueError("probe alignment_tokens must be a non-negative integer")
+        membership_raw = message.get("cloud_membership")
+        cloud_membership = None
+        if membership_raw is not None:
+            from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_protocol import (
+                LwdCloudMembership,
+            )
+
+            cloud_membership = LwdCloudMembership.from_dict(membership_raw)
         return cls(
             request_id=message["request_id"],
             instance_id=message["instance_id"],
@@ -545,6 +574,7 @@ class LwdProbeResult:
             alignment_tokens=alignment_tokens,
             cloud_id=cloud_id,
             engine_index=engine_index,
+            cloud_membership=cloud_membership,
         )
 
     @classmethod

@@ -94,6 +94,8 @@ def _topology(
         }
         for edge_id in range(edges)
     ]
+    if api is None and shared_edge:
+        api = {0: {"rpc_port": "127.0.0.1:9700"}}
     if api:
         for edge_id, block in api.items():
             edge_entries[edge_id]["api"] = block
@@ -111,7 +113,6 @@ def _topology(
                         {
                             "data_port": 7000 + cloud_id,
                             "coord_port": 8100 + cloud_id,
-                            "coord_url": f"http://127.0.0.1:{8100 + cloud_id}",
                         }
                         if host_comm
                         else {"coord_port": 8100 + cloud_id}
@@ -146,7 +147,7 @@ def _topology(
     return LwdTopology.from_dict(
         {
             "deployment": deployment,
-            "feature_ctrl": {"enable_early_recv": False},
+            "feature_ctrl": {},
             "edges": edge_entries,
             "clouds": cloud_entries,
             "instance_links": links,
@@ -498,7 +499,13 @@ class _SchedBase:
     def _lwd_validate_request(self, request: NS) -> None:
         pass
 
-    def _lwd_route_request(self, request_id: str) -> tuple[str, int, int]:
+    def _lwd_route_request(
+        self,
+        request_id: str,
+        _edge_id: int | str,
+        _preferred: object = None,
+        _candidate_filter: object = None,
+    ) -> tuple[str, int, int]:
         self._lwd_route[request_id] = _CONNECTION
         return _CONNECTION
 

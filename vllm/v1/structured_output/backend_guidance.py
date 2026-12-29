@@ -5,14 +5,17 @@ import copy
 import json
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from transformers import TokenizersBackend
 
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import (
+    MIXED_STRUCTURED_OUTPUT_REASONING_PARSERS,
+    SamplingParams,
+)
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.import_utils import LazyLoader
 from vllm.utils.mistral import is_mistral_tokenizer
@@ -169,6 +172,29 @@ class GuidanceBackend(StructuredOutputBackend):
             self.vllm_config.structured_outputs_config.disable_additional_properties
         )
 
+        self._mixed_byte_mode = getattr(self.tokenizer, "mixed", None) is not None
+        if self._mixed_byte_mode:
+            if (
+                self.vllm_config.structured_outputs_config.reasoning_parser
+                not in MIXED_STRUCTURED_OUTPUT_REASONING_PARSERS
+            ):
+                raise ValueError("Mixed structured outputs require a supported parser")
+            from mixed_tokenizer.process_runtime import process_isolation_enabled
+
+            self._mixed_process_isolation = process_isolation_enabled()
+            if not self._mixed_process_isolation:
+                from mixed_tokenizer.lgram_runtime import MixedLLGuidanceCompiler
+
+                self.mixed_compiler = MixedLLGuidanceCompiler(
+                    self.tokenizer, self.vocab_size
+                )
+            speculative = self.vllm_config.speculative_config
+            self.num_speculative_tokens = (
+                speculative.num_speculative_tokens if speculative is not None else 0
+            )
+            self.ll_tokenizer = None
+            return
+
         if not self.is_tokenizer_supported(self.tokenizer):
             raise ValueError(
                 "Only fast tokenizers are supported."
@@ -183,6 +209,54 @@ class GuidanceBackend(StructuredOutputBackend):
         grammar_spec: str,
         stop_token_ids: set[int] | None = None,
     ) -> StructuredOutputGrammar:
+        if self._mixed_byte_mode:
+            if (
+                request_type != StructuredOutputOptions.SERIALIZED_GRAMMAR
+                or not isinstance(grammar_spec, str)
+                or not grammar_spec.startswith("lgram_")
+            ):
+                raise VLLMValidationError(
+                    "Mixed Guidance accepts only a prepared lgram handle"
+                )
+            from mixed_tokenizer.runtime import validate_mixed_engine_terminal_ids
+
+            model_config = self.vllm_config.model_config
+            if model_config is None:
+                raise ValueError("Mixed Guidance requires a model config")
+            generation = model_config.try_get_generation_config()
+            effective_engine, _ = validate_mixed_engine_terminal_ids(
+                cast(Any, self.tokenizer).mixed.control_ids,
+                generation.get("eos_token_id"),
+                require_declared_generation=False,
+            )
+            if stop_token_ids != set(effective_engine):
+                raise VLLMValidationError(
+                    "Mixed Guidance requires the exact engine terminal IDs"
+                )
+            if self._mixed_process_isolation:
+                from mixed_tokenizer.process_runtime import create_process_grammar
+
+                return create_process_grammar(
+                    tokenizer=self.tokenizer,
+                    backend="guidance",
+                    handle=grammar_spec,
+                    vocab_size=self.vocab_size,
+                    stop_token_ids=stop_token_ids,
+                    scheduler_capacity=self.vllm_config.scheduler_config.max_num_seqs,
+                    max_rollback_tokens=self.num_speculative_tokens,
+                )
+            matcher = self.mixed_compiler.create_deployed_matcher(grammar_spec)
+            return Scheme3GuidanceGrammar(
+                ll_matcher=matcher,
+                vocab_size=self.vocab_size,
+                eos_token_ids=self.mixed_compiler.eos_token_ids,
+                outer_stop_token_ids=frozenset(effective_engine),
+            )
+
+        if request_type == StructuredOutputOptions.SERIALIZED_GRAMMAR:
+            raise VLLMValidationError(
+                "Serialized mixed grammar requires a mixed tokenizer"
+            )
         self.serialized_grammar = serialize_guidance_grammar(
             request_type,
             grammar_spec,
@@ -206,12 +280,18 @@ class GuidanceBackend(StructuredOutputBackend):
         )
 
     def allocate_token_bitmask(self, max_num_seqs: int):
-        return llguidance_torch.allocate_token_bitmask(
-            max_num_seqs, self.ll_tokenizer.vocab_size
-        )
+        if self._mixed_byte_mode:
+            vocab_size = self.vocab_size
+        else:
+            assert self.ll_tokenizer is not None
+            vocab_size = self.ll_tokenizer.vocab_size
+        return llguidance_torch.allocate_token_bitmask(max_num_seqs, vocab_size)
 
     def destroy(self):
-        pass
+        if self._mixed_byte_mode and self._mixed_process_isolation:
+            from mixed_tokenizer.process_runtime import close_all_process_grammars
+
+            close_all_process_grammars()
 
 
 @dataclass
@@ -299,6 +379,71 @@ class GuidanceGrammar(StructuredOutputGrammar):
         self.ll_matcher.reset()
 
 
+@dataclass
+class Scheme3GuidanceGrammar(StructuredOutputGrammar):
+    ll_matcher: Any
+    vocab_size: int
+    eos_token_ids: frozenset[int]
+    outer_stop_token_ids: frozenset[int] = frozenset()
+    terminated: bool = False
+    rollback_lag: int = 0
+    printed_error: bool = False
+
+    def _check_error(self) -> bool:
+        if not self.ll_matcher.is_error():
+            return False
+        if not self.printed_error:
+            logger.warning("Prepared LLGuidance matcher entered an error state")
+            self.printed_error = True
+        return True
+
+    def accept_tokens(self, request_id: str, tokens: list[int]) -> bool:
+        if self._check_error():
+            return False
+        if self.eos_token_ids.intersection(tokens):
+            if self.ll_matcher.is_stopped() and not self.terminated:
+                self.rollback_lag = 1
+            self.terminated = True
+        if self.ll_matcher.is_stopped():
+            return True
+        generation_only_stops = self.outer_stop_token_ids - self.eos_token_ids
+        if generation_only_stops.intersection(tokens):
+            return False
+        accepted = self.ll_matcher.consume_tokens(tokens)
+        return accepted and not self._check_error()
+
+    def validate_tokens(self, tokens: list[int]) -> list[int]:
+        if not tokens or self._check_error() or self.ll_matcher.is_stopped():
+            return []
+        tokens = strip_speculative_padding(tokens)
+        if not tokens:
+            return []
+        count = self.ll_matcher.validate_tokens(tokens)
+        if self._check_error():
+            return []
+        return tokens[:count]
+
+    def rollback(self, num_tokens: int) -> None:
+        if num_tokens > 0:
+            self.ll_matcher.rollback(num_tokens - self.rollback_lag)
+            self.terminated = False
+            self.rollback_lag = 0
+            self._check_error()
+
+    def fill_bitmask(self, bitmask: torch.Tensor, idx: int) -> None:
+        llguidance_torch.fill_next_token_bitmask(self.ll_matcher, bitmask, idx)
+        self._check_error()
+
+    def is_terminated(self) -> bool:
+        return self.terminated
+
+    def reset(self) -> None:
+        self.ll_matcher.reset()
+        self.terminated = False
+        self.rollback_lag = 0
+        self._check_error()
+
+
 def serialize_guidance_grammar(
     request_type: StructuredOutputOptions,
     grammar_spec: str | dict[str, Any],
@@ -338,6 +483,16 @@ def serialize_guidance_grammar(
                 s_tag = json.loads(grammar_spec)
             else:
                 s_tag = grammar_spec
+            from vllm.v1.structured_output.structural_tag import (
+                serialize_modern_structural_tag,
+            )
+
+            modern = serialize_modern_structural_tag(
+                s_tag,
+                disable_additional_properties=disable_additional_properties,
+            )
+            if modern is not None:
+                return modern
             triggers: list[str] = s_tag["triggers"]
             tags: list[llguidance.StructTag] = []
             for s in s_tag["structures"]:

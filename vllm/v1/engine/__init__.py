@@ -163,6 +163,7 @@ class EngineCoreRequest(
 
     session_id: str | None = None
     kv_hints: KvHintsEnvelope | None = None
+    lwd_api_key: str | None = None
 
     @property
     def params(self) -> SamplingParams | PoolingParams:

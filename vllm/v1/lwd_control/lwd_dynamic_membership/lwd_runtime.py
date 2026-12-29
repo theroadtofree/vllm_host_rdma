@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from .lwd_sessions import LwdLocalCloud
@@ -25,7 +25,7 @@ def lwd_local_dps(
 
 
 class LwdCloudStartup:
-    """Release DP0 discovery only after every cloud DP reports initialized."""
+    """Publish cloud membership after its expected DPs report initialized."""
 
     def __init__(self, cloud: LwdLocalCloud, dp_indices: Sequence[int]) -> None:
         self._cloud = cloud
@@ -40,3 +40,15 @@ class LwdCloudStartup:
             self._ready.add(dp_idx)
             if self._ready == self._expected:
                 self._cloud.set_self_ready()
+
+
+class LwdCloudStartupGroup:
+    def __init__(self, startups: Mapping[int, LwdCloudStartup]) -> None:
+        self._startups = dict(startups)
+
+    def mark_dp_ready(self, dp_idx: int) -> None:
+        try:
+            startup = self._startups[dp_idx]
+        except KeyError as exc:
+            raise ValueError(f"[LWD] unknown DP in startup report: {dp_idx}") from exc
+        startup.mark_dp_ready(dp_idx)

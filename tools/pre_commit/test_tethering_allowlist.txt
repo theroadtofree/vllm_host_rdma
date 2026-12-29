@@ -73,13 +73,13 @@ tests/v1/lwd_control/test_lwd_edge_picker.py  # pre-existing LWD suite not wired
 tests/v1/lwd_control/test_lwd_edge_prefix_control.py  # pre-existing LWD suite not wired into CI
 tests/v1/lwd_control/test_lwd_eos_trace.py  # pre-existing LWD suite not wired into CI
 tests/v1/lwd_control/test_lwd_logger.py  # pre-existing LWD suite not wired into CI
+tests/v1/lwd_control/test_lwd_model_config.py  # LWD suite not wired into CI (ci-infra#4)
 tests/v1/lwd_control/test_lwd_prefix_cache.py  # pre-existing LWD suite not wired into CI
 tests/v1/lwd_control/test_lwd_public_surface.py  # pre-existing LWD suite not wired into CI
 tests/v1/lwd_control/test_meta_embeds_transport.py  # pre-existing LWD suite not wired into CI
 tests/v1/lwd_control/test_prompt_embeds_seam.py  # pre-existing LWD suite not wired into CI
 tests/v1/lwd_control/test_worker_base_weave_guard.py  # pre-existing LWD suite not wired into CI
 tests/v1/lwd_comm/test_sock.py  # pre-existing LWD suite not wired into CI
-tests/v1/lwd_comm/test_ucx_shm.py  # pre-existing LWD suite not wired into CI
 tests/v1/lwd_comm/test_ucx_symbol_contract.py  # pre-existing LWD suite not wired into CI
 tests/v1/lwd_comm/test_lwd_ucx_state_log.py  # pre-existing LWD suite not wired into CI
 tests/v1/lwd_control/test_lwd_cloud_control_bridge.py  # pre-existing LWD suite not wired into CI
@@ -95,11 +95,9 @@ tests/v1/lwd_control/test_lwd_frontend_routing.py  # pre-existing LWD suite not 
 # module tests exercised by the LWD Fast workflow and local pytest; no
 # Buildkite directory-level job collects these paths (same as the LWD suites
 # already listed above). Wire them into Buildkite before removing an entry.
-tests/config/lwd/test_topology_update.py  # LWD fast-lane UT; no Buildkite job collects this path
-tests/entrypoints/openai/lwd/test_frontend_attach_reregister.py  # LWD fast-lane UT; no Buildkite job collects this path
-tests/entrypoints/openai/lwd/test_lwd_async_client.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_comm/test_lwd_ucx_listener.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_cloud_engine_retire.py  # LWD fast-lane UT; no Buildkite job collects this path
+tests/v1/lwd_control/test_lwd_cloud_owner_epoch.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_control_plane_add_link.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_edge_cloud_adoption.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_edge_hello_reregister.py  # LWD fast-lane UT; no Buildkite job collects this path
@@ -108,7 +106,6 @@ tests/v1/lwd_control/test_lwd_liveness.py  # LWD fast-lane UT; no Buildkite job 
 tests/v1/lwd_control/test_lwd_topology_watch.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_transfer_containment.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_liveness_gateway.py  # LWD fast-lane UT; no Buildkite job collects this path
-tests/entrypoints/openai/lwd/test_frontend_attach_startup.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_observability/test_counters.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_observability/test_endpoints.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_observability/test_peer_collection.py  # LWD fast-lane UT; no Buildkite job collects this path

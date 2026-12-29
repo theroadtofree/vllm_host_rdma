@@ -58,7 +58,7 @@ cloud1/dp1 → http://cloud1:8101
 ### 2.2 目标链路
 
 ```text
-拓扑按 instance_links 展开可见 (cloud_id, dp_idx, coord_url)
+拓扑按 instance_links 展开可见 (cloud_id, dp_idx, addr:coord_port)
   → placement 请求：直接轮询一个健康 DP
   → prefix 请求：向全部可用 DP 并发只读 probe
   → 比较所有成功结果，确定唯一赢家
@@ -79,7 +79,8 @@ cloud1/dp1 → http://cloud1:8101
 LwdCloudDpTarget(
     cloud_id: int,
     dp_idx: int,
-    coord_url: str,
+    addr: str,
+    coord_port: int,
 )
 ```
 
@@ -114,14 +115,13 @@ LwdConnectionId(edge_id, cloud_id, dp_idx)
 
 将协调监听地址放到云 DP 上，使拓扑成为唯一事实源，删除边侧重复维护的 URL map：
 
-- `LwdDP` 新增 `coord_port` 和可选 `coord_url`。
+- `LwdDP` 新增 `coord_port`。
 - 云 `LwdCoordination` 保留 `enabled/listen_host`、认证、超时和 MM-ABI 等共享配置。
 - 边 `LwdCoordination` 不再配置 `control_url/control_url_map`，而是根据链接的云 DP 自动派生候选表。
 - **`instance_links` 改为可选。** 未配置时，对所有场景都按现有 `edges × clouds` 自动派生全互联；显式配置时完全使用配置值，不自动补链。生成或读取后的规范化连接表继续供候选展开、ZMQ、HCCL 和拓扑 digest 使用。
-- 云监听地址为 `listen_host:coord_port`；边访问地址为 `coord_url`。
-- `coord_url` 未配置时默认由 `http(s)://dp.addr:coord_port` 派生；NAT、DNS、代理或不同地址族场景显式配置 `coord_url`。
-- 边侧可选配置 `coordination.source_ip` 显式指定 coordination HTTP 的 TCP 源地址；省略时内核按去往 `coord_url` 的路由自动选源。显式值必须在拓扑解析期通过 IP 语法校验，并在边侧引擎启动期通过本机 UDP bind 校验；只作用于 HTTP 协调面，ZMQ 控制面与数据面不受影响。`source_ip` 是机器本地字段，多实例共享的 YAML 锚点块不能一并复用同一取值，须逐实例按本机地址配置。
-- 有网关时，多个 DP 可以共享同一个 `coord_url`，其外部端口可以与各 DP 的 `coord_port` 不同。网关必须按 `cloud_id/dp_idx` 请求头确定性转发到对应 DP 的后端地址，不能随机或轮询选择后端。
+- 云监听地址为 `listen_host:coord_port`；边访问地址为 `dp.addr:coord_port`。
+- 边侧可选配置 `coordination.source_ip` 显式指定 coordination HTTP 的 TCP 源地址；省略时内核按去往 `dp.addr:coord_port` 的路由自动选源。显式值必须在拓扑解析期通过 IP 语法校验，并在边侧引擎启动期通过本机 UDP bind 校验；只作用于 HTTP 协调面，ZMQ 控制面与数据面不受影响。`source_ip` 是机器本地字段，多实例共享的 YAML 锚点块不能一并复用同一取值，须逐实例按本机地址配置。
+- 有网关时，网关必须按 `cloud_id/dp_idx` 请求头确定性转发到对应 DP 的后端地址，不能随机或轮询选择后端。
 
 建议字段：
 
@@ -133,7 +133,6 @@ class LwdDP:
     ctrl_port: int | None
     data_port: int | None
     coord_port: int | None = None
-    coord_url: str | None = None
 ```
 
 删除以下实例级配置及其解析、校验和运行分支：
@@ -214,12 +213,11 @@ clouds:
 拓扑加载时 fail-fast：
 
 1. 云启用 coordination 时，其每个 DP 必须配置合法 `coord_port`。
-2. `coord_url` 仅允许 HTTP/HTTPS，且必须包含可路由 host 和显式外部端口；外部端口可以与 `coord_port` 不同。多个 DP 共享同一 `coord_url` 时，必须确认网关能按 `cloud_id/dp_idx` 请求头确定性转发到对应 DP，配置加载不替网关校验该映射。
-3. 同一 `addr` 上，`coord_port` 不得重复，也不得与该 DP 或其他 DP 的 `ctrl_port/data_port` 冲突。
-4. 边启用 coordination 时，其每条有效 `instance_links`（显式配置或全互联派生）展开出的每个云 DP 必须具有完整 endpoint。
-5. 云 DP 数、边 DP 数和有效 `instance_links` 继续按现有场景规则校验，不放宽；缺省全互联派生不能绕过 `edge_share` 的一对一约束。
-6. 所有实例使用同一拓扑 digest；digest 基于规范化后的有效连接表，attach 前端继续执行 digest 交叉校验。
-7. `placement_only=true`、原生 `enable_prefix_caching=false` 或请求显式 `skip_reading_prefix_cache` 均表示该请求不做 prefix 命中保障，仅允许走单 DP placement；只有实际启用 prefix 命中时才执行全候选并发，不得退化为单 DP probe。
+2. 同一 `addr` 上，`coord_port` 不得重复，也不得与该 DP 或其他 DP 的 `ctrl_port/data_port` 冲突。
+3. 边启用 coordination 时，其每条有效 `instance_links`（显式配置或全互联派生）展开出的每个云 DP 必须具有完整 endpoint。
+4. 云 DP 数、边 DP 数和有效 `instance_links` 继续按现有场景规则校验，不放宽；缺省全互联派生不能绕过 `edge_share` 的一对一约束。
+5. 所有实例使用同一拓扑 digest；digest 基于规范化后的有效连接表，attach 前端继续执行 digest 交叉校验。
+6. `placement_only=true`、原生 `enable_prefix_caching=false` 或请求显式 `skip_reading_prefix_cache` 均表示该请求不做 prefix 命中保障，仅允许走单 DP placement；只有实际启用 prefix 命中时才执行全候选并发，不得退化为单 DP probe。
 
 ## 5. 边侧并发 Probe 与选择算法
 
@@ -629,7 +627,7 @@ prefix probe HTTP 请求数从当前“选中一云后的 D 次内部命令”�
 ### 11.2 配置迁移
 
 1. 为每云 DP 分配唯一 `coord_port`。
-2. 将原边侧实例 URL 拆成每云 DP 的 `coord_url`，或使用拓扑自动派生。
+2. 删除原边侧实例 URL，边按每云 DP 的 `addr:coord_port` 直接访问。
 3. 删除边云旧实例级 URL 和云 `listen_port`。
 4. 标准全互联部署删除手工 `instance_links`，由拓扑按 `edges × clouds` 派生；需要稀疏连接或当前一对一 `edge_share` 时保留显式 links。
 5. 全量生成并校验新拓扑，所有实例和 attach 前端使用同一版本。

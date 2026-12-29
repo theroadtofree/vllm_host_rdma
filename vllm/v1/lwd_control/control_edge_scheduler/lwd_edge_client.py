@@ -11,13 +11,13 @@ import json
 from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from typing import Any
 
-from vllm import envs
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
     mm_abi_header_value,
     negotiate_lwd_protocol,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
+    DIGEST_SIZE,
     HEADER_CLOUD_ID,
     HEADER_EDGE_ID,
     HEADER_ENGINE_INDEX,
@@ -67,7 +67,7 @@ class LwdEdgePrefixClient:
         self,
         control_url: str,
         block_size: int,
-        tenant_key: bytes,
+        tenant_key: bytes | None,
         consumer_id: str | None = None,
         connect_timeout: float = 10.0,
         processor_fingerprint: bytes | None = None,
@@ -78,7 +78,16 @@ class LwdEdgePrefixClient:
         if probe_timeout <= 0:
             raise ValueError("probe_timeout must be positive")
         self._control_url = control_url
-        self._hasher = LwdPrefixHasher(tenant_key, block_size, processor_fingerprint)
+        if tenant_key is None:
+            # Pure placement (prefix caching off): no HMAC hasher. The
+            # manifest still carries a full-length zero digest chain because
+            # the cloud's from_openai_request enforces hash count and length.
+            self._hasher: LwdPrefixHasher | None = None
+            self._block_size = block_size
+        else:
+            self._hasher = LwdPrefixHasher(
+                tenant_key, block_size, processor_fingerprint
+            )
         self._mm_abi_header: str | None = (
             mm_abi_header_value(processor_fingerprint)
             if processor_fingerprint is not None
@@ -88,21 +97,11 @@ class LwdEdgePrefixClient:
         self._connect_timeout = connect_timeout
         self._probe_timeout = probe_timeout
         self._drain_tasks: set[Any] = set()
-        api_key = envs.VLLM_LWD_CLOUD_API_KEY
-        if api_key is not None and (
-            not api_key
-            or not api_key.isascii()
-            or not api_key.isprintable()
-            or any(c.isspace() for c in api_key)
-        ):
-            raise ValueError(
-                "VLLM_LWD_CLOUD_API_KEY must contain a non-empty ASCII "
-                "API token without whitespace"
-            )
-        self._api_key: str | None = api_key
 
     @property
     def block_size(self) -> int:
+        if self._hasher is None:
+            return self._block_size
         return self._hasher.block_size
 
     def build_manifest(
@@ -111,6 +110,17 @@ class LwdEdgePrefixClient:
         prompt_token_ids: list[int],
         media_items: Sequence[Any] = (),
     ) -> LwdPrefixManifest:
+        if self._hasher is None:
+            prompt_tokens = len(prompt_token_ids)
+            count = prompt_tokens // self._block_size
+            has_partial_tail = prompt_tokens % self._block_size != 0
+            return LwdPrefixManifest(
+                request_id=request_id,
+                prompt_tokens=prompt_tokens,
+                block_size=self._block_size,
+                full_block_hashes=(b"\x00" * DIGEST_SIZE,) * count,
+                tail_hash=(b"\x00" * DIGEST_SIZE) if has_partial_tail else None,
+            )
         return self._hasher.build_manifest(
             request_id, prompt_token_ids, media_items=media_items
         )
@@ -123,6 +133,7 @@ class LwdEdgePrefixClient:
         probe_nonce: int | None = None,
         model: str | None = None,
         multimodal: bool = False,
+        api_key: str | None = None,
     ) -> tuple[dict[str, str], dict[str, Any]]:
         headers = manifest.to_headers()
         if multimodal:
@@ -139,8 +150,18 @@ class LwdEdgePrefixClient:
         headers["Accept"] = "application/json"
         if self._consumer_id:
             headers["X-Mse-Consumer"] = self._consumer_id
-        if self._api_key is not None:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        if api_key is not None:
+            if (
+                not api_key
+                or not api_key.isascii()
+                or not api_key.isprintable()
+                or any(c.isspace() for c in api_key)
+            ):
+                raise ValueError(
+                    "api-key header must contain a non-empty ASCII "
+                    "API token without whitespace"
+                )
+            headers["Authorization"] = f"Bearer {api_key}"
         body: dict[str, Any] = {
             "messages": manifest.to_messages(),
             "stream": True,
@@ -163,6 +184,7 @@ class LwdEdgePrefixClient:
         manifest: LwdPrefixManifest | None = None,
         media_items: Sequence[Any] = (),
         model: str | None = None,
+        api_key: str | None = None,
     ) -> LwdProbeResult:
         """Run one short, read-only probe against this client's DP."""
         if manifest is None:
@@ -174,6 +196,7 @@ class LwdEdgePrefixClient:
             probe_nonce=probe_nonce,
             model=model,
             multimodal=multimodal,
+            api_key=api_key,
         )
         headers[HEADER_CLOUD_ID] = str(cloud_id)
         headers[HEADER_ENGINE_INDEX] = str(dp_idx)
@@ -210,6 +233,7 @@ class LwdEdgePrefixClient:
         manifest: LwdPrefixManifest | None = None,
         media_items: Sequence[Any] = (),
         model: str | None = None,
+        api_key: str | None = None,
     ) -> asyncio.Task[None]:
         """Register usage before RequestNotify, then drain the winner stream."""
         if manifest is None:
@@ -221,6 +245,7 @@ class LwdEdgePrefixClient:
             probe_nonce=probe_nonce,
             model=model,
             multimodal=multimodal,
+            api_key=api_key,
         )
         headers["Accept"] = "text/event-stream"
         headers[HEADER_CLOUD_ID] = str(cloud_id)

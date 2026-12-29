@@ -15,6 +15,7 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_gateway_client import (
     LwdGatewayClient,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
+    DIGEST_SIZE,
     HEADER_EDGE_ID,
     HEADER_PROBE_NONCE,
     HEADER_USAGE_EXECUTION_TIMEOUT_MS,
@@ -101,6 +102,7 @@ def test_direct_dp_probe_uses_logical_edge_and_closes_short_response() -> None:
             cloud_id=1,
             dp_idx=1,
             probe_nonce=7,
+            api_key="probe-key",
         )
     )
 
@@ -111,6 +113,27 @@ def test_direct_dp_probe_uses_logical_edge_and_closes_short_response() -> None:
     assert url == "http://cloud1:8101/v1/lwd/probe"
     assert kwargs["headers"][HEADER_EDGE_ID] == "3"
     assert kwargs["headers"][HEADER_PROBE_NONCE] == "7"
+    assert kwargs["headers"]["Authorization"] == "Bearer probe-key"
+
+
+def test_api_key_is_per_request_and_environment_is_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_LWD_CLOUD_API_KEY", "environment-key")
+    client = LwdEdgePrefixClient("http://cloud1:8101", 4, b"tenant-key-16bytes")
+    manifest = client.build_manifest("req", list(range(8)))
+
+    def authorization(api_key: str | None) -> str | None:
+        headers, _ = client.build_control_request(
+            manifest,
+            edge_id=3,
+            api_key=api_key,
+        )
+        return headers.get("Authorization")
+
+    assert authorization("request-a") == "Bearer request-a"
+    assert authorization("request-b") == "Bearer request-b"
+    assert authorization(None) is None
 
 
 def test_direct_dp_probe_rejects_misrouted_response() -> None:
@@ -146,6 +169,31 @@ class _StreamingContent:
                 await asyncio.Future()
 
         return generate()
+
+
+def test_direct_activate_uses_request_api_key() -> None:
+    async def run() -> None:
+        response = _Response(b"")
+        response.content = _StreamingContent([b"data: [DONE]\n\n"])
+        session = _Session(response)
+        client = LwdEdgePrefixClient("http://cloud1:8101", 4, b"tenant-key-16bytes")
+
+        drain_task = await client.activate(
+            session,
+            "req",
+            list(range(8)),
+            edge_id=3,
+            cloud_id=1,
+            dp_idx=1,
+            probe_nonce=7,
+            api_key="activate-key",
+        )
+        await drain_task
+
+        _, kwargs = session.calls[0]
+        assert kwargs["headers"]["Authorization"] == "Bearer activate-key"
+
+    asyncio.run(run())
 
 
 def test_cancelled_usage_drain_closes_response() -> None:
@@ -236,6 +284,7 @@ def test_gateway_posts_complete_url_and_recovers_fragmented_startup_content() ->
             edge_id=3,
             model="test",
             max_tokens=1200,
+            api_key="gateway-key",
         )
         await activation.drain_task
 
@@ -254,6 +303,7 @@ def test_gateway_posts_complete_url_and_recovers_fragmented_startup_content() ->
         assert kwargs["json"]["stream_options"] == {"include_usage": True}
         assert HEADER_PROBE_NONCE not in kwargs["headers"]
         assert kwargs["headers"][HEADER_USAGE_EXECUTION_TIMEOUT_MS] == "1800000"
+        assert kwargs["headers"]["Authorization"] == "Bearer gateway-key"
         assert response.closed
 
     asyncio.run(run())
@@ -333,3 +383,23 @@ def test_usage_unavailable_comment_accepts_sse_whitespace(
     with caplog.at_level(logging.INFO):
         asyncio.run(run())
     assert "usage unavailable in stream" in caplog.text
+
+
+def test_placement_hash_builds_zero_manifest_without_hasher() -> None:
+    client = LwdEdgePrefixClient("http://cloud1:8101", 4, None)
+
+    assert client.block_size == 4
+    manifest = client.build_manifest("req", list(range(8)))
+    assert manifest.prompt_tokens == 8
+    assert manifest.block_size == 4
+    assert manifest.full_block_hashes == (b"\x00" * DIGEST_SIZE,) * 2
+    assert manifest.tail_hash is None
+
+
+def test_placement_hash_fills_tail_for_partial_block() -> None:
+    client = LwdEdgePrefixClient("http://cloud1:8101", 4, None)
+
+    manifest = client.build_manifest("req", list(range(6)))
+
+    assert manifest.full_block_hashes == (b"\x00" * DIGEST_SIZE,)
+    assert manifest.tail_hash == b"\x00" * DIGEST_SIZE

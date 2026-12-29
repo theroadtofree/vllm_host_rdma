@@ -17,13 +17,9 @@ from pathlib import Path
 import pytest
 
 try:
-    from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
+    import vllm.v1.lwd_control.lwd_control_diag  # noqa: F401
 except Exception:  # pragma: no cover
     pytest.skip("vllm 包入口不可导入", allow_module_level=True)
-
-assert callable(LwdControlDiag.token_passthrough_enabled)
-assert callable(LwdControlDiag.disable_down_enabled)
-assert callable(LwdControlDiag.bypass_unembed_rows)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VLLM_DIR = REPO_ROOT / "vllm"
@@ -106,7 +102,6 @@ def test_diag_package_purity():
         "control_cloud_scheduler",
         "lwd_comm",
         "control_scheduler",
-        "LwdBypassFuture",
         "LwdStubModelOutput",
         "LWD_EMPTY_MODEL_OUTPUT",
     )

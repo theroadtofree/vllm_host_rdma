@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import time
 from math import lcm
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -30,6 +31,7 @@ class _LwdPrefixReservation(NamedTuple):
     hit_tokens: int
     shared_prefix_boundary: int
     pinned: list[KVCacheBlock]
+    created_at: float
 
 
 class LwdPrefixReservations:
@@ -135,6 +137,10 @@ class LwdPrefixReservations:
     def has(self, request_id: str) -> bool:
         return request_id in self._reservations
 
+    def entries(self) -> dict[str, _LwdPrefixReservation]:
+        """Snapshot of the live reservations for orphan reconciliation."""
+        return dict(self._reservations)
+
     def hit_of(self, request_id: str) -> int:
         entry = self._reservations.get(request_id)
         return entry.hit_tokens if entry is not None else 0
@@ -154,6 +160,7 @@ class LwdPrefixReservations:
             hit_tokens=hit,
             shared_prefix_boundary=shared_prefix_boundary,
             pinned=pinned,
+            created_at=time.monotonic(),
         )
         lwd_logger.debug(
             "[LWD][prefix] SNAPSHOT req=%s hit=%d boundary=%d "

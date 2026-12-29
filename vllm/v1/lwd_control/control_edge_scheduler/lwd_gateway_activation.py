@@ -25,8 +25,15 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_probe_runtime import (
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import lwd_instance_identity
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import LWD_SAMPLING_DEFAULTS
-from vllm.v1.lwd_control.lwd_comm.lwd_prefix import PROBE_HEADROOM_S, LwdProbeResult
+from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
+    FALLBACK_TENANT_KEY,
+    PROBE_HEADROOM_S,
+    LwdProbeResult,
+)
 from vllm.v1.lwd_control.lwd_comm.lwd_source_addr import validate_source_ip
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_connection_pool import (
+    LwdOnDemandConnectionPool,
+)
 
 
 @dataclass
@@ -39,6 +46,7 @@ class _LwdInflightGateway:
     connection_id: LwdConnectionId | None = None
     drain_task: Any = None
     prefix_nonce: int = 0
+    link_reservation: Any = None
 
 
 class LwdGatewayActivationManager:
@@ -50,6 +58,7 @@ class LwdGatewayActivationManager:
         wakeup: Callable[[], None],
         *,
         processor_fingerprint: bytes | None = None,
+        connection_pool: LwdOnDemandConnectionPool | None = None,
     ) -> None:
         self._vllm_config = vllm_config
         self._wakeup = wakeup
@@ -64,11 +73,11 @@ class LwdGatewayActivationManager:
         self._clients: dict[tuple[str, int], LwdGatewayClient] = {}
         self._hash_sizes: dict[tuple[int | str, int], int] = {}
         self._processor_fingerprint = processor_fingerprint
+        self._connection_pool = connection_pool
         self._tenant_key: bytes | None = None
         # Cloud-grained liveness verdict cached from the heartbeat monitor.
         # One atomic frozenset swap; the monitor re-pushes the empty set on
-        # recovery. See set_silent_clouds for why this does not filter the
-        # gateway targets.
+        # recovery. This is diagnostic state, never a gateway target filter.
         self._silent_clouds: frozenset[int | str] = frozenset()
         self._targets = tuple(
             connection.connection_id
@@ -95,13 +104,16 @@ class LwdGatewayActivationManager:
         return lwd_instance_identity(self._vllm_config.lwd_config, request.client_index)
 
     def _key(self) -> bytes:
-        if self._tenant_key is None:
-            path = self._vllm_config.lwd_config.coordination.tenant_key_file
-            if path:
-                with open(path, "rb") as key_file:
-                    self._tenant_key = key_file.read()
-            else:
-                self._tenant_key = b""
+        if self._tenant_key is not None:
+            return self._tenant_key
+        path = self._vllm_config.lwd_config.coordination.tenant_key_file
+        if not path:
+            # Engine assembly already warned via _lwd_check_tenant_key_setup;
+            # fall back silently here.
+            self._tenant_key = FALLBACK_TENANT_KEY
+            return self._tenant_key
+        with open(path, "rb") as key_file:
+            self._tenant_key = key_file.read()
         return self._tenant_key
 
     def _client(self, url: str, block_size: int) -> LwdGatewayClient:
@@ -111,10 +123,11 @@ class LwdGatewayActivationManager:
             return client
         lwd_config = self._vllm_config.lwd_config
         coordination = lwd_config.coordination
+        prefix_enabled = bool(self._vllm_config.cache_config.enable_prefix_caching)
         client = LwdGatewayClient(
             url,
             block_size,
-            self._key(),
+            self._key() if prefix_enabled else None,
             consumer_id=coordination.consumer_id,
             connect_timeout=lwd_config.topology.gateway.connect_timeout,
             processor_fingerprint=self._processor_fingerprint,
@@ -129,16 +142,11 @@ class LwdGatewayActivationManager:
         return self._silent_clouds
 
     def set_silent_clouds(self, cloud_ids: frozenset[int | str]) -> None:
-        """Verdict subscriber for the gateway coordination mode.
+        """Cache heartbeat liveness for diagnostics without filtering targets.
 
-        The gateway service, not the edge, chooses the Cloud/DP, so the edge
-        cannot drop a silent cloud from the probe targets the way the direct
-        probe manager does: filtering ``_visible_targets`` here would turn a
-        legal gateway response into "unconfigured Cloud" and fail the request
-        instead of falling back. The admission gate already rejects requests
-        while every route is silent, so the verdict is cached here as the
-        single source of truth for diagnostics and for any future gateway
-        protocol field carrying excluded clouds.
+        The gateway service chooses the Cloud/DP. On-demand ``ensure_link``
+        handles a stale incarnation and reports activation failures, so a
+        cached silent verdict must not suppress that recovery attempt.
         """
         self._silent_clouds = cloud_ids
 
@@ -164,8 +172,8 @@ class LwdGatewayActivationManager:
         return tuple((target.cloud_id, target.dp_idx) for target in self._targets)
 
     def _visible_targets(self, edge_id: int | str) -> tuple[LwdConnectionId, ...]:
-        # Deliberately unfiltered: see set_silent_clouds. The gateway owns
-        # Cloud selection; the admission gate owns the fully-silent verdict.
+        # Deliberately unfiltered: the gateway owns selection, and on-demand
+        # activation must be able to rebuild a silent cached connection.
         return tuple(target for target in self._targets if target.edge_id == edge_id)
 
     def _uses_prefix_hit(self, request: Any) -> bool:
@@ -175,6 +183,46 @@ class LwdGatewayActivationManager:
             and not coordination.placement_only
             and not request.skip_reading_prefix_cache
         )
+
+    async def _ensure_on_demand_link(
+        self,
+        result: LwdProbeResult,
+        edge_id: int | str,
+        inflight: _LwdInflightGateway,
+    ) -> None:
+        pool = self._connection_pool
+        assert pool is not None
+        cloud_id = result.cloud_id
+        engine_index = result.engine_index
+        if not isinstance(cloud_id, str) or engine_index is None:
+            raise RuntimeError(
+                "on-demand gateway must return string cloud_id and engine_index"
+            )
+        if result.instance_id != cloud_id or edge_id != pool.edge_name:
+            raise RuntimeError(
+                "on-demand gateway returned a different instance: "
+                f"cloud={cloud_id} instance={result.instance_id} edge={edge_id}"
+            )
+        membership = result.cloud_membership
+        if membership is None:
+            raise RuntimeError(
+                "on-demand gateway result requires cloud_membership for "
+                f"({cloud_id}, {engine_index})"
+            )
+        key = await pool.ensure_link(cloud_id, engine_index, membership)
+        reservation = pool.pin(key)
+        reservation.__enter__()
+        if self._inflight.get(result.request_id) is not inflight:
+            reservation.__exit__(None, None, None)
+            raise RuntimeError("on-demand gateway activation was superseded")
+        inflight.link_reservation = reservation
+
+    @staticmethod
+    def _release_link(inflight: _LwdInflightGateway) -> None:
+        reservation = inflight.link_reservation
+        inflight.link_reservation = None
+        if reservation is not None:
+            reservation.__exit__(None, None, None)
 
     def _resolve_connection(
         self, result: LwdProbeResult, edge_id: int | str
@@ -274,11 +322,23 @@ class LwdGatewayActivationManager:
                 media_items=media_items,
                 model=self._model_name(),
                 max_tokens=max_tokens,
+                api_key=request.lwd_api_key,
             )
             if self._inflight.get(request.request_id) is inflight:
                 inflight.drain_task = activation.drain_task
                 inflight.prefix_nonce = activation.prefix_nonce
-            connection, result = self._resolve_connection(activation.result, edge_id)
+            try:
+                if self._connection_pool is not None:
+                    await self._ensure_on_demand_link(
+                        activation.result, edge_id, inflight
+                    )
+                connection, result = self._resolve_connection(
+                    activation.result, edge_id
+                )
+            except BaseException:
+                runtime.cancel_task(activation.drain_task)
+                self._release_link(inflight)
+                raise
             if self._inflight.get(request.request_id) is inflight:
                 inflight.connection_id = connection
             chain = None if placement_only else list(manifest.full_block_hashes)
@@ -318,11 +378,13 @@ class LwdGatewayActivationManager:
         inflight = self._inflight.get(request_id)
         if inflight is not None and inflight.prefix_nonce == nonce:
             self._inflight.pop(request_id, None)
+            self._release_link(inflight)
 
     def abort(self, request_id: str) -> None:
         inflight = self._inflight.pop(request_id, None)
         if inflight is None:
             return
+        self._release_link(inflight)
         if inflight.drain_task is None and inflight.future is not None:
             inflight.future.cancel()
 
@@ -375,6 +437,7 @@ class LwdGatewayActivationManager:
         self._inflight.clear()
         runtime = self._runtime
         for inflight in inflights:
+            self._release_link(inflight)
             if inflight.future is not None:
                 inflight.future.cancel()
             if inflight.drain_task is not None and runtime is not None:

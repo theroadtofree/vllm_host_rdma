@@ -44,7 +44,7 @@ def test_dp0_descriptor_and_session_routes_enforce_readiness() -> None:
             assert (
                 described.headers["ETag"] == f'"{cloud.descriptor.descriptor_revision}"'
             )
-            assert "coord_port" not in described.json()["dp"][0]
+            assert [dp["coord_port"] for dp in described.json()["dp"]] == [18000, 18001]
 
             body = prepare(cloud.descriptor).to_dict()
             accepted = await client.post("/v1/lwd/connections/prepare", json=body)
@@ -72,6 +72,40 @@ def test_dp0_descriptor_and_session_routes_enforce_readiness() -> None:
             stale = await client.post("/v1/lwd/connections/status", json=body)
             assert stale.status_code == 200
             assert stale.json()["status"] == "DOWN"
+
+    asyncio.run(exercise())
+
+
+def test_prepare_reports_cloud_capacity_as_retryable() -> None:
+    cloud = membership.LwdLocalCloud(descriptor())
+    cloud.set_self_ready()
+    for index in range(64):
+        cloud.prepare(
+            prepare(
+                cloud.descriptor,
+                edge_name=f"edge-{index}",
+                edge_boot_id=f"edge-boot-{index}",
+                session=f"session-{index}",
+            )
+        )
+    app = membership.create_lwd_dynamic_membership_app(cloud)
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://cloud.test"
+        ) as client:
+            response = await client.post(
+                "/v1/lwd/connections/prepare",
+                json=prepare(
+                    cloud.descriptor,
+                    edge_name="edge-overflow",
+                    edge_boot_id="edge-boot-overflow",
+                    session="session-overflow",
+                ).to_dict(),
+            )
+
+        assert response.status_code == 503
+        assert response.json()["error"] == "CAPACITY_EXCEEDED"
 
     asyncio.run(exercise())
 
@@ -200,6 +234,68 @@ def test_dynamic_routes_mount_only_on_dp0_without_replacing_business_routes() ->
             assert probed.json() == {"owner": "original-dp"}
 
     asyncio.run(exercise())
+
+
+def test_on_demand_dp_exposes_only_its_public_session_routes() -> None:
+    from fastapi import FastAPI
+
+    scoped = descriptor().to_dict()
+    scoped["dp"] = [scoped["dp"][1]]
+    scoped["cloud_dp_size"] = 2
+    cloud = membership.LwdLocalCloud(membership.LwdCloudDescriptor.from_dict(scoped))
+    cloud.set_self_ready()
+    app = FastAPI()
+    membership.mount_lwd_dynamic_membership(app, cloud, dp_idx=1, on_demand=True)
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://cloud.test"
+        ) as client:
+            assert (await client.get("/v1/lwd/discovery")).status_code == 404
+            assert (await client.get("/v1/lwd/descriptor")).status_code == 404
+            response = await client.post(
+                "/v1/lwd/connections/prepare",
+                json=prepare(cloud.descriptor, dp_indices=[1]).to_dict(),
+            )
+            assert response.status_code == 202
+            assert response.json()["status"] == "PRECONNECTING"
+
+    asyncio.run(exercise())
+
+
+def test_on_demand_startup_needs_only_the_scoped_dp() -> None:
+    scoped = descriptor().to_dict()
+    scoped["dp"] = [scoped["dp"][1]]
+    scoped["cloud_dp_size"] = 2
+    cloud = membership.LwdLocalCloud(membership.LwdCloudDescriptor.from_dict(scoped))
+    startup = membership.LwdCloudStartup(cloud, dp_indices=(1,))
+
+    with pytest.raises(membership.LwdMembershipError, match="NOT_READY"):
+        cloud.describe()
+    startup.mark_dp_ready(1)
+    assert cloud.describe() == cloud.descriptor
+
+
+def test_on_demand_startup_group_releases_each_dp_independently() -> None:
+    clouds = []
+    startups = {}
+    for dp_idx in (1, 3):
+        scoped = descriptor().to_dict()
+        scoped["dp"] = [scoped["dp"][1] | {"dp_idx": dp_idx}]
+        scoped["cloud_dp_size"] = 4
+        cloud = membership.LwdLocalCloud(
+            membership.LwdCloudDescriptor.from_dict(scoped)
+        )
+        clouds.append(cloud)
+        startups[dp_idx] = membership.LwdCloudStartup(cloud, (dp_idx,))
+    group = membership.LwdCloudStartupGroup(startups)
+
+    group.mark_dp_ready(3)
+    with pytest.raises(membership.LwdMembershipError, match="NOT_READY"):
+        clouds[0].describe()
+    assert clouds[1].describe() == clouds[1].descriptor
+    group.mark_dp_ready(1)
+    assert clouds[0].describe() == clouds[0].descriptor
 
 
 def test_cloud_startup_requires_every_dp_before_descriptor_is_served() -> None:

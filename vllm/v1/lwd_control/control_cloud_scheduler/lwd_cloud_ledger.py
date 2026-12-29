@@ -43,6 +43,10 @@ class LwdCloudLedger:
         """Prompt lengths preserved across abort retirement for late hints."""
         self.request_nonces: dict[str, int] = {}
         """Prefix nonce of every live request generation."""
+        self.request_epochs: dict[str, int] = {}
+        """Owner link epoch captured at RequestNotify admission."""
+        self.negotiated_generations: dict[str, tuple[int, int]] = {}
+        """First valid Range completion, including a Range accepted before ADD."""
         self.retired_nonces: dict[str, int] = {}
         """Nonce kept until the retirement tombstone drains."""
         self.retired_req_ids: set[str] = set()
@@ -100,6 +104,14 @@ class LwdCloudLedger:
             if request_id in self.retired_req_ids:
                 self.clear_retired(request_id)
 
+    def reset_connection(self, connection_id: LwdConnectionId) -> None:
+        """Settle both seqno indices before accepting a new peer incarnation."""
+        pending = self.pending_seqnos.get(connection_id, {})
+        for seqno in tuple(pending):
+            self.complete_seqno(connection_id, seqno)
+        self.pending_seqnos.pop(connection_id, None)
+        self.latest_seqnos.pop(connection_id, None)
+
     def retire_request(self, request_id: str, preserve_prompt: bool = False) -> None:
         """Retire one request until its seqnos and C2E batches have drained."""
         self._scheduler.lwd_recv_rows.pop(request_id, None)
@@ -131,6 +143,8 @@ class LwdCloudLedger:
         self.retired_prompt_lens.pop(request_id, None)
         self.retired_nonces.pop(request_id, None)
         self.request_nonces.pop(request_id, None)
+        self.request_epochs.pop(request_id, None)
+        self.negotiated_generations.pop(request_id, None)
         self.request_seqnos.pop(request_id, None)
         self.prompt_lens.pop(request_id, None)
 

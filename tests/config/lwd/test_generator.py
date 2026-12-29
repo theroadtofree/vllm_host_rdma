@@ -108,11 +108,24 @@ def test_explicit_colocated_ids_generate_independent_ranks(tmp_path: Path) -> No
     ]
     assert [d["ctrl_port"] for d in raw["clouds"][0]["dp"]] == [15783, 15784]
     assert [d["coord_port"] for d in raw["clouds"][0]["dp"]] == [8100, 8101]
-    assert [d["coord_url"] for d in raw["clouds"][0]["dp"]] == [
-        "http://76.76.26.232:8100",
-        "http://76.76.26.232:8101",
-    ]
     assert raw["deployment"]["hccl_world_size"] == 10
+
+
+def test_edge_share_generates_the_primary_api_endpoint(tmp_path: Path) -> None:
+    output = tmp_path / "topology.yaml"
+    generate(
+        output,
+        scene="edge_share",
+        edge_machines="10.0.0.1",
+        cloud_machines="0@10.1.0.1,1@10.1.0.2",
+        cloud_cards="0:8,1:8",
+        dp="1",
+        api_rpc_port="23657",
+    ).check_returncode()
+    raw = yaml.safe_load(output.read_text())
+    assert raw["edges"][0]["api"] == {"rpc_port": "10.0.0.1:23657"}
+    assert all("api" not in edge for edge in raw["edges"][1:])
+    LwdTopology.from_dict(raw)
 
 
 @pytest.mark.parametrize(
@@ -369,7 +382,3 @@ def test_custom_coord_port_base_generates_complete_ipv6_endpoints(
     assert result.returncode == 0, result.stderr
     topology = LwdTopology.from_file(str(output))
     assert [dp.coord_port for dp in topology.clouds[0].dp] == [9200, 9201]
-    assert [dp.coord_url for dp in topology.clouds[0].dp] == [
-        "http://[2001:db8::1]:9200",
-        "http://[2001:db8::1]:9201",
-    ]

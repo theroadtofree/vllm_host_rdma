@@ -86,11 +86,22 @@ class LwdBaseTransferQueue:
 
     def skip_seqno(self, seqno: int, *, count_abort: bool = True) -> None:
         with self._submission_lock:
+            next_before = self._next_seqno
             if seqno < (self._next_seqno or 0):
+                lwd_logger.info(
+                    "[LWD] FIFO skip already advanced: %s %s connection=%s "
+                    "seqno=%d next=%s",
+                    self.channel_type.value,
+                    self.op,
+                    self.connection,
+                    seqno,
+                    self._next_seqno,
+                )
                 return
             already_skipped = seqno in self._skipped
             held = self._held.pop(seqno, None)
             if held is not None:
+                self._release_snapshot(held[0])
                 held[1]._finalize(
                     error=RuntimeError(
                         f"seqno {seqno} aborted on channel {self.channel_type.value}"
@@ -106,6 +117,18 @@ class LwdBaseTransferQueue:
                     seqno,
                 )
             self._advance_past_skipped()
+            lwd_logger.info(
+                "[LWD] FIFO skip advanced: %s %s connection=%s seqno=%d "
+                "next=%s->%s held=%d skipped=%d",
+                self.channel_type.value,
+                self.op,
+                self.connection,
+                seqno,
+                next_before,
+                self._next_seqno,
+                len(self._held),
+                len(self._skipped),
+            )
 
     def reset_peer_baseline(self) -> None:
         """Fail stale holds and accept the restarted peer's next baseline."""
@@ -114,7 +137,8 @@ class LwdBaseTransferQueue:
             self._skipped.clear()
             self._next_seqno = None if self._lazy_seqno_baseline else 0
             self._abort_error = None
-            for _request, held_future in stale.values():
+            for request, held_future in stale.values():
+                self._release_snapshot(request)
                 held_future._finalize(
                     error=LwdLinkError(
                         f"peer restarted; dropped held seqno on channel "
@@ -132,23 +156,30 @@ class LwdBaseTransferQueue:
                 self._next_seqno += 1
 
     def submit(self, request: LwdTransferRequest) -> LwdTransferFuture:
-        if request.op != self.op:
-            raise RuntimeError(
-                f"op mismatch on {self.channel_type.value} FIFO: channel "
-                f"carries {self.op!r}, got {request.op!r}"
-            )
-        self._finalize_many(self._reap())
-        if request.op == "send":
-            request = self._snapshot_send(request)
-        with self._submission_lock:
-            if self._abort_error is not None:
+        try:
+            if request.op != self.op:
                 raise RuntimeError(
-                    f"channel {self.channel_type.value} {self.op} is aborted "
-                    f"for connection {self.connection}"
-                ) from self._abort_error
-            if request.seqno is not None:
-                return self._submit_sequenced(request)
-            return self._execute_next(request)
+                    f"op mismatch on {self.channel_type.value} FIFO: channel "
+                    f"carries {self.op!r}, got {request.op!r}"
+                )
+            self._finalize_many(self._reap())
+            if request.op == "send":
+                request = self._snapshot_send(request)
+            with self._submission_lock:
+                if self._abort_error is not None:
+                    raise RuntimeError(
+                        f"channel {self.channel_type.value} {self.op} is aborted "
+                        f"for connection {self.connection}"
+                    ) from self._abort_error
+                if request.seqno is not None:
+                    return self._submit_sequenced(request)
+                return self._execute_next(request)
+        except BaseException:
+            self._release_snapshot(request)
+            raise
+
+    def _release_snapshot(self, request: LwdTransferRequest) -> None:
+        """Release a reservation that will not reach the transport sender."""
 
     @staticmethod
     def _snapshot_send(request: LwdTransferRequest) -> LwdTransferRequest:
@@ -181,6 +212,7 @@ class LwdBaseTransferQueue:
                 self._next_seqno,
             )
             future = self._new_future(request)
+            self._release_snapshot(request)
             future._finalize(
                 error=RuntimeError(
                     f"seqno {seqno} was skipped on {self.channel_type.value}"
@@ -189,6 +221,7 @@ class LwdBaseTransferQueue:
             return future
         if seqno > self._next_seqno:
             if seqno in self._held:
+                self._release_snapshot(request)
                 return self._held[seqno][1]
             future = LwdTransferFuture.deferred(request)
             self._held[seqno] = (request, future)
@@ -210,7 +243,13 @@ class LwdBaseTransferQueue:
     ) -> LwdTransferFuture:
         with self._lock:
             predecessor = self._pending[-1] if self._pending else None
-        future = self._execute(request, predecessor, into=into)
+        try:
+            future = self._execute(request, predecessor, into=into)
+        except BaseException as exc:
+            self._release_snapshot(request)
+            if into is not None:
+                into._finalize(error=exc)
+            raise
         with self._lock:
             self._pending.append(future)
         return future
@@ -232,7 +271,8 @@ class LwdBaseTransferQueue:
     def abort(self, error: BaseException) -> None:
         with self._submission_lock:
             self._abort_error = error
-            for _request, future in self._held.values():
+            for request, future in self._held.values():
+                self._release_snapshot(request)
                 future._finalize(error=error)
             self._held.clear()
             with self._lock:
@@ -245,7 +285,8 @@ class LwdBaseTransferQueue:
     def shutdown(self, timeout: float | None = None) -> list[LwdTransferFuture]:
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._submission_lock:
-            for _request, future in self._held.values():
+            for request, future in self._held.values():
+                self._release_snapshot(request)
                 future._finalize(
                     error=RuntimeError(
                         f"{self.channel_type.value} shut down with a held request"

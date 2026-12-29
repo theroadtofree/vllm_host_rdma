@@ -20,9 +20,11 @@ import pytest
 from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
     LwdCloudControlPlane,
     LwdCloudControlPlaneSpec,
+    LwdConnectionId,
     LwdEdgeControlPlane,
     LwdEdgeControlPlaneSpec,
     LwdHandshakeError,
+    LwdPeer,
 )
 
 _LWD_TEST_HOST = "127.0.0.1"
@@ -53,7 +55,9 @@ class _Recorder:
         return None  # the periodic poll point; nothing to drive here
 
 
-def _cloud(dp_rank: int, port: int, dp_size: int) -> LwdCloudControlPlane:
+def _cloud(
+    dp_rank: int, port: int, dp_size: int, config_hash: str = ""
+) -> LwdCloudControlPlane:
     return LwdCloudControlPlane(
         LwdCloudControlPlaneSpec(
             instance_id=0,
@@ -61,11 +65,12 @@ def _cloud(dp_rank: int, port: int, dp_size: int) -> LwdCloudControlPlane:
             dp_size=dp_size,
             bind_endpoint=f"tcp://{_LWD_TEST_HOST}:{port}",
             boot_id=f"boot-{dp_rank}",
+            config_hash=config_hash,
         )
     )
 
 
-def _edge(ports: tuple[int, ...]) -> LwdEdgeControlPlane:
+def _edge(ports: tuple[int, ...], config_hash: str = "") -> LwdEdgeControlPlane:
     return LwdEdgeControlPlane(
         LwdEdgeControlPlaneSpec(
             instance_id=0,
@@ -73,6 +78,7 @@ def _edge(ports: tuple[int, ...]) -> LwdEdgeControlPlane:
             dp_size=1,
             cloud_endpoints=tuple(f"tcp://{_LWD_TEST_HOST}:{p}" for p in ports),
             session_id="edge-session",
+            config_hash=config_hash,
         )
     )
 
@@ -157,6 +163,40 @@ def test_edge_fails_fast_when_no_cloud_accepts() -> None:
             edge.wait_until_ready(2.0)
     finally:
         edge.shutdown()
+
+
+def test_edge_fails_fast_when_the_cloud_runs_another_model() -> None:
+    """A different config.json on the cloud is a deployment error, handled
+    like every other handshake mismatch: the cloud rejects the hello and
+    the edge fails fast instead of offloading to another model."""
+    ports = _LWD_TEST_PORTS[:1]
+    cloud = _cloud(0, ports[0], 1, config_hash="sha256:cloud")
+    cloud.start(_Recorder())
+    edge = _edge(ports, config_hash="sha256:edge")
+    edge.start(_Recorder())
+    try:
+        with pytest.raises(LwdHandshakeError, match="config.json.*sha256:edge"):
+            edge.wait_until_ready(_LWD_WAIT_S)
+    finally:
+        edge.shutdown()
+        cloud.shutdown()
+
+
+def test_config_hash_travels_with_hello_and_accept() -> None:
+    """The hash is on the wire both ways: the edge sends it in the hello
+    and the cloud echoes its own in the accept, so each side verifies
+    the other."""
+    ports = _LWD_TEST_PORTS[:1]
+    cloud = _cloud(0, ports[0], 1, config_hash="sha256:same")
+    cloud.start(_Recorder())
+    edge = _edge(ports, config_hash="sha256:same")
+    edge.start(_Recorder())
+    try:
+        peers = edge.wait_until_ready(_LWD_WAIT_S)
+        assert peers == {LwdConnectionId(0, 0, 0): LwdPeer(0, 0)}
+    finally:
+        edge.shutdown()
+        cloud.shutdown()
 
 
 def test_edge_proceeds_with_accepted_subset_when_a_cloud_is_missing(

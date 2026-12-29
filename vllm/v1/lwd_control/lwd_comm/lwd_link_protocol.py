@@ -73,12 +73,15 @@ class LwdLinkHello(msgspec.Struct, tag=True, gc=False):  # type: ignore[call-arg
     session_id: str
     """Unique per edge engine process; also part of its ZMQ identity."""
     runner_kind: LwdRunnerKind = "v1"
+    config_hash: str = ""
+    """sha256 of the edge artifact's config.json; empty on older peers."""
     edge_dp_rank: int = 0
     cloud_name: str = ""
     edge_boot_id: str = ""
     cloud_boot_id: str = ""
     descriptor_revision: str = ""
     capability_digest: str = ""
+    mixed_structured_output: bool = False
 
 
 class LwdLinkAccept(msgspec.Struct, tag=True, gc=False):  # type: ignore[call-arg]
@@ -93,12 +96,15 @@ class LwdLinkAccept(msgspec.Struct, tag=True, gc=False):  # type: ignore[call-ar
     """Unique per cloud engine process generation, sent down with the
     accept so the edge immediately knows its peer's identity half."""
     runner_kind: LwdRunnerKind = "v1"
+    config_hash: str = ""
+    """sha256 of the cloud artifact's config.json, for the edge to verify."""
     edge_dp_rank: int = 0
     cloud_name: str = ""
     edge_boot_id: str = ""
     cloud_boot_id: str = ""
     descriptor_revision: str = ""
     capability_digest: str = ""
+    mixed_structured_output: bool = False
 
 
 class LwdLinkReject(msgspec.Struct, tag=True, gc=False):  # type: ignore[call-arg]

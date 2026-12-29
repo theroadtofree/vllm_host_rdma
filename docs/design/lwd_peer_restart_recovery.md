@@ -142,7 +142,7 @@ on **one** receive path.
   outbound FIFO, or a cloud engine thread busy with a long step, no longer
   makes a cloud that is still answering requests look dead. Boot-id tracking
   stays heartbeat-only, since business frames carry no epoch;
-- Silent beyond the threshold (code constant `LWD_HELLO_SILENT_S`, 10 s) on
+- Silent beyond the threshold (code constant `LWD_PEER_PROGRESS_TIMEOUT_S`, 10 s) on
   BOTH channels fires `notify_cloud_restarted(cloud_id, dp_idx,
   reason="no cloud activity Ns")` → the registry → **linked teardown** of that
   cloud DP's data-plane links (force reconnect; in-flight ops fail fast), closing
@@ -173,7 +173,7 @@ on **one** receive path.
 
 The heartbeat cadence and the silent threshold are code constants at
 their use sites — `LWD_HELLO_INTERVAL_S` in the cloud engine,
-`LWD_HELLO_SILENT_S` in the edge engine. They are the two halves of one
+`LWD_PEER_PROGRESS_TIMEOUT_S` in the LWD topology config. They are the two halves of one
 liveness contract (the sender's pace and the judge's threshold); each
 constant's comment names the other's file, so a change to either
 considers both; the silent threshold doubles as both the
@@ -302,7 +302,7 @@ edge restart (cloud side):
 | `frontend_attach.py` persistent registration + watchdog + READY resend | no counterpart yet — Phase 3 builds it in this repo's terms |
 | `core_client.py` ROUTER_HANDOVER unconditional, engine revival | `LwdAsyncMPClient` (`entrypoints/openai/lwd/lwd_async_client.py`) + ascend-platform factory routing; native `core_client.py` untouched |
 | `core.py` READY resend + input-thread containment | `LwdBaseEngineCore.process_input_sockets` override (`control_scheduler/lwd_base_engine.py`); native `core.py` untouched |
-| envs `HELLO_INTERVAL_S` / `HELLO_SILENT_S` / `UCX_SUBMIT_WAIT_READY_S` | code constants `LWD_HELLO_INTERVAL_S` / `LWD_HELLO_SILENT_S` / `LWD_SUBMIT_WAIT_READY_S` at their use sites (cloud engine / edge engine / host channel wiring) |
+| envs `HELLO_INTERVAL_S` / `HELLO_SILENT_S` / `UCX_SUBMIT_WAIT_READY_S` | code constants `LWD_HELLO_INTERVAL_S` / `LWD_PEER_PROGRESS_TIMEOUT_S` / `LWD_SUBMIT_WAIT_READY_S` at their use sites (cloud engine / topology config / host channel wiring) |
 
 Vocabulary (one concept, one word — standard 7.5): `on_peer_restart` and
 `force reconnect` keep their transport names; `silent` and `lazy baseline` are

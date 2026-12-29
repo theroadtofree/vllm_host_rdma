@@ -297,9 +297,9 @@ def test_two_cloud_edge_projects_dp_endpoints_with_coordination_defaults(
     assert coordination is not None
     assert coordination.connect_timeout == 5.0
     assert coordination.probe_timeout == 25.0
-    assert [connection.cloud.coord_url for connection in selected.connections] == [
-        "http://10.1.0.1:8100",
-        "http://10.1.0.2:8100",
+    assert [connection.cloud.coord_port for connection in selected.connections] == [
+        8100,
+        8100,
     ]
 
 
@@ -328,7 +328,7 @@ def test_legacy_coordination_config_fields_are_rejected(field: str) -> None:
     value = "http://127.0.0.1:8100" if field == "control_url" else 8100
     if field == "control_url_map":
         value = {0: "http://127.0.0.1:8100"}
-    with pytest.raises(ValueError, match="coord_port/coord_url"):
+    with pytest.raises(ValueError, match="coord_port instead"):
         LwdCoordinationConfig.from_dict({"enabled": True, field: value})
 
 

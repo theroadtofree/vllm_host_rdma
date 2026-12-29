@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from transformers import MistralCommonBackend, TokenizersBackend
+from transformers import AutoTokenizer, MistralCommonBackend, TokenizersBackend
 
 import vllm.v1.structured_output as structured_output
 from vllm.config import StructuredOutputsConfig
@@ -78,6 +78,67 @@ def test_plain_request_allowed_for_diffusion_models():
         StructuredOutputsConfig(),
         tokenizer=None,
     )
+
+
+def _mixed_tokenizer():
+    tokenizer = AutoTokenizer.from_pretrained("gpt2")
+    tokenizer.mixed = SimpleNamespace(
+        control_ids={
+            "tokenizer_eos": [tokenizer.eos_token_id],
+            "generation_eos": [tokenizer.eos_token_id],
+        }
+    )
+    return tokenizer
+
+
+def test_auto_mixed_handle_records_artifact_backend(monkeypatch):
+    monkeypatch.setattr(
+        "mixed_tokenizer.grammar_runtime.validate_mixed_handle",
+        lambda tokenizer, handle: "xgrammar",
+    )
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(
+            serialized_grammar_handle="mgram_" + "0" * 64
+        )
+    )
+    params._validate_structured_outputs(
+        _StubModelConfig(is_diffusion=False),
+        StructuredOutputsConfig(backend="auto"),
+        tokenizer=_mixed_tokenizer(),
+    )
+    assert params.structured_outputs is not None
+    assert params.structured_outputs._backend == "xgrammar"
+    assert params.structured_outputs._backend_was_auto is True
+
+
+def test_mixed_handle_rejects_explicit_backend_mismatch(monkeypatch):
+    monkeypatch.setattr(
+        "mixed_tokenizer.grammar_runtime.validate_mixed_handle",
+        lambda tokenizer, handle: "guidance",
+    )
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(
+            serialized_grammar_handle="lgram_" + "0" * 64
+        )
+    )
+    with pytest.raises(VLLMValidationError, match="configured backend disagree"):
+        params._validate_structured_outputs(
+            _StubModelConfig(is_diffusion=False),
+            StructuredOutputsConfig(backend="xgrammar"),
+            tokenizer=_mixed_tokenizer(),
+        )
+
+
+def test_mixed_tokenizer_rejects_unprepared_source_grammar():
+    params = SamplingParams(structured_outputs=StructuredOutputsParams(json={}))
+    with pytest.raises(
+        VLLMValidationError, match="require a serialized grammar handle"
+    ):
+        params._validate_structured_outputs(
+            _StubModelConfig(is_diffusion=False),
+            StructuredOutputsConfig(),
+            tokenizer=_mixed_tokenizer(),
+        )
 
 
 @pytest.mark.parametrize(
@@ -472,7 +533,10 @@ class TestValidateStructuredOutputs:
                 return SimpleNamespace(
                     request_id=f"req-{backend}",
                     sampling_params=SimpleNamespace(
-                        structured_outputs=SimpleNamespace(_backend=backend),
+                        structured_outputs=SimpleNamespace(
+                            _backend=backend,
+                            serialized_grammar_handle=None,
+                        ),
                         all_stop_token_ids=None,
                     ),
                     structured_output_request=SimpleNamespace(

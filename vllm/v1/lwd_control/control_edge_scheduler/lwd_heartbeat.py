@@ -1,17 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""LWD cloud heartbeat monitor.
-
-An independent liveness component: it owns the per-connection activity
-ledgers, decides when a cloud DP has gone silent (or has restarted), fires
-the linked teardown, and publishes an immutable verdict to subscribers.
-
-Consumers depend only on the read-only query surface and on subscription.
-The admission gate, the scheduler and the health tracker never own or write
-liveness state — the health tracker in particular only *caches* the verdict,
-it does not run detection. This keeps the hard availability verdict (one
-event, with side effects) separate from probe-target cooldown (a counter).
-"""
+"""Independent edge-side cloud liveness state machine."""
 
 from __future__ import annotations
 
@@ -29,25 +18,18 @@ from vllm.v1.lwd_control.lwd_comm.lwd_restart_hooks import (
 
 @dataclass(frozen=True)
 class LwdHeartbeatVerdict:
-    """Immutable liveness snapshot published on each state transition.
-
-    ``silent_routes`` is connection-grained (admission gate / scheduler).
-    ``silent_clouds`` is cloud-grained (probe targeting): a cloud leaves the
-    probe rotation only when EVERY adopted DP route of it is silent, since
-    the coordination HTTP listener lives with the instance process.
-    """
-
     silent_routes: frozenset[LwdConnectionId]
     silent_clouds: frozenset[int | str]
+    failed_routes: frozenset[LwdConnectionId] = frozenset()
+    generation: int = 0
 
 
 class LwdHeartbeatMonitor:
-    """Own heartbeat/business activity, the silent verdict and its effects.
+    """Own activity and active/suspect/silent transitions off the engine.
 
-    Written on the control-plane IO thread (``note_activity``) and ticked on
-    the engine thread (``sweep``); all state is guarded by one lock. Read-only
-    queries may be called from either thread. Verdict callbacks run outside
-    the lock, on whichever thread detected the transition.
+    Both suspect and silent close admission. Only repeated unanswered PINGs
+    tear down data links; two fresh frames and a minimum hold reopen a route.
+    Scheduler mutations remain subscribers' responsibility on the engine.
     """
 
     def __init__(
@@ -56,39 +38,50 @@ class LwdHeartbeatMonitor:
         sweep_interval_s: float = 1.0,
         *,
         teardown_on_silent: bool = True,
+        probe: Callable[[LwdConnectionId], None] | None = None,
     ) -> None:
         self._silent_s = silent_s
         self._sweep_interval_s = sweep_interval_s
         self._teardown_on_silent = teardown_on_silent
+        self._probe = probe
         self._lock = threading.Lock()
         self._hello_last: dict[LwdConnectionId, float] = {}
         self._business_last: dict[LwdConnectionId, float] = {}
         self._boot: dict[LwdConnectionId, str] = {}
         self._adopted: set[LwdConnectionId] = set()
+        self._suspect: set[LwdConnectionId] = set()
         self._silent: set[LwdConnectionId] = set()
+        self._misses: dict[LwdConnectionId, int] = {}
+        self._last_ping: dict[LwdConnectionId, float] = {}
+        self._recovery_first: dict[LwdConnectionId, float] = {}
+        self._recovery_count: dict[LwdConnectionId, int] = {}
         self._subscribers: list[Callable[[LwdHeartbeatVerdict], None]] = []
-        self._last_sweep = 0.0
+        self._generation = 0
+        self._stopped = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name="lwd-edge-heartbeat", daemon=True
+        )
+        self._thread.start()
 
-    # ------------------------------------------------------------------
-    # Subscriptions: the single event exit point
-    # ------------------------------------------------------------------
     def subscribe(self, callback: Callable[[LwdHeartbeatVerdict], None]) -> None:
-        """Register a verdict consumer. Callbacks must be non-blocking and
-        thread-safe: they run on the IO thread or the engine thread."""
         with self._lock:
             if callback not in self._subscribers:
                 self._subscribers.append(callback)
 
-    def _emit(self) -> None:
-        """Publish one immutable verdict, outside the lock.
+    def close(self) -> None:
+        self._stopped.set()
 
-        A subscriber that fails is logged, never swallowed silently and
-        never allowed to kill the thread that detected the transition.
-        """
+    def _blocked_locked(self) -> set[LwdConnectionId]:
+        return self._suspect | self._silent
+
+    def _emit(self) -> None:
         with self._lock:
+            self._generation += 1
             verdict = LwdHeartbeatVerdict(
-                silent_routes=frozenset(self._silent),
+                silent_routes=frozenset(self._blocked_locked()),
                 silent_clouds=self._silent_clouds_locked(),
+                failed_routes=frozenset(self._silent),
+                generation=self._generation,
             )
             subscribers = tuple(self._subscribers)
         for callback in subscribers:
@@ -97,12 +90,7 @@ class LwdHeartbeatMonitor:
             except Exception:
                 lwd_logger.exception("[LWD] heartbeat verdict subscriber failed")
 
-    # ------------------------------------------------------------------
-    # Write path: control-plane IO thread
-    # ------------------------------------------------------------------
     def note_adopted(self, connection: LwdConnectionId) -> None:
-        """Seed an activity account for a newly adopted cloud DP. Idempotent:
-        an activity record that already arrived wins over the seeding."""
         with self._lock:
             self._adopted.add(connection)
             self._hello_last.setdefault(connection, time.monotonic())
@@ -113,18 +101,9 @@ class LwdHeartbeatMonitor:
         *,
         heartbeat_boot_id: str | None = None,
     ) -> None:
-        """Record one valid frame from a cloud DP.
-
-        Heartbeats carry a ``boot_id`` epoch (a change is a restart verdict);
-        business payloads only refresh the activity timestamp. Either kind
-        proves the process is alive and releases a silent verdict, so a cloud
-        still answering requests is not torn down merely because its
-        heartbeat was queued behind traffic or the cloud engine thread was
-        busy with a long step.
-        """
         now = time.monotonic()
-        previous_boot = None
         boot_changed = False
+        previous_boot = None
         with self._lock:
             if heartbeat_boot_id is not None:
                 self._hello_last[connection] = now
@@ -135,17 +114,38 @@ class LwdHeartbeatMonitor:
                 )
             else:
                 self._business_last[connection] = now
-            was_silent = connection in self._silent
-            if was_silent:
-                self._silent.discard(connection)
-        if was_silent:
+            blocked = connection in self._blocked_locked()
+            if blocked:
+                self._recovery_first.setdefault(connection, now)
+                self._recovery_count[connection] = (
+                    self._recovery_count.get(connection, 0) + 1
+                )
+                if (
+                    self._recovery_count[connection] >= 2
+                    and now - self._recovery_first[connection] >= 2.0
+                ):
+                    self._suspect.discard(connection)
+                    self._silent.discard(connection)
+                    self._misses.pop(connection, None)
+                    self._recovery_first.pop(connection, None)
+                    self._recovery_count.pop(connection, None)
+                    recovered = True
+                else:
+                    recovered = False
+            else:
+                recovered = False
+        if recovered:
             self._emit()
-            lwd_logger.error(
-                "[edge] %s back after silence (%s resumed)",
-                connection,
-                "heartbeat" if heartbeat_boot_id is not None else "cloud traffic",
+            lwd_logger.info(
+                "[edge] %s recovered after consecutive activity", connection
             )
         if boot_changed:
+            with self._lock:
+                self._suspect.discard(connection)
+                self._silent.add(connection)
+                self._recovery_first.pop(connection, None)
+                self._recovery_count.pop(connection, None)
+            self._emit()
             lwd_logger.error(
                 "[edge] %s RESTARTED (boot_id %s -> %s)",
                 connection,
@@ -156,36 +156,52 @@ class LwdHeartbeatMonitor:
                 connection.cloud_id, connection.dp_idx, "boot id changed"
             )
 
-    # ------------------------------------------------------------------
-    # Tick: engine thread
-    # ------------------------------------------------------------------
+    def _run(self) -> None:
+        while not self._stopped.wait(self._sweep_interval_s):
+            self.sweep()
+
     def sweep(self) -> None:
-        """Rate-limited liveness sweep. Emits one verdict per sweep and fires
-        the linked teardown for every connection that just went silent."""
         now = time.monotonic()
+        teardown: list[tuple[LwdConnectionId, float]] = []
+        pings: list[LwdConnectionId] = []
         with self._lock:
-            if now - self._last_sweep < self._sweep_interval_s:
-                return
-            self._last_sweep = now
-            gone = sorted(
-                (connection, now - last)
-                for connection, last in self._last_activity_locked().items()
-                if connection not in self._silent and now - last > self._silent_s
-            )
-            for connection, _ in gone:
+            for connection, last in self._last_activity_locked().items():
+                idle = now - last
+                if idle <= self._silent_s or connection in self._silent:
+                    continue
+                if connection not in self._suspect:
+                    self._suspect.add(connection)
+                    self._misses[connection] = 0
+                    self._recovery_first.pop(connection, None)
+                    self._recovery_count.pop(connection, None)
+                if now - self._last_ping.get(connection, 0.0) < self._sweep_interval_s:
+                    continue
+                self._last_ping[connection] = now
+                self._misses[connection] = self._misses.get(connection, 0) + 1
+                if self._misses[connection] < 3:
+                    pings.append(connection)
+                    continue
+                self._suspect.discard(connection)
                 self._silent.add(connection)
-        self._emit()
-        for connection, silent_for in gone:
+                teardown.append((connection, idle))
+        if pings or teardown:
+            self._emit()
+        for connection in pings:
+            if self._probe is None:
+                continue
+            try:
+                self._probe(connection)
+            except Exception:
+                lwd_logger.exception("[LWD] heartbeat PING failed for %s", connection)
+        for connection, idle in teardown:
             lwd_logger.error(
-                "[edge] %s silent %.0fs (no heartbeat or cloud traffic)",
-                connection,
-                silent_for,
+                "[edge] %s silent after %.1fs and 3 PINGs", connection, idle
             )
             if self._teardown_on_silent:
                 notify_cloud_restarted(
                     connection.cloud_id,
                     connection.dp_idx,
-                    f"no cloud activity {silent_for:.0f}s",
+                    f"no cloud activity {idle:.0f}s after PING confirmation",
                 )
 
     def forget(self, connection: LwdConnectionId) -> None:
@@ -194,21 +210,19 @@ class LwdHeartbeatMonitor:
             self._hello_last.pop(connection, None)
             self._business_last.pop(connection, None)
             self._boot.pop(connection, None)
+            self._suspect.discard(connection)
             self._silent.discard(connection)
+            self._misses.pop(connection, None)
+            self._last_ping.pop(connection, None)
+            self._recovery_first.pop(connection, None)
+            self._recovery_count.pop(connection, None)
         self._emit()
 
-    # ------------------------------------------------------------------
-    # Read-only query surface (the Protocol consumers depend on)
-    # ------------------------------------------------------------------
     def frozen_silent_routes(self) -> frozenset[LwdConnectionId]:
-        """The last swept verdict, without the live staleness view."""
         with self._lock:
-            return frozenset(self._silent)
+            return frozenset(self._blocked_locked())
 
     def silent_routes(self, now: float | None = None) -> frozenset[LwdConnectionId]:
-        """Frozen verdict unioned with a live staleness view, so a cloud that
-        went silent while the engine idled cannot admit the request that
-        wakes it."""
         now = time.monotonic() if now is None else now
         with self._lock:
             stale = {
@@ -216,10 +230,9 @@ class LwdHeartbeatMonitor:
                 for connection, last in self._last_activity_locked().items()
                 if now - last > self._silent_s
             }
-            return frozenset(self._silent) | stale
+            return frozenset(self._blocked_locked()) | stale
 
     def is_alive(self, connection: LwdConnectionId, now: float | None = None) -> bool:
-        """Whether one connection currently counts as alive."""
         return connection not in self.silent_routes(now)
 
     def pending_silence(self, now: float | None = None) -> bool:
@@ -241,18 +254,13 @@ class LwdHeartbeatMonitor:
             return self._silent_clouds_locked()
 
     def boot_id(self, connection: LwdConnectionId) -> str | None:
-        """The last boot epoch seen for this connection, if any."""
         with self._lock:
             return self._boot.get(connection)
 
     def last_activity(self, connection: LwdConnectionId) -> float:
-        """Newest heartbeat or business evidence timestamp for diagnostics."""
         with self._lock:
             return self._last_activity_locked().get(connection, 0.0)
 
-    # ------------------------------------------------------------------
-    # Locked helpers
-    # ------------------------------------------------------------------
     def _last_activity_locked(self) -> dict[LwdConnectionId, float]:
         activity = dict(self._hello_last)
         for connection, last in self._business_last.items():
@@ -264,10 +272,8 @@ class LwdHeartbeatMonitor:
         per_cloud: dict[int | str, list[bool]] = {}
         for connection in self._adopted:
             per_cloud.setdefault(connection.cloud_id, []).append(
-                connection in self._silent
+                connection in self._blocked_locked()
             )
         return frozenset(
-            cloud_id
-            for cloud_id, silent_flags in per_cloud.items()
-            if all(silent_flags)
+            cloud_id for cloud_id, flags in per_cloud.items() if all(flags)
         )

@@ -97,6 +97,11 @@ class SamplingType(IntEnum):
     RANDOM_SEED = 2
 
 
+MIXED_STRUCTURED_OUTPUT_REASONING_PARSERS = frozenset(
+    {"", "mixed_deepseek_v41", "mixed_glm47", "mixed_qwen3", "mixed_deepseek_v4"}
+)
+
+
 # maybe make msgspec?
 @dataclass
 class StructuredOutputsParams:
@@ -106,6 +111,7 @@ class StructuredOutputsParams:
     choice: list[str] | None = None
     grammar: str | None = None
     json_object: bool | None = None
+    serialized_grammar_handle: str | None = None
     # These are other options that can be set.
     disable_any_whitespace: bool = False
     disable_additional_properties: bool = False
@@ -127,8 +133,15 @@ class StructuredOutputsParams:
                 self.grammar is not None,
                 self.json_object is not None,
                 self.structural_tag is not None,
+                self.serialized_grammar_handle is not None,
             ]
         )
+        if self.serialized_grammar_handle is not None and (
+            count != 1 or not self.serialized_grammar_handle
+        ):
+            raise VLLMValidationError(
+                "serialized_grammar_handle must be the only nonempty constraint"
+            )
         if count > 1:
             raise VLLMValidationError(
                 "You can only use one kind of structured outputs constraint "
@@ -151,6 +164,7 @@ class StructuredOutputsParams:
                 "grammar",
                 "json_object",
                 "structural_tag",
+                "serialized_grammar_handle",
             )
         )
 
@@ -164,6 +178,7 @@ class StructuredOutputsParams:
                 "choice",
                 "grammar",
                 "json_object",
+                "serialized_grammar_handle",
             )
         )
 
@@ -1224,7 +1239,14 @@ class SamplingParams(
         structured_outputs_config: StructuredOutputsConfig | None,
         tokenizer: TokenizerLike | None,
     ) -> None:
-        if structured_outputs_config is None or self.structured_outputs is None:
+        if self.structured_outputs is None:
+            return
+        if structured_outputs_config is None:
+            if self.structured_outputs.serialized_grammar_handle is not None:
+                raise VLLMValidationError(
+                    "Serialized mixed grammars require an auto, xgrammar, "
+                    "or guidance backend"
+                )
             return
 
         if model_config.is_diffusion:
@@ -1245,6 +1267,66 @@ class SamplingParams(
             )
 
         backend = structured_outputs_config.backend
+        handle = self.structured_outputs.serialized_grammar_handle
+        is_mixed_tokenizer = getattr(tokenizer, "mixed", None) is not None
+        if handle is not None or is_mixed_tokenizer:
+            if (
+                backend not in {"auto", "xgrammar", "guidance"}
+                or handle is None
+                or not is_mixed_tokenizer
+            ):
+                raise VLLMValidationError(
+                    "Mixed tokenizers require a serialized grammar handle "
+                    "and an auto, xgrammar, or guidance backend"
+                )
+            if (
+                structured_outputs_config.reasoning_parser
+                not in MIXED_STRUCTURED_OUTPUT_REASONING_PARSERS
+            ):
+                raise VLLMValidationError(
+                    "Mixed structured outputs require a supported reasoning parser"
+                )
+            if (
+                self.ignore_eos
+                or self.min_tokens != 0
+                or self.stop
+                or self.stop_token_ids
+                or self.allowed_token_ids is not None
+                or self.bad_words
+                or self.logit_bias
+                or self.extra_args
+                or self.logprobs is not None
+                or self.prompt_logprobs is not None
+                or self.logprob_token_ids is not None
+                or self.prompt_logprob_token_ids is not None
+                or self.thinking_token_budget is not None
+                or self.structured_outputs.disable_any_whitespace
+                or self.structured_outputs.disable_additional_properties
+                or self.structured_outputs.whitespace_pattern is not None
+            ):
+                raise VLLMValidationError(
+                    "Sampling or grammar options are outside the mixed capability set"
+                )
+            try:
+                from mixed_tokenizer.grammar_runtime import validate_mixed_handle
+
+                selected_backend = validate_mixed_handle(tokenizer, handle)
+            except (ImportError, OSError, ValueError, RuntimeError, TypeError) as err:
+                raise VLLMValidationError(
+                    "Invalid or unavailable serialized mixed grammar"
+                ) from err
+            if backend != "auto" and selected_backend != backend:
+                raise VLLMValidationError(
+                    "Serialized mixed grammar artifact and configured backend disagree"
+                )
+            if self.structured_outputs._backend not in (None, selected_backend):
+                raise VLLMValidationError(
+                    "Serialized mixed grammars cannot change the request backend"
+                )
+            self.structured_outputs._backend = selected_backend
+            self.structured_outputs._backend_was_auto = backend == "auto"
+            self.structured_outputs.__post_init__()
+            return
         if _backend := self.structured_outputs._backend:
             # Request-level backend selection is not supported.
             # The values may differ if `params` is reused and was set

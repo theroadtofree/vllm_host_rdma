@@ -142,8 +142,11 @@ class LwdBaseScheduler(AsyncScheduler):
         self.kv_holding_waiting = self._lwd_new_queue(from_kv_holding)
         self.deferred_waiting = {req for req in saved[3] if req in picked}
         saved_cap = self.max_num_running_reqs
+        saved_active_cap = getattr(self, "max_num_active_reqs", saved_cap)
         hidden = len(saved[0]) if hidden_seats is None else hidden_seats
+        # Native admission checks max_num_active_reqs; deduct hidden seats there too.
         self.max_num_running_reqs = max(0, saved_cap - hidden)
+        self.max_num_active_reqs = max(0, saved_active_cap - hidden)
         saved_budget = self.max_num_scheduled_tokens
         if token_budget_cap is not None:
             self.max_num_scheduled_tokens = min(saved_budget, max(0, token_budget_cap))
@@ -161,6 +164,7 @@ class LwdBaseScheduler(AsyncScheduler):
                         reservations.release(request_id)
         finally:
             self.max_num_running_reqs = saved_cap
+            self.max_num_active_reqs = saved_active_cap
             self.max_num_scheduled_tokens = saved_budget
             sched_cfg.long_prefill_token_threshold = saved_threshold
             post = (
@@ -247,4 +251,7 @@ class LwdBaseScheduler(AsyncScheduler):
         refill_pending = getattr(self, "_lwd_refill_pending", None)
         if refill_pending is not None:
             refill_pending.pop(request.request_id, None)
+        refill_deadlines = getattr(self, "_lwd_refill_deadlines", None)
+        if refill_deadlines is not None:
+            refill_deadlines.pop(request.request_id, None)
         return super()._free_request(request, delay_free_blocks)

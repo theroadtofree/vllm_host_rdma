@@ -3,14 +3,18 @@
 
 import json
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
 import vllm.envs
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
-from vllm.sampling_params import SamplingParams, check_json_nesting
+from vllm.sampling_params import (
+    MIXED_STRUCTURED_OUTPUT_REASONING_PARSERS,
+    SamplingParams,
+    check_json_nesting,
+)
 from vllm.utils.import_utils import LazyLoader
 from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.v1.structured_output.backend_types import (
@@ -44,6 +48,26 @@ class XgrammarBackend(StructuredOutputBackend):
         is_plamo3 = (
             model_config is not None and model_config.hf_config.model_type == "plamo3"
         )
+
+        self._mixed_byte_mode = getattr(self.tokenizer, "mixed", None) is not None
+        if self._mixed_byte_mode:
+            if (
+                self.vllm_config.structured_outputs_config.reasoning_parser
+                not in MIXED_STRUCTURED_OUTPUT_REASONING_PARSERS
+            ):
+                raise ValueError("Mixed structured outputs require a supported parser")
+            from mixed_tokenizer.process_runtime import process_isolation_enabled
+
+            self._mixed_process_isolation = process_isolation_enabled()
+            if not self._mixed_process_isolation:
+                from mixed_tokenizer.grammar_runtime import MixedGrammarCompiler
+
+                self.compiler = MixedGrammarCompiler(self.tokenizer, self.vocab_size)
+            speculative = self.vllm_config.speculative_config
+            self.num_speculative_tokens = (
+                speculative.num_speculative_tokens if speculative is not None else 0
+            )
+            return
 
         full_vocab_tokenizer_info = None
         if is_mistral_tokenizer(self.tokenizer):
@@ -142,7 +166,38 @@ class XgrammarBackend(StructuredOutputBackend):
         # and will be available in next release.
         # So, remove this comment once xgrammar updates to v0.2.9
         separators = (",", ":") if self.disable_any_whitespace else None
-        if request_type == StructuredOutputOptions.JSON:
+        if self._mixed_byte_mode:
+            if request_type != StructuredOutputOptions.SERIALIZED_GRAMMAR:
+                raise ValueError("Mixed backend accepts prepared handles only")
+            from mixed_tokenizer.runtime import validate_mixed_engine_terminal_ids
+
+            model_config = self.vllm_config.model_config
+            if model_config is None:
+                raise ValueError("Mixed structured outputs require a model config")
+            generation = model_config.try_get_generation_config()
+            effective_engine, _ = validate_mixed_engine_terminal_ids(
+                cast(Any, self.tokenizer).mixed.control_ids,
+                generation.get("eos_token_id"),
+                require_declared_generation=False,
+            )
+            if set(stop_token_ids or ()) != set(effective_engine):
+                raise ValueError("Mixed engine stop-token binding mismatch")
+            if self._mixed_process_isolation:
+                from mixed_tokenizer.process_runtime import create_process_grammar
+
+                return create_process_grammar(
+                    tokenizer=self.tokenizer,
+                    backend="xgrammar",
+                    handle=grammar_spec,
+                    vocab_size=self.vocab_size,
+                    stop_token_ids=stop_token_ids,
+                    scheduler_capacity=self.vllm_config.scheduler_config.max_num_seqs,
+                    max_rollback_tokens=self.num_speculative_tokens,
+                )
+            ctx = self.compiler.compile_handle(grammar_spec)
+        elif request_type == StructuredOutputOptions.SERIALIZED_GRAMMAR:
+            raise ValueError("Serialized mixed grammar requires a mixed tokenizer")
+        elif request_type == StructuredOutputOptions.JSON:
             ctx = self.compiler.compile_json_schema(
                 grammar_spec,
                 any_whitespace=not self.disable_any_whitespace,
@@ -209,6 +264,14 @@ class XgrammarBackend(StructuredOutputBackend):
         return xgr.allocate_token_bitmask(max_num_seqs, self.vocab_size)
 
     def destroy(self):
+        if self._mixed_byte_mode:
+            if self._mixed_process_isolation:
+                from mixed_tokenizer.process_runtime import close_all_process_grammars
+
+                close_all_process_grammars()
+            elif hasattr(self, "compiler"):
+                del self.compiler
+            return
         del self.compiler
         del self.full_vocab_compiler
 

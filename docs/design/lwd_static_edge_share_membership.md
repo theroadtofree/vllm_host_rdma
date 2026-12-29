@@ -153,7 +153,7 @@ sequenceDiagram
 
 - 问题：静态 YAML 已知道 cloud 端点，但静态握手不会做动态意图的「探测/重试/会话/失联清理」；若只保留静态 heartbeat，失联拆链和计划删除无法形成统一状态。
 - 方案：
-    - 边 0 为计划中的每个 pair 创建成员服务。目标来源是静态清单中的云 DP0 advertised coordination endpoint（`coord_url` 优先，否则 `addr:coord_port`），不是 CIDR 扫描；复用动态成员的 descriptor、PREPARE、READY、DRAINING/DOWN 状态机和云会话运行时。
+    - 边 0 为计划中的每个 pair 创建成员服务。目标来源是静态清单中的云 DP0 advertised coordination endpoint（`addr:coord_port`），不是 CIDR 扫描；复用动态成员的 descriptor、PREPARE、READY、DRAINING/DOWN 状态机和云会话运行时。
     - 计划里只有显式 target；扫描器只返回这些 target 的 descriptor。descriptor 的 `cloud_name` 必须等于该 pair 预期的内部别名，防止配置错位或连到错误云。
     - 云侧在计划模式下挂载动态成员入口：要求云侧 coordination 已启用，复用现有 HTTP server（3.1.2）。云静态 Engine 仍按完整清单持有自己的数值连接资源，成员 adapter 只把成员会话收敛到这些数值 pair。云必须全部 DP 自检完成后才允许 descriptor 成功返回。
     - 数值静态控制面仍在连接建立时参与：边 adapter 在成员 PREPARE 之后构建数值 Host 连接、打开数值控制面 link；云注册和调度参数到达后，边才向云上报 READY，随后开放调度路由。真实请求不经过 HTTP 成员路径。
@@ -254,7 +254,7 @@ sequenceDiagram
 2. **内容错误**：descriptor 的云别名与目标不符、PREPARE 返回冲突/旧 descriptor revision、云返回不一致的 DP 列表、成员释放收到过期 session；拒绝并保留旧状态，不静默连到错误云。
 3. **对端缺失/部分失败**：启动时 0 云、已有 2 pair 中 1 云消失、单个云 DP 未就绪、边缘主进程重启、前端未启动；分别验证 fail-closed、单 pair 隔离和可删除状态。
 4. **计划并发**：删除存活 pair 时 cloud 恰好正在 READY 或 RELEASE；添加新 pair 时新云未启动；同一 revision 复用刚删除 ID 被拒绝；文件原子替换窗口；同一 revision 重放必须幂等。
-5. **云侧入口条件**：云侧 coordination 未启用或任一云 DP 没有 `coord_port` 时 Host `in_process` 启动校验报错；启用 coordination 且 `coord_port`/`coord_url` 齐全时复用现有成员入口。
+5. **云侧入口条件**：云侧 coordination 未启用或任一云 DP 没有 `coord_port` 时 Host `in_process` 启动校验报错；启用 coordination 且每个云 DP 都有 `coord_port` 时复用现有成员入口。
 
 ### 4.3 分层与未验证边界
 

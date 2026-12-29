@@ -896,3 +896,78 @@ async def test_gateway_rejects_zero_request_execution_timeout(
     assert response.status_code == 400
     assert command_queues[0].empty()
     assert bridge.registration("e2-r") is None
+
+
+def test_usage_without_registration_raises_a_billing_alert() -> None:
+    """A finished request whose registration is gone cannot be billed and the
+    cloud already dropped its record, so the loss must be visible."""
+    from vllm.v1.lwd_control.control_cloud_scheduler import lwd_cloud_control
+
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Capture()
+    lwd_cloud_control.lwd_logger.addHandler(handler)
+    try:
+        bridge = LwdCloudControlBridge([queue.Queue()], queue.Queue())
+        bridge._deliver_event(
+            {
+                "type": "usage",
+                "request_id": "r",
+                "usage": LwdUsage(
+                    prompt_tokens=10, completion_tokens=3, cached_tokens=4
+                ),
+                "engine_index": 0,
+                "prefix_nonce": 7,
+            }
+        )
+    finally:
+        lwd_cloud_control.lwd_logger.removeHandler(handler)
+
+    assert bridge._lwd_orphan_usage_events == 1
+    assert any(
+        "BILLING_ALERT orphan usage without registration req=r nonce=7"
+        in record.getMessage()
+        for record in records
+    )
+
+
+def test_dispatch_alerts_on_a_usage_without_registration() -> None:
+    """The real dispatch path drops an event whose waiter is gone; the billing
+    alert has to fire there, not only inside _deliver_event."""
+    from vllm.v1.lwd_control.control_cloud_scheduler import lwd_cloud_control
+
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Capture()
+    lwd_cloud_control.lwd_logger.addHandler(handler)
+    bridge = LwdCloudControlBridge([queue.Queue()], queue.Queue())
+    bridge.start()
+    try:
+        bridge._event_queue.put(
+            {
+                "type": "usage",
+                "request_id": "r",
+                "usage": LwdUsage(
+                    prompt_tokens=10, completion_tokens=3, cached_tokens=4
+                ),
+                "engine_index": 0,
+                "prefix_nonce": 7,
+            }
+        )
+        deadline = time.monotonic() + 5.0
+        while bridge._lwd_orphan_usage_events == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        bridge.close()
+        lwd_cloud_control.lwd_logger.removeHandler(handler)
+
+    assert bridge._lwd_orphan_usage_events == 1
+    assert any("BILLING_ALERT orphan usage" in r.getMessage() for r in records)

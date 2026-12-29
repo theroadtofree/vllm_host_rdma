@@ -120,7 +120,7 @@ Accept: application/json
 | `capability_digest` | 对模型、层切分、数据面能力、QoS 和协议能力等规范化后计算的兼容性摘要 | **必需**：在分配连接资源前发现不兼容，避免建立无法正确传输或执行的链路 |
 | `dp` | 本云服务完整 DP 数组，每项描述一个 DP 的 ZMQ/UCX 建链数据 | **必需**：边据此得到 `D=len(dp)` 并逐 DP 建链，无需在边 YAML 复制云端 DP 清单 |
 | `dp[].dp_idx` | 云内全局 DP 编号，与原生 `data_parallel_index` 对应 | **必需**：标识连接、选择目标 DP，并防止跨机或同机多 DP 串路 |
-| `dp[].addr` | 该 DP 的控制面和 Host 数据面所在地址 | **必需**：边分别向各 DP 所在机器发起 ZMQ/UCX connect；它不是 HTTP `coord_url` |
+| `dp[].addr` | 该 DP 的控制面和 Host 数据面所在地址 | **必需**：边分别向各 DP 所在机器发起 ZMQ/UCX connect；它不是 HTTP 协调入口 `addr:coord_port` |
 | `dp[].ctrl_port` | 该 DP 的 ZMQ ROUTER 控制面端口 | **必需**：边的 DEALER 用它建立预控制链；一个 listener 可接受多条边连接 |
 | `dp[].data_port` | 该 DP 的共享 UCX listener 端口，UP/DOWN 复用 | **必需**：边在真实请求前建立双向数据通道；它不是每边新增一个端口 |
 
@@ -128,7 +128,7 @@ Accept: application/json
 
 CIDR 发现只回答“哪些地址和槽位有云 DP0 coord”，不生成 DP 拓扑。边从 `dp[]` 得到 `D=len(dp)`，不配置云端 DP 数量，也不需要 `cloud_dp_size`、`expected_dp` 或节点聚合字段。
 
-**边侧描述不包含各 DP 的 `coord_port/coord_url`。** 这些 HTTP 地址由网关自身已有的云配置/发现机制维护，只供网关转发真实 prefill 请求，边不直接访问。云不向网关注册，边也不中转这些地址。边只需要 `dp[].addr/ctrl_port/data_port` 来预建 ZMQ/UCX。若未来支持无网关直连模式，再按需向边暴露各 DP 的 probe/activate 地址，不改变本文的网关模式接口。
+**边侧描述不包含各 DP 的 `coord_port`。** 这些 HTTP 入口 `addr:coord_port` 由网关自身已有的云配置/发现机制维护，只供网关转发真实 prefill 请求，边不直接访问。云不向网关注册，边也不中转这些地址。边只需要 `dp[].addr/ctrl_port/data_port` 来预建 ZMQ/UCX。若未来支持无网关直连模式，再按需向边暴露各 DP 的 `coord_port`，不改变本文的网关模式接口。
 
 ### 3.2 预建链流程
 
@@ -240,7 +240,7 @@ dp:
 - 拉起配置保证同机不同服务的名称及所有 DP 的 coord/ctrl/data 端口不冲突；启动 fail-fast。
 - 边对**云候选 IP 段**的每个地址探测固定16个协调端口，只有各服务 DP0 响应 `/v1/lwd/discovery`；不配置或校验边自身 IP 段。
 - 发现结果按 `cloud_name` 归并，不能只按 IP 去重；同 IP、同 `dp_idx` 的不同服务也分别建链。
-- 每服务独立启动、接受边建链和退出；各 DP 的 `coord_url` 由网关自身已有的云配置维护，云不向网关注册，边侧描述也不返回这些地址。
+- 每服务独立启动、接受边建链和退出；各 DP 的 `coord_port` 由网关自身已有的云配置维护，云不向网关注册，边侧描述也不返回该端口。
 - 一个服务重启或 DRAIN 只影响自己；宿主机故障影响其上所有服务，资源按全部服务总量核算。
 - 新增服务只使用自己的服务配置和未占用槽位，不要求其他边云修改配置。
 
@@ -270,7 +270,7 @@ sequenceDiagram
     B->>B: 读取同一完整配置，绑定DP1 coord/ctrl/data
     A->>A: 等待DP0/DP1全部就绪，整云进入SELF_READY
     E->>A: 探测DP0地址的固定coord槽位
-    A-->>E: SELF_READY后返回全部DP的ZMQ/UCX描述，不返回各DP coord_url
+    A-->>E: SELF_READY后返回全部DP的ZMQ/UCX描述，不返回各DP coord_port
     E->>A: 向DP0 PREPARE整云连接
     A-->>E: 返回同一boot/revision/session
     E->>A: 与DP0建立ZMQ/UP/DOWN
@@ -413,7 +413,7 @@ sequenceDiagram
 
 边收到本地未 READY 的云时，必须拒绝并上报网关上游与本地连接视图不一致，不能临时建链或静默转发其他云。边身份继续复用现有 `X-Edge-Cloud-Edge-Id` 请求头，动态协议版本把它的值定义为边 `name`，静态模式仍是十进制数值 ID；网关只透传，不解析 `edge_name` 的 LWD 语义，只按自己的全局路由池和上游地址选云。
 
-网关按 `(instance_id, engine_index)` 管理业务上游，其中 `instance_id` 等于云 `name`，`engine_index` 等于 `dp_idx`。网关将请求直接转发到被选 DP 自己的 `coord_url`，该 DP 按现有路径完成 prefix 查询、`prefix_nonce` 和 usage SSE。动态建链不引入 DP0 中转、额外 HTTP 往返或 prompt 拷贝。DP0 上额外的发现和 PREPARE 处理必须异步、有界并限速，PREPARE 返回202后在后台建链，避免与 DP0 的网关业务共享 event loop 时发生阻塞。
+网关按 `(instance_id, engine_index)` 管理业务上游，其中 `instance_id` 等于云 `name`，`engine_index` 等于 `dp_idx`。网关将请求直接转发到被选 DP 自己的 `addr:coord_port`，该 DP 按现有路径完成 prefix 查询、`prefix_nonce` 和 usage SSE。动态建链不引入 DP0 中转、额外 HTTP 往返或 prompt 拷贝。DP0 上额外的发现和 PREPARE 处理必须异步、有界并限速，PREPARE 返回202后在后台建链，避免与 DP0 的网关业务共享 event loop 时发生阻塞。
 
 ## 6. 无独立总管架构与云发现
 
@@ -612,7 +612,6 @@ sequenceDiagram
 | `deployment.data_plane_host.deployment` | 可选，默认 `in_process`；本文只用该值 | UCX transport 运行在 Engine 进程内；`sidecar` 的按连接拆除不在首期范围 |
 | `deployment.data_plane_host.up_buffer_size` | 可选，单位 MiB | 边到云 UP 单块缓冲区大小；省略时按模型和 `max_num_batched_tokens` 推导并向上32 MiB对齐。显式值用于覆盖推导，同一条链两边必须一致，并直接决定连接内存 |
 | `deployment.data_plane_host.down_buffer_size` | 可选，默认32 MiB | 云到边 DOWN 单块缓冲区大小；同一条链两边必须一致，并计入每连接内存 |
-| `feature_ctrl.enable_early_recv` | 可选，默认 `false`；示例显式关闭 | 是否启用 early-recv；它只影响接收调度，不代表连接 READY，也不能替代动态建链状态检查 |
 | `feature_ctrl.scramble.enable` | 可选，默认 `false` | 数据面加扰开关，与成员发现和身份认证无关；示例关闭，启用时继续使用既有加扰参数和安全约束 |
 | `name` | **必需，新增的本节点身份字段** | 边云共用同一个 YAML 键；按 `role` 映射为运行时 `edge_name/cloud_name`。同云所有机器相同，同机不同云服务必须不同 |
 | `gateway.enabled` | 本文边云均为 `true` | 保留外部 API 网关的真实请求、prefix和usage流程；不表示由网关承担成员管理 |
@@ -637,8 +636,7 @@ sequenceDiagram
 | `worker_count` | 可选，默认1 | 该 DP 的 TP/worker 数，必须与原生启动参数一致；只用于本侧执行和 peer-state，不放入边侧 CloudDescriptor |
 | `ctrl_port` | 云每个 DP 必需；边省略 | 云 ZMQ ROUTER 控制面监听端口，多条边共享；边从 GET 描述获取云端值 |
 | `data_port` | 云每个 DP 必需；边省略 | 云共享 UCX listener 端口，UP/DOWN复用；边只主动 connect，不监听 |
-| `coord_port` | 云每个 DP 必需；边省略 | 该 DP 的网关业务 HTTP 端口；DP0另外提供动态路由，其他 DP 不提供。边描述不包含各 DP 的该字段 |
-| `coord_url` | 云侧可选 | 本 DP 对外提供网关业务的 HTTP 地址；省略时由 `addr/coord_port` 推导，显式值用于 DNS、NAT或外部端口映射。由网关自身已有配置/发现机制维护，不返回给边，也不由云注册 |
+| `coord_port` | 云每个 DP 必需；边省略 | 该 DP 的网关业务 HTTP 端口，与 `addr` 组成 `addr:coord_port` 入口；DP0另外提供动态路由，其他 DP 不提供。边描述不包含各 DP 的该字段；由网关自身已有配置/发现机制维护，不返回给边，也不由云注册 |
 
 Host 模式仍不配置 `hccl_world_size` 或 `dp[].ranks`。`deployment.mode` 已在静态和动态路径统一删除：`LwdDeployment` 不再定义该字段，原固定 `ge=0,le=0` 校验、配置快照/摘要和读取分支也已移除；传入该字段按未知字段拒绝，不保留默认 `0` 的隐藏兼容层。
 
@@ -655,7 +653,6 @@ deployment:
     down_buffer_size: 32
 
 feature_ctrl:
-  enable_early_recv: false
   scramble: {enable: false}
 
 name: edge-xxx
@@ -698,7 +695,6 @@ deployment:
     down_buffer_size: 32
 
 feature_ctrl:
-  enable_early_recv: false
   scramble: {enable: false}
 
 name: cloud-az1-023
@@ -730,7 +726,7 @@ dp:
 
 云侧不存在 `membership.allowed_edge_cidrs`、`allowed_cloud_cidrs` 或云间租约字段。生产安全目标是由认证主体绑定 `edge_name`，当前认证缺口见13.4；边身份不按来源 CIDR 校验，不为云间成员协议新增配置。
 
-边云都保留本实例 `dp[]`，没有其他成员清单；边只有自己的 DP0，云保存本服务完整 `dp[]`。每个 DP 的 `coord_port/coord_url` 留在云侧共享配置中，供本 DP 启动业务 listener；网关根据自身已有配置访问这些业务服务，不从云或边动态获取，也不放进返回边的 CloudDescriptor。同一云服务所有机器共享同一云侧配置，云 DP0 的 listener 只接受边建链和本云管理，不承担云间通信。
+边云都保留本实例 `dp[]`，没有其他成员清单；边只有自己的 DP0，云保存本服务完整 `dp[]`。每个 DP 的 `coord_port` 留在云侧共享配置中，供本 DP 启动业务 listener；网关根据自身已有配置访问这些业务服务，不从云或边动态获取，也不放进返回边的 CloudDescriptor。同一云服务所有机器共享同一云侧配置，云 DP0 的 listener 只接受边建链和本云管理，不承担云间通信。
 
 ### 8.3 启动入口
 
@@ -794,7 +790,7 @@ P(h) = 3 × D(h)
 
 防火墙固定放开16个 DP0 发现端口、按规划分配的其他 DP 网关业务 coord 端口，以及所有规划内 ctrl/data 端口；未使用槽位没有 listener。方案 B 只对每个候选**云 IP** 探测16个固定发现端口，不扫描其他 DP 的业务端口。
 
-同一网络命名空间内所有云服务的 `(listen_addr, port)` 必须联合唯一。云即使没有边，也预绑定本机实际承载 DP 的 coord/ctrl/data listener；动态建链路由由 DP rank 决定是否开放。边侧描述不包含这些 DP 的 `coord_url`；网关通过自身已有配置/发现机制访问各 DP 的业务地址，不需要云或边上报。
+同一网络命名空间内所有云服务的 `(listen_addr, port)` 必须联合唯一。云即使没有边，也预绑定本机实际承载 DP 的 coord/ctrl/data listener；动态建链路由由 DP rank 决定是否开放。边侧描述不包含这些 DP 的 `coord_port`；网关通过自身已有配置/发现机制访问各 DP 的业务地址，不需要云或边上报。
 
 ## 10. 容量、全连接限制与背压
 
@@ -989,7 +985,7 @@ P1–P3 的主路径已落到上述模块：本地名称配置、DP0 动态 HTTP
 3. 边云都通过本节点 `name` 配置身份，边保留本实例 DP0，云保存完整 `dp[]`；同一云所有机器配置哈希一致且 `name/dp[]` 相同；不同云可有不同 DP 数。
 4. 云 YAML 不含 `discovery`、`membership`、边 CIDR 或其他云地址；边 YAML 的 `discovery.cloud_cidrs` 只含云候选地址，PREPARE 不按边来源 IP 做准入。
 5. 云只凭自身配置完成启动，零边时也可进入 `SELF_READY`；任一 DP 或 listener 未就绪时 DP0 GET 返回 `503 NOT_READY`，全部 DP 自检进入 `SELF_READY` 后才返回完整描述并接受 PREPARE。
-6. 边只通过 DP0 coord 获取描述并 PREPARE，描述只含各 DP 的 `addr/ctrl_port/data_port`，不含各 DP `coord_port/coord_url`；其他 DP 不开放动态建链路由。
+6. 边只通过 DP0 coord 获取描述并 PREPARE，描述只含各 DP 的 `addr/ctrl_port/data_port`，不含各 DP `coord_port`；其他 DP 不开放动态建链路由。
 7. 云修改 DP 数并整体重启后，所有机器同步新共享配置，边清理旧 boot 连接并按新描述重建，其他云与边配置不变。
 8. 相同 `cloud_name/boot_id/config_revision` 的响应去重；同名但描述冲突 fail-closed，非法名称、旧 boot、旧描述和迟到 HELLO 被 fencing。
 9. 同机云服务使用不同名称和固定协调槽位，即使同 IP、同 `dp_idx` 也分别建链，互不串 DOWN。
@@ -1002,7 +998,7 @@ P1–P3 的主路径已落到上述模块：本地名称配置、DP0 动态 HTTP
 - 同一边访问同机不同云的相同 `dp_idx`，或访问跨机云的不同 `dp_idx` 时，连接和结果均不混淆。
 - PREPARE 不调用模型、不创建 prefix reservation、不产生用户 usage。
 - 真实请求热路径无动态发现/建链 RPC、无 UCX 建链，跨机 UP/DOWN 不经过 DP0 转发；仍由外部网关选云、prefix 和 usage。
-- 网关直接访问被选 DP 的 `coord_url`，prefix 查询、启动消息和 usage 不经过 DP0 中转；对比静态基线，不增加 HTTP 往返和 prompt 拷贝。
+- 网关直接访问被选 DP 的 `addr:coord_port`，prefix 查询、启动消息和 usage 不经过 DP0 中转；对比静态基线，不增加 HTTP 往返和 prompt 拷贝。
 - 网关返回本地未 READY Cloud/DP 时 fail-closed，不临时补链；日志和指标能区分本地视图落后与真实链路故障。
 
 ### 16.3 端口、生命周期和性能

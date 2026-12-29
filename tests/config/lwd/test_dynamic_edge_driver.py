@@ -21,7 +21,7 @@ from lwd_dynamic_membership_under_test.lwd_sessions import (
     LwdLocalCloud,
     LwdSessionVerdict,
 )
-from test_dynamic_membership import descriptor, prepare
+from test_dynamic_membership import descriptor, prepare, scoped_descriptor
 
 
 class _Runtime:
@@ -39,7 +39,11 @@ class _Runtime:
         self.prefix_configures = 0
 
     def build_connection(self, command: Any) -> Any:
-        endpoint = command.descriptor.dp[command.key.dp_idx]
+        endpoint = next(
+            endpoint
+            for endpoint in command.descriptor.dp
+            if endpoint.dp_idx == command.key.dp_idx
+        )
         return SimpleNamespace(
             connection_id=command.key,
             edge=SimpleNamespace(dp_idx=0, addr="10.10.0.31"),
@@ -55,8 +59,8 @@ class _Runtime:
         self.wait_timeouts.append(timeout_s)
         return self.wait_result
 
-    def start_control(self, connection: Any, request: Any) -> None:
-        self.control_started.append((connection, request))
+    def start_control(self, connection: Any, request: Any, cloud_dp_size: int) -> None:
+        self.control_started.append((connection, request, cloud_dp_size))
 
     def open_route(self, connection_id: Any) -> None:
         self.routes.append(connection_id)
@@ -64,9 +68,12 @@ class _Runtime:
     def configure_prefix(self) -> None:
         self.prefix_configures += 1
 
-    def begin_release(self, connection_id: Any) -> None:
-        self.begun.append(connection_id)
+    def begin_release(self, connection_id: Any, *, abort_requests: bool = True) -> None:
+        self.begun.append((connection_id, abort_requests))
         self.draining.add(connection_id)
+
+    def abort_release(self, connection_id: Any) -> None:
+        self.idle = True
 
     def connection_idle(self, connection_id: Any) -> bool:
         return self.idle
@@ -209,6 +216,78 @@ def test_activate_configures_prefix_once_after_all_dps_are_ready() -> None:
     driver.on_ready(view)
     driver.on_ready(view)
     assert runtime.prefix_configures == 1
+
+
+def test_scoped_release_preserves_the_same_clouds_other_dp_session() -> None:
+    first = scoped_descriptor(0)
+    second = scoped_descriptor(1)
+    first_request = prepare(first, dp_indices=[0], session="session-dp0")
+    second_request = prepare(second, dp_indices=[1], session="session-dp1")
+
+    def post_json(addr: str, port: int, path: str, payload: Any, timeout: float) -> Any:
+        session = payload["session"]
+        if path == "/v1/lwd/connections/prepare":
+            return {"status": "PRECONNECTING", "session": session}
+        if path == "/v1/lwd/connections/release":
+            return {"status": "DOWN", "session": session}
+        return {
+            "status": "READY" if session == second_request.session else "DOWN",
+            "session": session,
+        }
+
+    driver = lwd_edge_driver.LwdEdgeConnectionDriver(
+        lambda command: command.future.set_result(None),
+        post_json=post_json,
+        timeout_s=1,
+    )
+    driver.prepare(first, first_request)
+    driver.prepare(second, second_request)
+
+    driver.release(LwdEdgeView(first, first_request.session))
+
+    verdict = driver.check_session(LwdEdgeView(second, second_request.session))
+    assert verdict is LwdSessionVerdict.LIVE
+
+
+def test_scoped_connection_uses_the_global_cloud_dp_size() -> None:
+    desc = scoped_descriptor(1)
+    request = prepare(desc, dp_indices=[1])
+    runtime = _Runtime()
+    connector = lwd_edge_driver.LwdEdgeRuntimeConnector(runtime, timeout_s=1)
+
+    connector.handle(_command(desc, request, dp_idx=1))
+
+    connection, started_request, cloud_dp_size = runtime.control_started[0]
+    assert started_request == request
+    assert connection.cloud.dp_idx == 1
+    assert cloud_dp_size == 4
+
+
+def test_graceful_release_only_aborts_after_its_drain_deadline() -> None:
+    desc = scoped_descriptor(1)
+    request = prepare(desc, dp_indices=[1])
+    key = desc.connection_keys("edge-a")[0]
+    runtime = _Runtime()
+    runtime.idle = False
+    now = [0.0]
+    connector = lwd_edge_driver.LwdEdgeRuntimeConnector(
+        runtime, timeout_s=1, monotonic=lambda: now[0]
+    )
+    release = lwd_edge_driver.LwdEdgeCommand(
+        "release", desc, request, key, drain_timeout_s=5.0
+    )
+
+    connector.handle(release)
+    assert runtime.begun == [(key, False)]
+    assert not release.future.done()
+    now[0] = 4.9
+    connector.poll()
+    assert not release.future.done()
+    now[0] = 5.0
+    connector.poll()
+
+    assert release.future.result(timeout=0) is None
+    assert runtime.released == [key]
 
 
 def test_first_runtime_route_grows_a_zero_cloud_seat_pool() -> None:
@@ -660,7 +739,7 @@ def test_release_closes_every_dp_route_before_waiting_for_one_dp() -> None:
 
     connector.handle(lwd_edge_driver.LwdEdgeCommand("release", desc, request, first))
 
-    assert runtime.begun == list(desc.connection_keys("edge-a"))
+    assert runtime.begun == [(key, True) for key in desc.connection_keys("edge-a")]
     assert runtime.released == [first]
 
 

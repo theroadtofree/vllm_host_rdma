@@ -38,6 +38,7 @@ from typing import Any
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import uct as _u
 from vllm.v1.lwd_comm.data_comm.uct import (
+    UCS_ERR_CANCELED,
     UCS_THREAD_MODE_SERIALIZED,
     UCT_AM_ID_MAX,
     UCT_EP_PARAM_FIELD_IFACE,
@@ -915,6 +916,15 @@ class UctLink:
         def _cb(_comp_ptr):  # noqa: ANN001
             with contextlib.suppress(ValueError):
                 link._pending_comps.remove(holder)
+            if holder.comp.status == UCS_ERR_CANCELED:
+                # Purged at link teardown: uct_ep_destroy cancels every
+                # outstanding op and invokes its completion synchronously.
+                # The affected send ops were already settled by the
+                # channel's failure path -- the side effects must not run
+                # twice. (The holder and this closure must stay alive
+                # through the purge: close() keeps _pending_comps intact
+                # until every ep is destroyed.)
+                return
             try:
                 on_done(holder.comp.status)
             except Exception:  # noqa: BLE001

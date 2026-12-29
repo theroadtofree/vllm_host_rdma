@@ -352,9 +352,9 @@ is connection-grained:
   size rebuild uses the same connection-keyed URL map, and `enabled`
   counts runtime registrations.
 * **The edge engine's `_lwd_apply_topology_increment`** calls
-  `register_connection` before the open-for-service attempt. An explicit cloud DP
-  `coord_url` wins; otherwise `LwdTopology.from_dict` derives it from
-  the DP's `addr` and `coord_port`. A DP with no coordination endpoint
+  `register_connection` before the open-for-service attempt. The probe URL is
+  `http://<dp.addr>:<dp.coord_port>` — the same endpoint as member HTTP —
+  built from the DP's `addr` and `coord_port`. A DP with no coordination endpoint
   registers nothing. A refused data-plane build never rolls the probe
   registration back, and a cloud that is still loading accrues probe
   failures → cooldown → recovery under the tracker's existing semantics.
@@ -416,7 +416,7 @@ messages.
 | --- | --- | --- |
 | R0 | the scene stays the same. `edge_share` and `lwd_cluster` — the one full-mesh family covering one-edge-one-cloud, shared-cloud (N edges × 1 cloud) and many-by-many — both have runtime-update semantics; a scene flip is refused with `scene changed: X -> Y; restart the engine to change its plan` | a one-edge-one-cloud file is shape-valid under BOTH scenes, so the scene must be compared explicitly |
 | R1 | global blocks frozen: `deployment` (minus `edges_num`/`clouds_num`, which follow the added instances), `feature_ctrl`, `control_plane`. **`qos` is exempt by deployment guarantee, not by code** (2026-11-18 review decision) | they size the realized pools (`up_buffer_size`), seed channel scrambling (`feature_ctrl.scramble`) and configure the control plane — none can be applied retroactively |
-| R2 | every realized instance survives byte-identical — dp list and coordination block included, with **no exemption**. The old `control_url_map` exemption is retired: that field is rejected at parse time, and a new cloud carries its own `coord_url` / `coord_port`, so adding it requires no edit to an existing edge | pins every realized connection; rules out shrink and mid-flight renumbering |
+| R2 | every realized instance survives byte-identical — dp list and coordination block included, with **no exemption**. The old `control_url_map` exemption is retired: that field is rejected at parse time, and a new cloud carries its own DP `addr` / `coord_port`, so adding it requires no edit to an existing edge | pins every realized connection; rules out shrink and mid-flight renumbering |
 | R3 | links are addition-only | a swap of realized links is a change |
 | R4 | the addition shape is the scene's: **edge_share** adds whole instance pairs (2026-11-18 review decision) and a new link may not cross old and new instances (one-to-one); **lwd_cluster** adds either role — edge and/or cloud — from any starting shape (one-edge-one-cloud grows to 2E1C or 1E2C alike) and relies on standard full-mesh validation | each scene's "who joins the running process" differs; edge_share needs the pointed no-cross check, the full-mesh family needs none beyond standard validation |
 
@@ -469,7 +469,7 @@ Pattern `[LWD] topology update rejected: <rule>: <detail>`:
 ```text
 scene changed: edge_share -> lwd_cluster; restart the engine to change its plan
 global block changed: deployment.api_bind_base_port: 61000 -> 62000
-global block changed: feature_ctrl.enable_early_recv: False -> True
+global block changed: feature_ctrl.mixed_structured_output: False -> True
 existing instance modified: cloud 0.dp[0].ctrl_port: 5550 -> 5599
 existing instance modified: edge 0.coordination.connect_timeout: 5.0 -> 6.0
 instance removed: edge 1 (shrink is not supported; ...)
