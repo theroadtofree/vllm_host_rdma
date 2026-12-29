@@ -351,7 +351,31 @@ class LwdControlPlaneConfig:
     startup (weights, KV cache, graph capture)."""
     peer_liveness_timeout_s: LwdPositiveSeconds = 15.0
     """Seconds without an authenticated frame before a cloud DP drains one
-    dynamic edge. Independent of the long startup handshake timeout."""
+    dynamic edge. Independent of the long startup handshake timeout; MUST
+    stay several multiples of hello_retry_interval_s (the judge counts
+    HELLO + business frames, and a healthy peer's HELLO cadence is
+    hello_retry_interval_s) -- a value at or below the cadence false-times
+    a healthy edge mid-prefill, cascading into drain/revoke churn and the
+    data-plane teardown races."""
+
+    @model_validator(mode="after")
+    def validate_liveness_window(self) -> "LwdControlPlaneConfig":
+        # The default ratio (15 / 5 = 3x) IS the contract: the liveness
+        # window must hold several HELLO periods so one slow heartbeat or
+        # one long first-token prefill cannot false-time a healthy peer
+        # (observed with 5s + >5s prefill: peer timed out mid-request,
+        # triggering the revoke loop and the remove-path segfault).
+        if self.peer_liveness_timeout_s < 3 * self.hello_retry_interval_s:
+            raise ValueError(
+                "[LWD] control_plane.peer_liveness_timeout_s="
+                f"{self.peer_liveness_timeout_s} is below 3 * "
+                f"hello_retry_interval_s={self.hello_retry_interval_s}: the "
+                "liveness judge would false-time a healthy edge (HELLO "
+                "cadence is hello_retry_interval_s; a first-token prefill "
+                "commonly exceeds a single heartbeat period). Raise "
+                "peer_liveness_timeout_s or lower hello_retry_interval_s."
+            )
+        return self
 
 
 @dataclass(frozen=True, config=ConfigDict(extra="forbid"))
