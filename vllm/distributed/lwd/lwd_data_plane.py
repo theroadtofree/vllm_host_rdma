@@ -164,8 +164,14 @@ class LwdDataPlane:
             queue = self._queues.get(key)
             self._pending_skips.pop(key, None)
         if queue is None:
+            # Benign ordering, not a lost rebase: queues are created lazily
+            # on the first submit, and a fresh queue's lazy baseline adopts
+            # the first seqno it sees (the _lazy_seqno_baseline design for
+            # peer restarts). Stale holds cannot exist here: an aborted
+            # connection failed them at queue.abort before the pop.
             lwd_logger.error(
-                "[LWD] reset_channel_seqno MISS: no %s %s queue for %s",
+                "[LWD] reset_channel_seqno no %s %s queue yet for %s "
+                "(lazily created on first submit; fresh queue self-baselines)",
                 channel_type.value,
                 op,
                 connection,
