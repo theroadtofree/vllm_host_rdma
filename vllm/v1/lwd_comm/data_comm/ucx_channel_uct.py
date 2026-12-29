@@ -1928,10 +1928,18 @@ class _Link:
         self, tag: int, addr: int, size: int, blk_index: int, op: LwdUcxOp
     ) -> None:
         """Eager frame from a registered block: zero-copy AM. The op
-        completes on the zcopy completion (fires inside progress)."""
+        completes on the zcopy completion (fires inside progress); an
+        error completion (RC retry exhaustion, ep-destroy purge) settles
+        the op with that error -- the io-level send callback then
+        releases the staging and fails the future, so an in-flight send
+        can never hang, and no success is reported for data that did not
+        land."""
 
-        def _done() -> None:
-            op._finish(size=size)
+        def _done(status: int) -> None:
+            if status == _UCS_OK:
+                op._finish(size=size)
+            else:
+                op._finish(error=RuntimeError(f"uct am status={status}"))
 
         self._link.am_zcopy(tag, addr, size, blk_index, _done)
 
@@ -1950,12 +1958,19 @@ class _Link:
         """Large frame: RDMA WRITE into the peer's slot (or its
         pre-published consumer buffer when ``targeted``), striped across
         the link's ep set (lane i rides path i). The op completes when
-        every stripe slice has landed, and the doorbell is sent then."""
+        every stripe slice has landed, and the doorbell is sent then. An
+        error completion settles the op with that error and NEVER posts
+        the doorbell -- a doorbell onto a dying/dead QP corrupts UCT and
+        was the segfault; the op settlement keeps staging released and
+        the future progressing (matching UCP's _on_put_done)."""
         ch = self._ch
 
-        def _done() -> None:
-            ch._send_doorbell(tag, size, targeted)
-            op._finish(size=size)
+        def _done(status: int) -> None:
+            if status == _UCS_OK:
+                ch._send_doorbell(tag, size, targeted)
+                op._finish(size=size)
+            else:
+                op._finish(error=RuntimeError(f"uct put status={status}"))
 
         self._link.put_zcopy_striped(
             addr, size, blk_index, remote_addr, rkey, _done, spread
