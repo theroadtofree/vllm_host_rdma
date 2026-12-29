@@ -972,6 +972,21 @@ class LwdUcxChannel:
             _sock.c_set_sock_timeouts(fd, self._hs_timeout_s)
             _set_keepalive(fd)
             # send our UHC3 hello (UCT addresses + caps + our AM bound)
+            if self._stopped:
+                # close() began while this handshake was in flight (the
+                # supervisor can sit in the blocking connect for up to
+                # _hs_timeout_s): abort BEFORE the hello. The serve side
+                # pairs a connection the moment its own handshake completes,
+                # so finishing here would leave the peer holding a link
+                # this channel discards right after (the supervisor's
+                # post-build stopped check) -- a serve channel wedged on a
+                # dead ep, since it never reconnects on its own. This is
+                # our-stop, not a peer problem; the except below closes
+                # the fd and the supervisor loop exits on its own stop
+                # check.
+                raise RuntimeError(
+                    f"ucx channel {self._name} stopped during link build"
+                )
             mine = _hs_pack(
                 self._block_bytes,
                 self._token,

@@ -895,21 +895,11 @@ class UctLink:
     def _make_comp(self, on_done, hdr, iovs) -> _CompHolder:
         """Build one uct_completion_t whose callback (fired inside
         progress) removes the holder from the pending list and calls
-        ``on_done(comp.status)``. hdr and every iov are kept alive on the
-        holder: UCT requires the header buffer and the iov structs to
-        stay valid until completion. The caller sets comp.count to the
-        number of transport operations sharing this completion (1 for AM,
-        the slice count for striped puts).
-
-        The completion's status ALWAYS reaches on_done, including
-        error statuses: uct_completion_update_status keeps the FIRST
-        failure status, so a slice that failed at RC-retry-exhaustion
-        and was then purged at ep destroy (UCS_ERR_CANCELED per
-        rc_verbs_ep cleanup) fires with the first status, not CANCELED.
-        The send wrappers must settle their op on every status (error
-        settlements keep staging released and futures progressing) and
-        must never post follow-up traffic (doorbells) on an error --
-        see am_zcopy_send / put_zcopy_send in the channel."""
+        on_done. hdr and every iov are kept alive on the holder: UCT
+        requires the header buffer and the iov structs to stay valid
+        until completion. The caller sets comp.count to the number of
+        transport operations sharing this completion (1 for AM, the
+        slice count for striped puts)."""
         holder = _CompHolder(on_done, hdr, iovs)
         link = self
 
