@@ -2307,6 +2307,19 @@ class EngineCoreProc(EngineCore):
         finish_reason: FinishReason,
         error: RequestError | None = None,
     ) -> None:
+        # LWD recovery forensics: an ERROR finish with no error text in the
+        # log is undiagnosable (the frontend shows only "internal error").
+        # Once per request, bounded; the message names the failing
+        # subsystem (the deadline, probe, admission, transfer paths).
+        if finish_reason is FinishReason.ERROR and error is not None:
+            from vllm.lwd_logger import lwd_logger
+
+            lwd_logger.error(
+                "[engine] request error delivered req=%s client=%d: %s",
+                ",".join(req_ids),
+                client_index,
+                error.message,
+            )
         outputs = [
             EngineCoreOutput(req_id, [], finish_reason=finish_reason, error=error)
             for req_id in req_ids
