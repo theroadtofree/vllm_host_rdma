@@ -2312,6 +2312,33 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
 
     def abort_requests(self, request_ids: list[str]) -> None:
         """Notify each request's original cloud DP, then finish natively."""
+        # Death certificate (error level): name the caller chain that ordered
+        # the abort AND each victim's progress state at the moment of death
+        # (idle seconds, whether its first DOWN wait had started, the time
+        # left on its deadline). With the 3-frame scheduler attribution this
+        # makes every abort's killer and victim state identifiable.
+        import sys
+
+        caller = " <- ".join(
+            sys._getframe(depth).f_code.co_name for depth in (1, 2, 3)
+        )
+        certificates = []
+        for request_id in request_ids:
+            progress = self._lwd_request_progress.get(request_id)
+            if progress is None:
+                certificates.append(f"{request_id}:no-progress-record")
+                continue
+            now = time.monotonic()
+            certificates.append(
+                f"{request_id}:idle={now - progress.updated_at:.1f}s "
+                f"down_started={progress.down_started} "
+                f"deadline_left={progress.first_down_deadline - now:.1f}s"
+            )
+        lwd_logger.error(
+            "[edge] abort_requests caller=%s victims=[%s]",
+            caller,
+            "; ".join(certificates),
+        )
         control = getattr(self, "_lwd_prefix_control", None)
         if control is not None:
             control.prepare_abort(request_ids)

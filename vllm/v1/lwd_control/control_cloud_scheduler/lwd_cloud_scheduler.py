@@ -472,7 +472,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
         request = self.requests.get(request_id)
         if request is not None:
             remaining = max(request.num_prompt_tokens - request.num_computed_tokens, 0)
-            lwd_logger.info(
+            # error level: the cloud's own kill decision per request;
+            # without it the cloud-side abort reason is invisible.
+            lwd_logger.error(
                 "[cloud-sched] abort dropped req=%s remaining_rows=%d",
                 request_id,
                 remaining,

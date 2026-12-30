@@ -286,9 +286,12 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         if finished_status is RequestStatus.FINISHED_ABORTED:
             import sys
 
-            # caller attribution: the immediate caller names the killer
+            # caller attribution, three frames: abort_requests is itself an
+            # intermediate -- the caller OF the caller names the killer
             # (retire sweep / membership release / containment / watchdog).
-            caller = sys._getframe(1).f_code.co_name
+            caller = " <- ".join(
+                sys._getframe(depth).f_code.co_name for depth in (1, 2, 3)
+            )
             lwd_logger.error(
                 "[edge-sched] requests finished ABORTED ids=%s caller=%s",
                 list(request_ids),
