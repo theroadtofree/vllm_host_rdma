@@ -1786,7 +1786,16 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             return
         self._lwd_abort_internally(request)
 
-    def _lwd_abort_internally(self, request: Request) -> None:
+    def _lwd_abort_internally(self, request: Request, reason: str = "") -> None:
+        # error level: this abort carries NO message to the client (the
+        # frontend renders it as a bare "internal error"); without this
+        # line the killing subsystem is unidentifiable from the logs.
+        lwd_logger.error(
+            "[edge] request aborted internally req=%s client=%d reason=%s",
+            request.request_id,
+            request.client_index,
+            reason or "<no reason supplied>",
+        )
         self.abort_requests([request.request_id])
         self._send_abort_outputs_to_client([request.request_id], request.client_index)
 

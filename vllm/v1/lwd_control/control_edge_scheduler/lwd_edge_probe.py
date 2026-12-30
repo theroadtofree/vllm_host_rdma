@@ -333,7 +333,10 @@ class LwdEdgeProbeManager:
             try:
                 outcome = future.result()
             except BaseException as exc:
-                lwd_logger.warning(
+                # error level: once per request, bounded; a probe
+                # timeout/failure names the failing HTTP target and is a
+                # prime post-recovery wedge candidate.
+                lwd_logger.error(
                     "[LWD] probe batch failed; using full prefill", exc_info=True
                 )
                 outcome = tuple((target, None, None, 0, exc) for target in targets)
