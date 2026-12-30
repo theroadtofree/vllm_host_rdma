@@ -625,12 +625,48 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         that cannot be sent raises instead."""
         dp_idx = self._lwd_take_servable_connection()
         if dp_idx is None:
+            self._lwd_log_embed_wedge()
             return self._lwd_schedule_abort_notice()
         out = self._lwd_schedule_batch(dp_idx)
         if not out.num_scheduled_tokens:
             return self._lwd_schedule_abort_notice()
+        self._lwd_embed_wedge_steps = 0
         self.lwd_edge_notify_range(dp_idx, out)
         return out
+
+    def _lwd_log_embed_wedge(self) -> None:
+        """Wedge detector (error level, every 100th stuck step): waiting
+        requests exist but no connection is servable -- the exact state that
+        freezes post-recovery requests (no embed batch, no UP data, no READY,
+        the client hangs forever). Dumps every gate the picker consults so
+        the log names the blocking one by itself."""
+        waiting = list(self.kv_holding_waiting) + list(self.waiting)
+        if not waiting:
+            self._lwd_embed_wedge_steps = 0
+            return
+        steps = getattr(self, "_lwd_embed_wedge_steps", 0) + 1
+        self._lwd_embed_wedge_steps = steps
+        if steps % 100:
+            return
+        unrouted = sum(
+            1 for request in waiting if request.request_id not in self._lwd_route
+        )
+        gates = {
+            str(connection_id): (
+                account.pending_chunks(),
+                account.max_pending_chunks,
+                self._lwd_running_on(connection_id),
+            )
+            for connection_id, account in self._lwd_accounts.items()
+        }
+        lwd_logger.error(
+            "[edge-sched] embed wedge: waiting=%d unrouted=%d silent=%s "
+            "gates(conn:(pending,max,running))=%s",
+            len(waiting),
+            unrouted,
+            sorted(self._lwd_silent_routes),
+            gates,
+        )
 
     def _lwd_schedule_abort_notice(self) -> SchedulerOutput | None:
         for dp_idx, request_ids in self._lwd_aborted_req_ids.items():
