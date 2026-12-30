@@ -286,8 +286,6 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         if finished_status is RequestStatus.FINISHED_ABORTED:
             import sys
 
-            from vllm.lwd_logger import lwd_logger
-
             # caller attribution: the immediate caller names the killer
             # (retire sweep / membership release / containment / watchdog).
             caller = sys._getframe(1).f_code.co_name
@@ -1122,8 +1120,6 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             if finish_reason is FinishReason.ERROR:
                 # error level: the cloud's kill decision for this request;
                 # without it the cloud-side abort reason is invisible.
-                from vllm.lwd_logger import lwd_logger
-
                 lwd_logger.error(
                     "[edge] cloud finished request with ERROR req=%s "
                     "detail=%r",
