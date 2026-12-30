@@ -692,7 +692,11 @@ class LwdControlPlane(ABC):
         self._priority_held.pop(peer, None)
         self._num_overflow_dropped.pop(peer, None)
         self._held_since.pop(peer, None)
-        lwd_logger.warning(
+        # error level: a peer going down is a rare lifecycle event and the
+        # wedge marker of last resort (e.g. "ROUTER reported the DEALER
+        # unreachable" after a session handover) -- error-only deployments
+        # must see it or the cloud->edge replies vanish silently.
+        lwd_logger.error(
             "[LWD][control-plane] %s: peer %s down: %s", self._label, peer, reason
         )
 
@@ -1209,7 +1213,9 @@ class LwdEdgeControlPlane(LwdControlPlane):
             cloud = handshake.cloud
             if cloud is None or cloud in self._registered_peers:
                 continue
-            lwd_logger.info(
+            # error level: once per (re)registration; the recovery's
+            # control-plane completion marker.
+            lwd_logger.error(
                 "[LWD][control-plane] %s: accepted by cloud %s, session %s",
                 self._label,
                 cloud,

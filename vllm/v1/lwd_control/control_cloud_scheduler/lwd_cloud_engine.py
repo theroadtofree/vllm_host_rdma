@@ -598,7 +598,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                     self._lwd_engine_index,
                 )
             )
-        lwd_logger.info(
+        # error level: once per (re)registration, the cloud-side completion
+        # marker of the control-plane recovery.
+        lwd_logger.error(
             "[LWD][cloud] edge %s registered; scheduling limits sent: %s",
             peer,
             cloud_params,
@@ -738,7 +740,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 unwrap_req_id(request_id), hit_tokens, nonce, error, replay_start
             ),
         )
-        lwd_logger.info(
+        # error level: the READY reply is exactly the message the parked
+        # edge engine waits on; its presence/absence decides the wedge.
+        lwd_logger.error(
             "[LWD][prefix] READY req=%s hit=%d replay_start=%d nonce=%d error=%r",
             request_id,
             hit_tokens,
@@ -1914,7 +1918,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             assert peer is not None
             mixed.track(peer, request)
         self.input_queue.put_nowait((EngineCoreRequestType.ADD, (request, 0)))
-        lwd_logger.info(
+        # error level: once per request; the notify-processed marker -- its
+        # absence pinpoints the request dying before the cloud engine.
+        lwd_logger.error(
             "[LWD][cloud] request added req=%s tokens=%d nonce=%d",
             request_id,
             notify.num_prompt_tokens,
