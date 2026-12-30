@@ -354,6 +354,9 @@ class LwdControlPlane(ABC):
         # drain from the shared inproc socket and inbound IO stays live.
         self._num_dropped: dict[LwdPeer, int] = {}
         self._num_overflow_dropped: dict[LwdPeer, int] = {}
+        # Per-identity count of payloads dropped for an unregistered sender;
+        # gates the black-hole error log in _handle_payload.
+        self._num_unregistered_dropped: dict[bytes, int] = {}
         self._held: dict[LwdPeer, deque[bytes]] = {}
         self._priority_held: dict[LwdPeer, deque[bytes]] = {}
         self._async_outbound: queue.Queue[tuple[LwdPeer, bytes, bool]] = queue.Queue(
@@ -543,11 +546,21 @@ class LwdControlPlane(ABC):
         # identities. One convention per role keeps _inbound_peer simple.
         peer = self._inbound_peer(identity if link is None else str(link).encode())
         if peer is None:
-            lwd_logger.warning(
-                "[LWD][control-plane] %s: dropped payload from unregistered %r",
-                self._label,
-                identity,
-            )
+            # Error level with a counter gate: this drop is a BLACK HOLE for
+            # the peer's whole traffic (an unregistered identity -- typically
+            # a revoked session whose HELLO retries stopped) and error-only
+            # deployments must see it; per-payload would flood.
+            key = identity if link is None else str(link).encode()
+            num = self._num_unregistered_dropped.get(key, 0) + 1
+            self._num_unregistered_dropped[key] = num
+            if num == 1 or num % 256 == 0:
+                lwd_logger.error(
+                    "[LWD][control-plane] %s: dropped payload from unregistered "
+                    "%r (total %d)",
+                    self._label,
+                    identity,
+                    num,
+                )
             return
         assert self._listener is not None
         self._listener.on_message(peer, payload)
@@ -872,17 +885,49 @@ class LwdEdgeControlPlane(LwdControlPlane):
         poller: zmq.Poller,
         pending: "_LwdPendingLink",
     ) -> None:
-        if pending.connection_id in self._handshakes:
-            # Idempotent replay of an already-added link (a re-detected
-            # topology increment): drop, do not disturb the live session.
-            lwd_logger.debug(
-                "control plane %s: link for %s already exists; add ignored",
+        existing = self._handshakes.get(pending.connection_id)
+        if existing is not None:
+            new_session = (
+                pending.registration.session_id
+                if pending.registration is not None
+                else self._session_id
+            )
+            stale = (
+                pending.connection_id in self._revoked_links
+                or existing.hello.session_id != new_session
+            )
+            if not stale:
+                # Idempotent replay of an already-added link (a re-detected
+                # topology increment): drop, do not disturb the live session.
+                lwd_logger.debug(
+                    "control plane %s: link for %s already exists; add ignored",
+                    self._label,
+                    pending.connection_id,
+                )
+                if pending.done is not None:
+                    pending.done.set()
+                return
+            # The existing handshake is dead weight: a revoked one stopped
+            # its HELLO retries, so the peer drops every payload from its
+            # old identity as unregistered -- a silent black hole -- while a
+            # superseded session can never be re-registered either. Release
+            # waited on nothing (the failed-release path tolerates and
+            # moves on), so the replacement is dropped here. Tear the stale
+            # link down first and re-open below with the fresh session.
+            lwd_logger.error(
+                "[LWD][control-plane] %s: replacing stale link for %s "
+                "(revoked=%s session %s -> %s)",
                 self._label,
                 pending.connection_id,
+                pending.connection_id in self._revoked_links,
+                existing.hello.session_id,
+                new_session,
             )
-            if pending.done is not None:
-                pending.done.set()
-            return
+            self._remove_pending_link(
+                transport,
+                poller,
+                _LwdPendingRemoval(pending.connection_id, None),
+            )
         index = len(self._connection_ids)
         registration = pending.registration
         session_id = (
