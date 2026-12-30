@@ -2340,6 +2340,17 @@ class EngineCoreProc(EngineCore):
     def _send_abort_outputs(self, aborted_reqs: list[Request]) -> None:
         # TODO(nick) this will be moved inside the scheduler
         if aborted_reqs:
+            # LWD recovery forensics: a request aborted while the client is
+            # still waiting surfaces as a bare "internal error" with NO
+            # engine-side trace -- this line is the last-resort marker for
+            # the silent killers (membership release, retire sweeps,
+            # watchdogs that abort via finish_requests).
+            from vllm.lwd_logger import lwd_logger
+
+            lwd_logger.error(
+                "[engine] request abort outputs req=%s",
+                ",".join(request.request_id for request in aborted_reqs),
+            )
             # Map client_index to list of request_ids that belong to that client.
             by_client = defaultdict[int, set[str]](set)
             for request in aborted_reqs:
