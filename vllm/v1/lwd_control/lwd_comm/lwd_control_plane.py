@@ -530,7 +530,7 @@ class LwdControlPlane(ABC):
         try:
             msg = lwd_decode_link_message(body)
         except (msgspec.DecodeError, msgspec.ValidationError) as e:
-            lwd_logger.warning(
+            lwd_logger.error(
                 "[LWD][control-plane] %s: dropped malformed link frame from %r: %s",
                 self._label,
                 identity,
@@ -632,7 +632,9 @@ class LwdControlPlane(ABC):
     def _note_held(self, peer: LwdPeer) -> None:
         if peer not in self._held_since:
             self._held_since[peer] = time.monotonic()
-            lwd_logger.warning(
+            # error level, first occurrence only: outbound payloads are
+            # being held back -- a vanishing-message marker.
+            lwd_logger.error(
                 "[LWD][control-plane] %s: link to %s is full or not connected; "
                 "holding outbound payloads",
                 self._label,
@@ -1192,7 +1194,9 @@ class LwdEdgeControlPlane(LwdControlPlane):
         cloud = self._handshakes[connection_id].cloud
         if cloud is not None:
             self._unregister_peer(cloud, "cloud revoked the PREPARE session")
-        lwd_logger.info(
+        # error level: the revocation drives the whole reject/recovery
+        # cycle; error-only deployments must see the transition.
+        lwd_logger.error(
             "[LWD][control-plane] %s: cloud revoked session for %s; "
             "stopping HELLO retries and invalidating the connection",
             self._label,

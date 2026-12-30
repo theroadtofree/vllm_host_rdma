@@ -278,6 +278,26 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         routing reads it on the same thread."""
         self._lwd_silent_routes = silent
 
+    def finish_requests(self, request_ids, finished_status) -> dict:
+        """Mirror the cloud scheduler's abort-drop log: an ABORTED finish is
+        the last silent killer of post-recovery requests (the frontend sees a
+        bare "internal error"); this line names the victim set so the caller
+        is identifiable from the timeline."""
+        if finished_status is RequestStatus.FINISHED_ABORTED:
+            import sys
+
+            from vllm.lwd_logger import lwd_logger
+
+            # caller attribution: the immediate caller names the killer
+            # (retire sweep / membership release / containment / watchdog).
+            caller = sys._getframe(1).f_code.co_name
+            lwd_logger.error(
+                "[edge-sched] requests finished ABORTED ids=%s caller=%s",
+                list(request_ids),
+                caller,
+            )
+        return super().finish_requests(request_ids, finished_status)
+
     def lwd_add_runtime_route(self, connection_id: LwdConnectionId) -> None:
         """Open a runtime connection for service: it joins the routing
         candidates (sorted, so the round-robin order stays stable).
@@ -1096,14 +1116,27 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                         finish_reason, RequestStatus.FINISHED_STOPPED
                     ),
                 )
+            c2e_error = replay_error or self._lwd_c2e_request_error(
+                notify, index, finish_reason
+            )
+            if finish_reason is FinishReason.ERROR:
+                # error level: the cloud's kill decision for this request;
+                # without it the cloud-side abort reason is invisible.
+                from vllm.lwd_logger import lwd_logger
+
+                lwd_logger.error(
+                    "[edge] cloud finished request with ERROR req=%s "
+                    "detail=%r",
+                    request_id,
+                    c2e_error,
+                )
             outputs.setdefault(client_index, []).append(
                 EngineCoreOutput(
                     request_id,
                     sampled_token_ids,
                     finish_reason=finish_reason,
                     prefill_stats=prefill_stats,
-                    error=replay_error
-                    or self._lwd_c2e_request_error(notify, index, finish_reason),
+                    error=c2e_error,
                 )
             )
             if finished_now:
