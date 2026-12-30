@@ -2032,17 +2032,25 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             request_ids = self.scheduler.lwd_edge_up_batch_request_ids(
                 failure.connection, failure.seqnos
             )
-        cause = failure.__cause__
-        # The chained cause is the transport-level reason ("IO is stopped",
-        # "not available (reconnecting)", "no host send IO", ...): without
-        # it the seqnos alone cannot say WHERE the submit died.
+        # The host path chains THREE levels: LwdTransferFailedError -> the
+        # future wrapper ("lwd-comm op failed on ...") -> the transport-level
+        # reason ("IO is stopped", "not available (reconnecting)",
+        # "link replaced: old sends dropped", ...). A single repr stops at
+        # the wrapper and hides where the submit actually died.
+        chain: list[str] = []
+        node: BaseException | None = failure.__cause__
+        for _ in range(3):
+            if node is None:
+                break
+            chain.append(repr(node))
+            node = node.__cause__
         lwd_logger.error(
             "[edge] transfer failed on %s seqnos=%s: "
-            "aborting %d request(s), engine continues; cause=%r",
+            "aborting %d request(s), engine continues; cause=%s",
             failure.connection,
             sorted(failure.seqnos),
             len(request_ids),
-            cause if cause is not None else failure,
+            " <- ".join(chain) if chain else repr(failure),
         )
         if request_ids:
             # finish_requests only removes the requests -- without an
